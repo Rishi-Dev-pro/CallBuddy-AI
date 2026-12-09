@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import {
   Archive,
@@ -62,6 +62,18 @@ function makeUiMessage(role, text, userName, extra = {}) {
   };
 }
 
+function createGreetingMessage(userName) {
+  return makeUiMessage(
+    "assistant",
+    `Hey ${userName || "there"}. Your new transmission is ready. What are we building today?`,
+    userName,
+    {
+      id: "welcome_initial",
+      active: true,
+    }
+  );
+}
+
 function App({ token, currentUser, initialSession, onLogout }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
@@ -73,7 +85,11 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const [sessions, setSessions] = useState([]);
 
   const [isArchiveOpen, setIsArchiveOpen] = useState(false);
-  const [isVoiceArchiveOpen, setIsVoiceArchiveOpen] = useState(false);
+  const [isVoiceArchiveOpen, setIsVoiceArchiveOpen] = useState(
+    () =>
+      new URLSearchParams(window.location.search).get("section") ===
+      "voice-archive"
+  );
   const [isMemoryOpen, setIsMemoryOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
@@ -85,9 +101,6 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const [isGeneratingMemory, setIsGeneratingMemory] = useState(false);
 
   const [activeView, setActiveView] = useState("chat");
-
-  const [callPreview, setCallPreview] = useState(null);
-  const [isGeneratingCallPreview, setIsGeneratingCallPreview] = useState(false);
 
   const [voiceRoomName, setVoiceRoomName] = useState("");
   const [selectedVoiceRoom, setSelectedVoiceRoom] = useState(null);
@@ -110,22 +123,26 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const chatRecorderRef = useRef(null);
   const chatRecordChunksRef = useRef([]);
 
-  const authHeaders = {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  };
+  const authHeaders = useMemo(
+    () => ({
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }),
+    [token]
+  );
 
-  const createGreetingMessage = () =>
-    makeUiMessage(
-      "assistant",
-      `Hey ${currentUser?.name || "there"}. Your new transmission is ready. What are we building today?`,
-      currentUser?.name,
-      {
-        id: `welcome_${Date.now()}`,
-        active: true,
-      }
-    );
+  const isCreatingSessionRef = useRef(false);
+  const isThinkingRef = useRef(false);
+  const currentUserNameRef = useRef(currentUser?.name);
+
+  useEffect(() => {
+    isThinkingRef.current = isThinking;
+  }, [isThinking]);
+
+  useEffect(() => {
+    currentUserNameRef.current = currentUser?.name;
+  }, [currentUser?.name]);
 
   const railItems = [
     { icon: Bot, label: "Chat", key: "chat" },
@@ -143,64 +160,54 @@ function App({ token, currentUser, initialSession, onLogout }) {
     });
   }, [messages, isThinking]);
 
-  useEffect(() => {
-    loadSessions();
-    loadVoiceRooms();
-
-    if (initialSession?.id) {
-      openSession(initialSession.id, false);
-    } else {
-      createNewSession();
-    }
-  }, []);
-
-  const loadSessions = async () => {
+  const loadSessions = useCallback(async () => {
     try {
       const response = await axios.get(`${API_URL}/api/sessions`, authHeaders);
       setSessions(response.data.sessions || []);
     } catch (error) {
       console.error("Could not load sessions:", error);
     }
+  }, [authHeaders]);
+
+  const loadVoiceRooms = useCallback(async () => {
+    try {
+      const response = await axios.get(
+        `${API_URL}/api/voice-archive`,
+        authHeaders
+      );
+
+      setVoiceRooms(response.data.archive || []);
+    } catch (error) {
+      console.error("Could not load Voice Archive:", error);
+    }
+  }, [authHeaders]);
+
+  const openVoiceArchiveRoom = async (roomId) => {
+    setIsLoadingVoiceTranscript(true);
+
+    try {
+      const response = await axios.get(
+        `${API_URL}/api/voice-archive/${roomId}`,
+        authHeaders
+      );
+
+      setSelectedVoiceRoom(response.data.room);
+    } catch (error) {
+      console.error("Could not open Voice Archive transcript:", error);
+
+      window.alert(
+        error.response?.data?.error ||
+          "Could not open this Voice Room record."
+      );
+    } finally {
+      setIsLoadingVoiceTranscript(false);
+    }
   };
 
-  const loadVoiceRooms = async () => {
-  try {
-    const response = await axios.get(
-      `${API_URL}/api/voice-archive`,
-      authHeaders
-    );
+  const createNewSession = useCallback(async () => {
+    if (isCreatingSessionRef.current || isThinkingRef.current) return;
 
-    setVoiceRooms(response.data.archive || []);
-  } catch (error) {
-    console.error("Could not load Voice Archive:", error);
-  }
-};
-
-const openVoiceArchiveRoom = async (roomId) => {
-  setIsLoadingVoiceTranscript(true);
-
-  try {
-    const response = await axios.get(
-      `${API_URL}/api/voice-archive/${roomId}`,
-      authHeaders
-    );
-
-    setSelectedVoiceRoom(response.data.room);
-  } catch (error) {
-    console.error("Could not open Voice Archive transcript:", error);
-
-    window.alert(
-      error.response?.data?.error ||
-        "Could not open this Voice Room record."
-    );
-  } finally {
-    setIsLoadingVoiceTranscript(false);
-  }
-};
-
-  const createNewSession = async () => {
-    if (isCreatingSession || isThinking) return;
-
+    isCreatingSessionRef.current = true;
     setIsCreatingSession(true);
 
     try {
@@ -215,7 +222,7 @@ const openVoiceArchiveRoom = async (roomId) => {
       setSessionId(newSession.id);
       setCurrentSession(newSession);
       setMemorySnapshot([]);
-      setMessages([createGreetingMessage()]);
+      setMessages([createGreetingMessage(currentUserNameRef.current)]);
       setInput("");
 
       setIsArchiveOpen(false);
@@ -226,43 +233,72 @@ const openVoiceArchiveRoom = async (roomId) => {
     } catch (error) {
       console.error("Could not create session:", error);
     } finally {
+      isCreatingSessionRef.current = false;
       setIsCreatingSession(false);
     }
-  };
+  }, [authHeaders, loadSessions]);
 
-  const openSession = async (selectedSessionId, closeDrawer = true) => {
-    if (isThinking) return;
+  const openSession = useCallback(
+    async (selectedSessionId, closeDrawer = true) => {
+      if (isThinkingRef.current) return;
 
-    try {
-      const response = await axios.get(
-        `${API_URL}/api/sessions/${selectedSessionId}`,
-        authHeaders
-      );
+      try {
+        const response = await axios.get(
+          `${API_URL}/api/sessions/${selectedSessionId}`,
+          authHeaders
+        );
 
-      const loadedSession = response.data.session;
+        const loadedSession = response.data.session;
 
-      const loadedMessages = (loadedSession.messages || []).map(
-        (message, index) =>
-          makeUiMessage(message.role, message.content, currentUser?.name, {
-            id: `${selectedSessionId}_${index}`,
-            createdAt: message.createdAt,
-            memory: message.role === "assistant",
-          })
-      );
+        const loadedMessages = (loadedSession.messages || []).map(
+          (message, index) =>
+            makeUiMessage(
+              message.role,
+              message.content,
+              currentUserNameRef.current,
+              {
+                id: `${selectedSessionId}_${index}`,
+                createdAt: message.createdAt,
+                memory: message.role === "assistant",
+              }
+            )
+        );
 
-      setSessionId(loadedSession.id);
-      setCurrentSession(loadedSession);
-      setMemorySnapshot(loadedSession.memorySnapshot || []);
-      setMessages(loadedMessages.length ? loadedMessages : [createGreetingMessage()]);
+        setSessionId(loadedSession.id);
+        setCurrentSession(loadedSession);
+        setMemorySnapshot(loadedSession.memorySnapshot || []);
+        setMessages(
+          loadedMessages.length
+            ? loadedMessages
+            : [createGreetingMessage(currentUserNameRef.current)]
+        );
 
-      if (closeDrawer) {
-        setIsArchiveOpen(false);
-        setIsMemoryOpen(false);
+        if (closeDrawer) {
+          setIsArchiveOpen(false);
+          setIsMemoryOpen(false);
+        }
+      } catch (error) {
+        console.error("Could not open session:", error);
       }
-    } catch (error) {
-      console.error("Could not open session:", error);
+    },
+    [authHeaders]
+  );
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("section") === "voice-archive") {
+      window.history.replaceState({}, "", "/");
     }
-  };
+
+    loadSessions();
+    loadVoiceRooms();
+
+    if (initialSession?.id) {
+      openSession(initialSession.id, false);
+    } else {
+      createNewSession();
+    }
+  }, [initialSession?.id, loadSessions, loadVoiceRooms, openSession, createNewSession]);
 
   const saveSessionTitle = async (event, selectedSessionId) => {
     event.preventDefault();
@@ -409,7 +445,8 @@ const openVoiceArchiveRoom = async (roomId) => {
         ...current,
         makeUiMessage(
           "assistant",
-          "I could not reach my cloud brain. Please make sure the CallBuddy backend is running.",
+          error.response?.data?.error ||
+            "I could not reach my cloud brain. Please make sure the CallBuddy backend is running.",
           currentUser?.name,
           { active: true }
         ),
@@ -607,43 +644,6 @@ window.location.assign(roomLink);
       );
     } finally {
       setIsCreatingVoiceRoom(false);
-    }
-  };
-
-  const handleCallDemo = async (event) => {
-    event.preventDefault();
-
-    if (!callForm.recipientName.trim() || !callForm.phoneNumber.trim()) {
-      window.alert("Enter the recipient name and phone number first.");
-      return;
-    }
-
-    setIsGeneratingCallPreview(true);
-    setCallPreview(null);
-
-    try {
-      const response = await axios.post(
-        `${API_URL}/api/call-preview`,
-        {
-          recipientName: callForm.recipientName,
-          phoneNumber: callForm.phoneNumber,
-          purpose: callForm.purpose,
-          duration: callForm.duration,
-          script: callForm.script,
-        },
-        authHeaders
-      );
-
-      setCallPreview(response.data.preview);
-    } catch (error) {
-      console.error("Call preview error:", error);
-
-      window.alert(
-        error.response?.data?.error ||
-          "Could not generate the call preview. Please try again."
-      );
-    } finally {
-      setIsGeneratingCallPreview(false);
     }
   };
 
@@ -1157,38 +1157,6 @@ window.location.assign(roomLink);
                   <ChevronRight size={16} />
                 </button>
 
-                {callPreview && (
-                  <div className="call-preview">
-                    <div className="call-preview-heading">
-                      <div>
-                        <span>AI CALL PREVIEW</span>
-                        <strong>
-                          {callPreview.title || "CALLBUDDY DEMO FLOW"}
-                        </strong>
-                      </div>
-
-                      <b>{callPreview.estimatedDuration || callForm.duration}</b>
-                    </div>
-
-                    <div className="call-preview-steps">
-                      {(callPreview.steps || []).map((step, index) => (
-                        <div
-                          className="call-preview-step"
-                          key={`${step.label}_${index}`}
-                        >
-                          <span>{step.label}</span>
-                          <p>{step.text}</p>
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="call-preview-note">
-                      <Radio size={14} />
-                      PREVIEW READY · VOICE UPLINK NOT CONNECTED
-                    </div>
-                  </div>
-                )}
-
                 <p className="call-form-footer">
                   NO CALL WILL BE PLACED UNTIL VOICE INTEGRATION IS CONNECTED
                 </p>
@@ -1533,7 +1501,11 @@ window.location.assign(roomLink);
 
         <div>
           <span>PARTICIPANTS</span>
-          <b>{selectedVoiceRoom.participants?.length || 0}</b>
+          <b>
+            {selectedVoiceRoom.totalParticipantCount ??
+              ((selectedVoiceRoom.participants?.length || 0) +
+                (selectedVoiceRoom.recentlyLeft?.length || 0))}
+          </b>
         </div>
 
         <div>
@@ -1552,7 +1524,11 @@ window.location.assign(roomLink);
         ) : (
           selectedVoiceRoom.transcript.map((line, index) => {
             const isAi = line.speakerType === "assistant";
-            const isHost = line.participantId === selectedVoiceRoom.hostParticipantId;
+            const isSystem = line.speakerType === "system";
+            const isHost =
+              line.speakerType === "host" ||
+              (Boolean(selectedVoiceRoom.hostParticipantId) &&
+                line.participantId === selectedVoiceRoom.hostParticipantId);
 
             return (
               <article
@@ -1565,7 +1541,11 @@ window.location.assign(roomLink);
                   <span>
                     {isAi
                       ? "CALLBUDDY AI"
-                      : line.participantName || (isHost ? "HOST" : "GUEST")}
+                      : isSystem
+                      ? line.speakerName || "SYSTEM"
+                      : line.speakerName ||
+                        line.participantName ||
+                        (isHost ? "HOST" : "GUEST")}
                   </span>
 
                   <time>{formatTime(line.createdAt)}</time>
