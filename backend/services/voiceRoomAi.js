@@ -1,4 +1,5 @@
 const { buildVoiceRoomMemory } = require("./voiceRoomMemory");
+const { getLlmModel } = require("./llmConfig");
 
 function normalizeWakeText(message = "") {
   return message
@@ -56,13 +57,13 @@ ${safeMessage}
 </voice_room_context>`;
 }
 
-async function createVoiceRoomAiReply({ client, room, currentLine }) {
+async function createVoiceRoomAiReply({ client, room, currentLine, model = getLlmModel() }) {
   const memory = buildVoiceRoomMemory(room.transcript);
   const currentSpeaker = currentLine?.speakerName || "Current speaker";
   const currentMessage = currentLine?.content || "";
 
   const completion = await client.chat.completions.create({
-    model: "llama-3.1-8b-instant",
+    model,
     messages: [
       {
         role: "system",

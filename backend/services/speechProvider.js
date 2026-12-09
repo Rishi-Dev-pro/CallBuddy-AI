@@ -11,14 +11,55 @@ const MIME_EXTENSIONS = {
   "audio/ogg;codecs=opus": "ogg",
 };
 
+const DEFAULT_STT_PROMPT = "Natural English, Hindi, and Hinglish conversation.";
+
+const WHISPER_ARTIFACT_PHRASES = new Set([
+  "do not add filler phrases that were not spoken",
+  "transcribe natural conversational speech",
+  "the speaker may use english hindi or hinglish",
+  "prefer readable latin script hinglish when mixed",
+  "natural english hindi and hinglish conversation",
+  "thank you for watching",
+  "thanks for watching",
+  "thank you",
+  "thanks",
+  "bye",
+  "you",
+]);
+
+function normalizeArtifactKey(text = "") {
+  return String(text)
+    .toLowerCase()
+    .replace(/[^\w\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function sanitizeTranscriptOutput(text = "") {
+  const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+
+  const normalized = normalizeArtifactKey(cleaned);
+  if (!normalized || WHISPER_ARTIFACT_PHRASES.has(normalized)) {
+    return "";
+  }
+
+  return cleaned;
+}
+
 function getAudioExtension(mimeType = "") {
   return MIME_EXTENSIONS[mimeType] || "webm";
 }
 
 class WhisperProvider {
-  constructor({ client, model = process.env.STT_MODEL || "whisper-large-v3-turbo" }) {
+  constructor({
+    client,
+    model = process.env.STT_MODEL || "whisper-large-v3-turbo",
+    prompt = process.env.STT_PROMPT || DEFAULT_STT_PROMPT,
+  }) {
     this.client = client;
     this.model = model;
+    this.prompt = prompt;
   }
 
   async transcribe(audioBuffer, mimeType) {
@@ -36,11 +77,10 @@ class WhisperProvider {
       model: this.model,
       response_format: "json",
       temperature: 0,
-      prompt:
-        "Transcribe natural conversational speech. The speaker may use English, Hindi, or Hinglish. Prefer readable Latin-script Hinglish when mixed. Do not add filler phrases that were not spoken.",
+      prompt: this.prompt,
     });
 
-    return (transcription.text || "").trim();
+    return sanitizeTranscriptOutput(transcription.text || "");
   }
 }
 
@@ -51,4 +91,6 @@ function createSpeechProvider({ client }) {
 module.exports = {
   createSpeechProvider,
   WhisperProvider,
+  sanitizeTranscriptOutput,
+  DEFAULT_STT_PROMPT,
 };
