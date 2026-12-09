@@ -7,8 +7,6 @@ dns.setServers([
   "8.8.8.8",
 ]);
 
-console.log("Node DNS:", dns.getServers());
-
 
 const express = require("express");
 const cors = require("cors");
@@ -26,8 +24,10 @@ const VoiceRoom = require("./models/VoiceRoom");
 const { createSpeechProvider } = require("./services/speechProvider");
 const { createVoiceRoomAudioPipeline } = require("./services/voiceRoomAudioPipeline");
 const {
+  createVoiceRoomAiReply,
   shouldCallBuddyReply: shouldCallBuddyReplyFromMemory,
 } = require("./services/voiceRoomAi");
+const { getLlmModel, formatLlmError } = require("./services/llmConfig");
 
 require("dotenv").config();
 
@@ -247,7 +247,6 @@ app.use(apiRateLimit);
 ========================= */
 
 io.on("connection", (socket) => {
-  console.log(`Socket connected: ${socket.id}`);
   const signalingRateLimits = [];
 
   function checkSignalingRate() {
@@ -280,6 +279,17 @@ io.on("connection", (socket) => {
         return;
       }
 
+      if (
+        !socket.data.userId &&
+        socket.data.roomId &&
+        String(socket.data.roomId) !== String(room._id)
+      ) {
+        socket.emit("voice-room:speech-error", {
+          error: "Session token does not match this Voice Room.",
+        });
+        return;
+      }
+
       // Determine verified participant identity
       let verifiedParticipant = null;
 
@@ -295,7 +305,7 @@ io.on("connection", (socket) => {
         );
       }
 
-      // Fallback: match candidate if token roomId matches room
+      // Fallback: match candidate if token identity matches participant
       if (!verifiedParticipant && participant?.participantId) {
         const candidate = room.participants.find(
           (p) => p.participantId === participant.participantId && !p.leftAt
@@ -316,6 +326,7 @@ io.on("connection", (socket) => {
 
       socket.data.verifiedParticipantId = verifiedParticipant.participantId;
       socket.data.verifiedRoomId = room._id.toString();
+      socket.data.verifiedInviteCode = room.inviteCode || null;
 
       const socketRoom = `voice-room:${room._id}`;
       socket.join(socketRoom);
@@ -442,7 +453,6 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", () => {
     voiceRoomAudioPipeline?.cleanupSocket(socket.id);
-    console.log(`Socket disconnected: ${socket.id}`);
   });
 });
 
@@ -958,8 +968,9 @@ app.post("/api/sessions/:sessionId/memory", authRequired, memoryRateLimit, async
       .map((message) => `${message.role.toUpperCase()}: ${message.content}`)
       .join("\n");
 
+    const llmModel = getLlmModel();
     const completion = await groq.chat.completions.create({
-      model: "llama-3.1-8b-instant",
+      model: llmModel,
       messages: [
         {
           role: "system",
@@ -1022,7 +1033,12 @@ Rules:
     });
   } catch (error) {
     console.error("Memory snapshot error:", error);
-    res.status(500).json({ error: "Could not generate session memory." });
+    const formatted = formatLlmError(
+      error,
+      getLlmModel(),
+      "Could not generate session memory."
+    );
+    res.status(formatted.status).json({ error: formatted.error });
   }
 });
 
@@ -1057,10 +1073,16 @@ function getVoiceRoomSummary(room) {
 }
 
 function getPublicVoiceRoom(room) {
+  const hostParticipant = room.participants.find(
+    (participant) => participant.isHost
+  );
+
   return {
     ...getVoiceRoomSummary(room),
     inviteCode: room.inviteCode || room._id.toString(),
     hostUserId: room.hostUserId.toString(),
+    hostParticipantId: hostParticipant?.participantId || null,
+    totalParticipantCount: room.participants.length,
     participants: room.participants
       .filter((participant) => !participant.leftAt)
       .map((participant) => ({
@@ -1406,7 +1428,10 @@ app.post("/api/voice-rooms/:roomId/leave", async (req, res) => {
     let isAuthorized = false;
     try {
       const decoded = jwt.verify(token, JWT_SECRET);
-      if (decoded.participantId === participantId) {
+      if (
+        decoded.participantId === participantId &&
+        (!decoded.roomId || String(decoded.roomId) === String(room._id))
+      ) {
         isAuthorized = true;
       } else if (
         decoded.userId &&
@@ -1526,6 +1551,7 @@ voiceRoomAudioPipeline = createVoiceRoomAudioPipeline({
   VoiceRoom,
   getPublicVoiceRoom,
   getVoiceRoomParticipant,
+  findVoiceRoomByIdOrInvite,
 });
 
 const roomMessageRateLimit = createOperationRateLimit({
@@ -1585,7 +1611,10 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
     let isAuthorized = false;
     try {
       const decoded = jwt.verify(token, JWT_SECRET);
-      if (decoded.participantId === participantId) {
+      if (
+        decoded.participantId === participantId &&
+        (!decoded.roomId || String(decoded.roomId) === String(room._id))
+      ) {
         isAuthorized = true;
       } else if (
         decoded.userId &&
@@ -1651,9 +1680,13 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
     });
   } catch (error) {
     console.error("Voice Room message error:", error);
-
-    res.status(500).json({
-      error: "CallBuddy could not process the Voice Room message.",
+    const formatted = formatLlmError(
+      error,
+      getLlmModel(),
+      "CallBuddy could not process the Voice Room message."
+    );
+    res.status(formatted.status).json({
+      error: formatted.error,
     });
   }
 });
@@ -1708,8 +1741,9 @@ app.post("/api/chat", authRequired, chatRateLimit, async (req, res) => {
       content: item.content,
     }));
 
+    const llmModel = getLlmModel();
     const completion = await groq.chat.completions.create({
-      model: "llama-3.1-8b-instant",
+      model: llmModel,
       messages: [
         { role: "system", content: SYSTEM_PROMPT },
         ...recentMessages,
@@ -1744,8 +1778,13 @@ app.post("/api/chat", authRequired, chatRateLimit, async (req, res) => {
     });
   } catch (error) {
     console.error("Groq / chat error:", error);
-    res.status(500).json({
-      error: "Something went wrong while talking to CallBuddy AI.",
+    const formatted = formatLlmError(
+      error,
+      getLlmModel(),
+      "Something went wrong while talking to CallBuddy AI."
+    );
+    res.status(formatted.status).json({
+      error: formatted.error,
     });
   }
 });
@@ -1770,8 +1809,9 @@ app.post("/api/call-preview", authRequired, callPreviewRateLimit, async (req, re
       });
     }
 
+    const llmModel = getLlmModel();
     const completion = await groq.chat.completions.create({
-      model: "llama-3.1-8b-instant",
+      model: llmModel,
       messages: [
         {
           role: "system",
@@ -1823,8 +1863,13 @@ Opening script: ${script || "No custom opening script provided."}
     res.json({ preview });
   } catch (error) {
     console.error("Call preview error:", error);
-    res.status(500).json({
-      error: "Could not generate the call preview.",
+    const formatted = formatLlmError(
+      error,
+      getLlmModel(),
+      "Could not generate the call preview."
+    );
+    res.status(formatted.status).json({
+      error: formatted.error,
     });
   }
 });
@@ -1895,12 +1940,18 @@ app.get("/api/voice-archive/:roomId", authRequired, async (req, res) => {
 });
 
 if (require.main === module) {
+  const mongoUri = process.env.MONGODB_URI || process.env.MONGO_URI;
+  if (!mongoUri) {
+    console.error("FATAL: MONGODB_URI environment variable is missing.");
+    process.exit(1);
+  }
+
   mongoose
-    .connect(process.env.MONGODB_URI)
+    .connect(mongoUri)
     .then(() => {
-      console.log("✅ MongoDB Connected!");
+      console.info("✅ MongoDB Connected!");
       server.listen(PORT, () => {
-        console.log(`CallBuddy AI server running at http://localhost:${PORT}`);
+        console.info(`CallBuddy AI server running at http://localhost:${PORT}`);
       });
     })
     .catch((err) => {

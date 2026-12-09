@@ -1,4 +1,5 @@
 const { createVoiceRoomAiReply } = require("./voiceRoomAi");
+const { getLlmModel, formatLlmError } = require("./llmConfig");
 
 const MAX_CHUNK_BYTES = Number(process.env.VOICE_CHUNK_MAX_BYTES || 2_000_000);
 const MIN_CHUNK_INTERVAL_MS = Number(
@@ -37,6 +38,7 @@ function createVoiceRoomAudioPipeline({
   VoiceRoom,
   getPublicVoiceRoom,
   getVoiceRoomParticipant,
+  findVoiceRoomByIdOrInvite,
 }) {
   const lastChunkAt = new Map();
   const lastTranscriptByParticipant = new Map();
@@ -110,24 +112,45 @@ function createVoiceRoomAudioPipeline({
       const aiSpeakerMode =
         payload.aiSpeakerMode === "shared" ? "shared" : "private";
       const audioBuffer = toBuffer(payload.chunk);
+      const rawRoomId = roomId ? String(roomId) : "";
 
-      if (!roomId || !participantId || !audioBuffer) {
+      if (!rawRoomId || !participantId || !audioBuffer) {
         emitSpeechError(socket, "Invalid audio payload.");
-        return;
-      }
-
-      // Security check: socket must belong to room
-      if (!socket.rooms.has(`voice-room:${roomId}`)) {
-        emitSpeechError(socket, "Socket is not joined to this Voice Room.");
         return;
       }
 
       // Security check: verified identity on socket must match payload
       const verifiedParticipantId = socket.data?.verifiedParticipantId;
-      const verifiedRoomId = socket.data?.verifiedRoomId;
+      const verifiedRoomId = socket.data?.verifiedRoomId
+        ? String(socket.data.verifiedRoomId)
+        : null;
+      const verifiedInviteCode = socket.data?.verifiedInviteCode
+        ? String(socket.data.verifiedInviteCode)
+        : null;
 
-      if (verifiedRoomId && String(verifiedRoomId) !== String(roomId)) {
-        emitSpeechError(socket, "Unauthorized room target.");
+      let targetRoomId = rawRoomId;
+      if (verifiedRoomId) {
+        if (
+          rawRoomId === verifiedRoomId ||
+          (verifiedInviteCode && rawRoomId === verifiedInviteCode)
+        ) {
+          targetRoomId = verifiedRoomId;
+        } else if (findVoiceRoomByIdOrInvite) {
+          const resolvedRoom = await findVoiceRoomByIdOrInvite(rawRoomId);
+          if (!resolvedRoom || String(resolvedRoom._id) !== verifiedRoomId) {
+            emitSpeechError(socket, "Unauthorized room target.");
+            return;
+          }
+          targetRoomId = verifiedRoomId;
+        } else {
+          emitSpeechError(socket, "Unauthorized room target.");
+          return;
+        }
+      }
+
+      // Security check: socket must belong to the canonical room
+      if (!socket.rooms.has(`voice-room:${targetRoomId}`)) {
+        emitSpeechError(socket, "Socket is not joined to this Voice Room.");
         return;
       }
 
@@ -151,7 +174,7 @@ function createVoiceRoomAudioPipeline({
 
       lastChunkAt.set(rateKey, now);
 
-      const bufferKey = `${roomId}:${participantId}`;
+      const bufferKey = `${targetRoomId}:${participantId}`;
       const socketKeys = socketBufferKeys.get(socket.id) || new Set();
       socketKeys.add(bufferKey);
       socketBufferKeys.set(socket.id, socketKeys);
@@ -186,13 +209,16 @@ function createVoiceRoomAudioPipeline({
           ? existingBuffer.chunks[0]
           : Buffer.concat(existingBuffer.chunks, existingBuffer.bytes);
 
-      const room = await VoiceRoom.findById(roomId);
+      const room = findVoiceRoomByIdOrInvite
+        ? await findVoiceRoomByIdOrInvite(targetRoomId)
+        : await VoiceRoom.findById(targetRoomId);
 
       if (!room || room.status === "ended") {
         emitSpeechError(socket, "Voice Room is not active.");
         return;
       }
 
+      const canonicalRoomId = String(room._id || targetRoomId);
       const participant = getVoiceRoomParticipant(room, participantId);
 
       if (!participant) {
@@ -201,7 +227,7 @@ function createVoiceRoomAudioPipeline({
       }
 
       // Resource abuse check: limit STT API calls per participant and room
-      if (!checkSttRateLimit(String(roomId), participant.participantId, now)) {
+      if (!checkSttRateLimit(canonicalRoomId, participant.participantId, now)) {
         emitSpeechError(
           socket,
           "Speech processing rate limit reached. Please pause a moment."
@@ -219,7 +245,7 @@ function createVoiceRoomAudioPipeline({
         return;
       }
 
-      const duplicateKey = `${roomId}:${participantId}`;
+      const duplicateKey = `${canonicalRoomId}:${participantId}`;
       const previousTranscript = lastTranscriptByParticipant.get(duplicateKey);
       const normalizedText = transcriptText.toLowerCase();
 
@@ -300,7 +326,7 @@ function createVoiceRoomAudioPipeline({
         participantId: participant.participantId,
       });
 
-      const freshRoom = await VoiceRoom.findById(roomId);
+      const freshRoom = await VoiceRoom.findById(canonicalRoomId);
       const reply = await createVoiceRoomAiReply({
         client: llmClient,
         room: freshRoom || room,
@@ -332,7 +358,12 @@ function createVoiceRoomAudioPipeline({
       });
     } catch (error) {
       console.error("Voice Room audio pipeline error:", error);
-      emitSpeechError(socket, "Could not process voice audio.");
+      const formatted = formatLlmError(
+        error,
+        getLlmModel(),
+        "Could not process voice audio."
+      );
+      emitSpeechError(socket, formatted.error);
     }
   }
 

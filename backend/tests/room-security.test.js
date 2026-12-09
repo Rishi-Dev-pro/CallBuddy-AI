@@ -57,13 +57,32 @@ test("Room Access & Authorization Security Suite", async (t) => {
     ],
   };
 
-  await t.test("getPublicVoiceRoom outputs inviteCode and maps participants/transcripts", () => {
+  await t.test("getPublicVoiceRoom outputs inviteCode, hostParticipantId, totalParticipantCount, and maps participants/transcripts", () => {
     const pub = getPublicVoiceRoom(mockRoom);
     assert.equal(pub.inviteCode, "a1b2c3d4e5");
     assert.equal(pub.title, "Secret Strategy Call");
+    assert.equal(pub.hostParticipantId, "part_host_1");
+    assert.equal(pub.totalParticipantCount, 2);
     assert.equal(pub.participants.length, 2);
     assert.equal(pub.transcript.length, 2);
     assert.equal(pub.transcript[0].content, "Top secret API keys and company plans.");
+  });
+
+  await t.test("getPublicVoiceRoom preserves totalParticipantCount after all participants leave an ended room", () => {
+    const endedRoom = {
+      ...mockRoom,
+      status: "ended",
+      endedAt: new Date(),
+      participants: mockRoom.participants.map((p) => ({
+        ...p,
+        leftAt: new Date(),
+      })),
+    };
+    const pub = getPublicVoiceRoom(endedRoom);
+    assert.equal(pub.participants.length, 0);
+    assert.equal(pub.recentlyLeft.length, 2);
+    assert.equal(pub.totalParticipantCount, 2);
+    assert.equal(pub.hostParticipantId, "part_host_1");
   });
 
   await t.test("Non-member preview shields transcript and participant identities", () => {
