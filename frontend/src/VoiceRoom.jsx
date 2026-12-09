@@ -11,7 +11,6 @@ import {
   Users,
   Volume2,
   Waves,
-  X,
 } from "lucide-react";
 import "./VoiceRoom.css";
 
@@ -73,14 +72,16 @@ function getSupportedAudioMimeType() {
   );
 }
 
-function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
-  const roomId = useMemo(getRoomIdFromPath, []);
+function VoiceRoom({ token, currentUser, isAuthLoading = false }) {
+  const urlRoomId = useMemo(() => getRoomIdFromPath(), []);
 
   const [room, setRoom] = useState(null);
   const [participant, setParticipant] = useState(null);
   const [guestName, setGuestName] = useState("");
-  const [status, setStatus] = useState("CONNECTING");
-  const [error, setError] = useState("");
+  const [status, setStatus] = useState(urlRoomId ? "CONNECTING" : "LINK ERROR");
+  const [error, setError] = useState(
+    urlRoomId ? "" : "This Voice Room link is incomplete."
+  );
   const [isJoining, setIsJoining] = useState(false);
   const [endScreen, setEndScreen] = useState(null);
   
@@ -127,9 +128,20 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
   const isThinkingRef = useRef(false);
 
   const [isTranscriptAtBottom, setIsTranscriptAtBottom] = useState(true);
-  const [hasNewTranscript, setHasNewTranscript] = useState(false);
+  const [lastReadTranscriptCount, setLastReadTranscriptCount] = useState(0);
 
+  const canonicalRoomId = room?.id || urlRoomId;
+  const canonicalRoomIdRef = useRef(canonicalRoomId);
   const effectiveToken = token || participant?.roomToken;
+  const effectiveTokenRef = useRef(effectiveToken);
+
+  useEffect(() => {
+    canonicalRoomIdRef.current = canonicalRoomId;
+  }, [canonicalRoomId]);
+
+  useEffect(() => {
+    effectiveTokenRef.current = effectiveToken;
+  }, [effectiveToken]);
 
   const authHeaders = useMemo(() => {
     return effectiveToken
@@ -171,42 +183,40 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
     );
   };
 
-  const publishPrivacyState = useCallback(
-    (override = {}) => {
-      if (!roomId || !participantRef.current?.participantId) return;
+  const publishPrivacyState = useCallback((override = {}) => {
+    const activeRoomId = canonicalRoomIdRef.current;
+    if (!activeRoomId || !participantRef.current?.participantId) return;
 
-      const nextState = {
-        friendMicEnabled: friendMicEnabledRef.current,
-        aiMicEnabled: mediaRecorderRef.current?.state === "recording",
-        aiSpeakerMode: aiSpeakerModeRef.current,
-        aiMemoryEnabled: aiSpeakerModeRef.current === "shared",
-        aiStatus: isThinkingRef.current
-          ? "Thinking"
-          : isSpeakingRef.current
-          ? "Speaking"
-          : "Idle",
-        ...override,
-      };
+    const nextState = {
+      friendMicEnabled: friendMicEnabledRef.current,
+      aiMicEnabled: mediaRecorderRef.current?.state === "recording",
+      aiSpeakerMode: aiSpeakerModeRef.current,
+      aiMemoryEnabled: aiSpeakerModeRef.current === "shared",
+      aiStatus: isThinkingRef.current
+        ? "Thinking"
+        : isSpeakingRef.current
+        ? "Speaking"
+        : "Idle",
+      ...override,
+    };
 
-      setPrivacyStates((current) => ({
-        ...current,
-        [participantRef.current.participantId]: {
-          participant: participantRef.current,
-          state: nextState,
-          updatedAt: new Date().toISOString(),
-        },
-      }));
-
-      socketRef.current?.emit("voice-room:privacy-state", {
-        roomId,
+    setPrivacyStates((current) => ({
+      ...current,
+      [participantRef.current.participantId]: {
         participant: participantRef.current,
         state: nextState,
-      });
-    },
-    [roomId]
-  );
+        updatedAt: new Date().toISOString(),
+      },
+    }));
 
-  const closePeerConnection = (peerId) => {
+    socketRef.current?.emit("voice-room:privacy-state", {
+      roomId: activeRoomId,
+      participant: participantRef.current,
+      state: nextState,
+    });
+  }, []);
+
+  const closePeerConnection = useCallback((peerId) => {
     const peerConnection = peerConnectionsRef.current.get(peerId);
 
     if (peerConnection) {
@@ -222,75 +232,74 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       audioElement.srcObject = null;
       audioElement.remove();
     }
-  };
+  }, []);
 
-  const createPeerConnection = (peerId) => {
-    const existingConnection = peerConnectionsRef.current.get(peerId);
+  const createPeerConnection = useCallback(
+    (peerId) => {
+      const existingConnection = peerConnectionsRef.current.get(peerId);
 
-    if (existingConnection) {
-      return existingConnection;
-    }
-    console.log(
-  "Local tracks:",
-  localStreamRef.current?.getAudioTracks().length
-);
-
-    const peerConnection = new RTCPeerConnection({
-      iceServers: [
-        { urls: "stun:stun.l.google.com:19302" },
-        { urls: "stun:stun1.l.google.com:19302" },
-      ],
-    });
-
-    localStreamRef.current?.getTracks().forEach((track) => {
-      peerConnection.addTrack(track, localStreamRef.current);
-    });
-
-    peerConnection.onicecandidate = (event) => {
-      if (event.candidate && socketRef.current?.connected) {
-        socketRef.current.emit("webrtc:ice-candidate", {
-          targetPeerId: peerId,
-          candidate: event.candidate,
-        });
-      }
-    };
-
-    peerConnection.ontrack = (event) => {
-      const remoteStream = event.streams[0];
-
-      if (!remoteStream || !remoteAudioContainerRef.current) return;
-
-      let audioElement = document.getElementById(`callbuddy-peer-${peerId}`);
-
-      if (!audioElement) {
-        audioElement = document.createElement("audio");
-        audioElement.id = `callbuddy-peer-${peerId}`;
-        audioElement.autoplay = true;
-        audioElement.playsInline = true;
-        remoteAudioContainerRef.current.appendChild(audioElement);
+      if (existingConnection) {
+        return existingConnection;
       }
 
-      audioElement.srcObject = remoteStream;
+      const peerConnection = new RTCPeerConnection({
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" },
+        ],
+      });
 
-      audioElement.play().catch(() => {});
-    };
+      localStreamRef.current?.getTracks().forEach((track) => {
+        peerConnection.addTrack(track, localStreamRef.current);
+      });
 
-    peerConnection.onconnectionstatechange = () => {
-      if (
-        ["failed", "closed", "disconnected"].includes(
-          peerConnection.connectionState
-        )
-      ) {
-        closePeerConnection(peerId);
-      }
-    };
+      peerConnection.onicecandidate = (event) => {
+        if (event.candidate && socketRef.current?.connected) {
+          socketRef.current.emit("webrtc:ice-candidate", {
+            targetPeerId: peerId,
+            candidate: event.candidate,
+          });
+        }
+      };
 
-    peerConnectionsRef.current.set(peerId, peerConnection);
+      peerConnection.ontrack = (event) => {
+        const remoteStream = event.streams[0];
 
-    return peerConnection;
-  };
+        if (!remoteStream || !remoteAudioContainerRef.current) return;
 
-  const startLiveAudio = async () => {
+        let audioElement = document.getElementById(`callbuddy-peer-${peerId}`);
+
+        if (!audioElement) {
+          audioElement = document.createElement("audio");
+          audioElement.id = `callbuddy-peer-${peerId}`;
+          audioElement.autoplay = true;
+          audioElement.playsInline = true;
+          remoteAudioContainerRef.current.appendChild(audioElement);
+        }
+
+        audioElement.srcObject = remoteStream;
+
+        audioElement.play().catch(() => {});
+      };
+
+      peerConnection.onconnectionstatechange = () => {
+        if (
+          ["failed", "closed", "disconnected"].includes(
+            peerConnection.connectionState
+          )
+        ) {
+          closePeerConnection(peerId);
+        }
+      };
+
+      peerConnectionsRef.current.set(peerId, peerConnection);
+
+      return peerConnection;
+    },
+    [closePeerConnection]
+  );
+
+  const startLiveAudio = useCallback(async () => {
     if (localStreamRef.current) return true;
 
     try {
@@ -316,15 +325,15 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       );
       return false;
     }
-  };
+  }, []);
 
-  const stopLiveAudio = () => {
+  const stopLiveAudio = useCallback(() => {
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
     localStreamRef.current = null;
     [...peerConnectionsRef.current.keys()].forEach(closePeerConnection);
-  };
+  }, [closePeerConnection]);
 
-  const startAiAudio = async () => {
+  const startAiAudio = useCallback(async () => {
     if (aiStreamRef.current) return true;
 
     try {
@@ -345,23 +354,85 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       );
       return false;
     }
-  };
+  }, []);
 
-  const stopAiAudio = () => {
+  const stopAiAudio = useCallback(() => {
     aiStreamRef.current?.getTracks().forEach((track) => track.stop());
     aiStreamRef.current = null;
-  };
+  }, []);
+
+  const stopSilenceMonitor = useCallback(() => {
+    if (silenceMonitorRef.current) {
+      window.clearInterval(silenceMonitorRef.current);
+      silenceMonitorRef.current = null;
+    }
+
+    if (segmentRestartTimerRef.current) {
+      window.clearTimeout(segmentRestartTimerRef.current);
+      segmentRestartTimerRef.current = null;
+    }
+
+    audioContextRef.current?.close().catch(() => {});
+    audioContextRef.current = null;
+    analyserRef.current = null;
+    speechDetectedRef.current = false;
+    lastVoiceActivityRef.current = 0;
+  }, []);
+
+  const speakReply = useCallback((text) => {
+    if (!("speechSynthesis" in window)) {
+      setIsThinking(false);
+      isThinkingRef.current = false;
+      return;
+    }
+
+    window.speechSynthesis.cancel();
+
+    const utterance = new SpeechSynthesisUtterance(text);
+
+    utterance.rate = 1;
+    utterance.pitch = 1;
+    utterance.volume = 1;
+
+    utterance.onstart = () => {
+      setIsThinking(false);
+      isThinkingRef.current = false;
+      setIsSpeaking(true);
+      setStatus("CALLBUDDY SPEAKING");
+    };
+
+    const finishSpeaking = () => {
+      setIsSpeaking(false);
+      if (participantRef.current) {
+        setStatus(
+          participantRef.current.isHost ? "HOST CONNECTED" : "CONNECTED"
+        );
+      }
+    };
+
+    utterance.onend = finishSpeaking;
+    utterance.onerror = finishSpeaking;
+
+    window.speechSynthesis.speak(utterance);
+  }, []);
 
   useEffect(() => {
-    if (!roomId || !participant?.participantId) return;
+    if (!room?.id || !participant?.participantId) return;
+
+    const activeRoomId = room.id;
+    const activeParticipantId = participant.participantId;
+    const activeParticipant = participantRef.current || {
+      participantId: activeParticipantId,
+    };
+    const authToken = effectiveTokenRef.current;
 
     const socket = io(API_URL, {
       transports: ["websocket", "polling"],
       auth: {
-        token: effectiveToken,
-        roomToken: participant?.roomToken,
-        roomId: room?.id || roomId,
-        participantId: participant.participantId,
+        token: authToken,
+        roomToken: activeParticipant?.roomToken,
+        roomId: activeRoomId,
+        participantId: activeParticipantId,
       },
     });
 
@@ -377,8 +448,8 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       }
 
       socket.emit("voice-room:join", {
-        roomId,
-        participant,
+        roomId: activeRoomId,
+        participant: participantRef.current || activeParticipant,
       });
 
       window.setTimeout(() => publishPrivacyState(), 0);
@@ -452,6 +523,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       if (joined?.name || joined?.participantName) {
         addTimelineEvent(`${joined.name || joined.participantName} joined.`);
       }
+      publishPrivacyState();
     });
 
     socket.on("voice-room:participant-left", ({ participant: left }) => {
@@ -546,7 +618,9 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
     socket.on("voice-room:ended", ({ room: endedRoom }) => {
       setRoom(endedRoom);
 
-      mediaRecorderRef.current?.stop();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
       stopSilenceMonitor();
       stopAiAudio();
       stopLiveAudio();
@@ -561,15 +635,15 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       setStatus("ROOM ENDED");
 
       if (!participantRef.current?.isHost) {
-        sessionStorage.removeItem(`callbuddy_voice_${roomId}`);
+        sessionStorage.removeItem(`callbuddy_voice_${urlRoomId}`);
         setEndScreen("guest");
       }
     });
 
     return () => {
       socket.emit("voice-room:leave", {
-        roomId,
-        participant,
+        roomId: activeRoomId,
+        participant: participantRef.current || activeParticipant,
       });
 
       stopLiveAudio();
@@ -580,14 +654,28 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
         socketRef.current = null;
       }
 
-      mediaRecorderRef.current?.stop();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
       stopSilenceMonitor();
       stopAiAudio();
       if ("speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, [roomId, participant?.participantId, publishPrivacyState]);
+  }, [
+    room?.id,
+    urlRoomId,
+    participant?.participantId,
+    publishPrivacyState,
+    createPeerConnection,
+    closePeerConnection,
+    startLiveAudio,
+    stopLiveAudio,
+    stopAiAudio,
+    stopSilenceMonitor,
+    speakReply,
+  ]);
 
   useEffect(() => {
     isSpeakingRef.current = isSpeaking;
@@ -601,19 +689,22 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
     publishPrivacyState();
   }, [friendMicEnabled, isListening, isThinking, isSpeaking, aiSpeakerMode, publishPrivacyState]);
 
+  const visibleTranscript = useMemo(
+    () => [...(room?.transcript || []), ...privateTranscript],
+    [room?.transcript, privateTranscript]
+  );
+
+  const hasNewTranscript =
+    !isTranscriptAtBottom && visibleTranscript.length > lastReadTranscriptCount;
+
   useEffect(() => {
-    if (!isTranscriptAtBottom) {
-      if (visibleTranscript.length > 0) {
-        setHasNewTranscript(true);
-      }
-      return;
-    }
+    if (!isTranscriptAtBottom) return;
 
     transcriptEndRef.current?.scrollIntoView({
       behavior: "smooth",
       block: "end",
     });
-  }, [room?.transcript, privateTranscript, liveSpeech, isListening, isSpeaking, isThinking, isTranscriptAtBottom]);
+  }, [visibleTranscript.length, liveSpeech, isListening, isSpeaking, isThinking, isTranscriptAtBottom]);
 
   const handleTranscriptScroll = () => {
     const element = transcriptListRef.current;
@@ -623,16 +714,20 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       element.scrollHeight - element.scrollTop - element.clientHeight;
     const nearBottom = distanceFromBottom < 80;
 
-    setIsTranscriptAtBottom(nearBottom);
-
     if (nearBottom) {
-      setHasNewTranscript(false);
+      setIsTranscriptAtBottom(true);
+      setLastReadTranscriptCount(visibleTranscript.length);
+    } else {
+      if (isTranscriptAtBottom) {
+        setLastReadTranscriptCount(visibleTranscript.length);
+      }
+      setIsTranscriptAtBottom(false);
     }
   };
 
   const scrollTranscriptToBottom = () => {
     setIsTranscriptAtBottom(true);
-    setHasNewTranscript(false);
+    setLastReadTranscriptCount(visibleTranscript.length);
     transcriptEndRef.current?.scrollIntoView({
       behavior: "smooth",
       block: "end",
@@ -640,21 +735,16 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
   };
 
   const loadRoom = useCallback(async () => {
-    if (!roomId) {
-      setError("This Voice Room link is incomplete.");
-      setStatus("LINK ERROR");
-      return;
-    }
+    if (!urlRoomId) return;
 
     try {
-      const response = await axios.get(`${API_URL}/api/voice-rooms/${roomId}`, authHeaders);
+      const response = await axios.get(`${API_URL}/api/voice-rooms/${urlRoomId}`, authHeaders);
       const loadedRoom = response.data.room;
 
       setRoom(loadedRoom);
 
       if (loadedRoom.status === "ended") {
         setStatus("ROOM ENDED");
-        // FIX: Hard stop initialization if the room is already dead
         setIsInitializing(false);
       }
     } catch (requestError) {
@@ -665,114 +755,144 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       );
       setStatus("OFFLINE");
     }
-  }, [roomId, authHeaders]);
+  }, [urlRoomId, authHeaders]);
 
   /* UNIVERSAL INITIALIZATION ENGINE */
   useEffect(() => {
-    if (!room || !roomId) return;
-    
-    if (room.status === "ended") {
-      setIsInitializing(false);
-      return;
-    }
+    if (!room || !urlRoomId) return;
+    if (isAuthLoading || !isInitializing) return;
 
-    if (isAuthLoading) return;
-    if (!isInitializing) return;
+    let cancelled = false;
 
-    const storedParticipant = getStoredParticipant(roomId);
+    const initializeParticipant = async () => {
+      await Promise.resolve();
+      if (cancelled) return;
 
-    // 1. Restore from session storage if it exists
-    if (storedParticipant?.participantId) {
-      setParticipant(storedParticipant);
-      setStatus(storedParticipant.isHost ? "HOST CONNECTED" : "CONNECTED");
-      setIsInitializing(false);
-      return;
-    }
-
-    // 2. Handle logged-in users (Host OR Friend)
-    if (currentUser) {
-      const isRoomHost = String(room.hostUserId) === String(currentUser.id);
-
-      if (isRoomHost) {
-        // HOST SETUP
-        const hostParticipant = room.participants?.find((item) => item.isHost);
-
-        if (hostParticipant) {
-          const restoredHost = {
-            ...hostParticipant,
-            participantName: currentUser.name,
-            isLoggedIn: true,
-            isHost: true,
-          };
-
-          setParticipant(restoredHost);
-          saveParticipant(roomId, restoredHost);
-          setStatus("HOST CONNECTED");
-        }
+      if (room.status === "ended") {
         setIsInitializing(false);
-      } else {
-        // FRIEND SETUP
+        return;
+      }
+
+      const storedParticipant = getStoredParticipant(urlRoomId);
+
+      // 1. Restore from session storage only when an auth/room token is actually available
+      const hasValidSessionAuth = storedParticipant?.participantId
+        ? storedParticipant.isLoggedIn
+          ? Boolean(token)
+          : Boolean(storedParticipant.roomToken)
+        : false;
+
+      if (hasValidSessionAuth) {
+        setParticipant(storedParticipant);
+        setStatus(storedParticipant.isHost ? "HOST CONNECTED" : "CONNECTED");
+        setIsInitializing(false);
+        return;
+      }
+
+      if (storedParticipant?.participantId) {
+        sessionStorage.removeItem(`callbuddy_voice_${urlRoomId}`);
+      }
+
+      // 2. Handle logged-in users (Host OR Friend)
+      if (currentUser) {
+        const isRoomHost = String(room.hostUserId) === String(currentUser.id);
+
+        if (isRoomHost) {
+          const hostParticipant = room.participants?.find((item) => item.isHost);
+
+          if (hostParticipant) {
+            const restoredHost = {
+              ...hostParticipant,
+              participantName: currentUser.name,
+              isLoggedIn: true,
+              isHost: true,
+            };
+
+            setParticipant(restoredHost);
+            saveParticipant(urlRoomId, restoredHost);
+            setStatus("HOST CONNECTED");
+          }
+          setIsInitializing(false);
+          return;
+        }
+
         const existingFriend = room.participants?.find(
           (item) => String(item.userId) === String(currentUser.id) && !item.isHost
         );
 
         if (existingFriend) {
-          // FIX: Explicitly shape the restored friend object to match a new joiner
           const restoredFriend = {
             ...existingFriend,
             participantName: existingFriend.name,
             isLoggedIn: true,
           };
-          
+
           setParticipant(restoredFriend);
-          saveParticipant(roomId, restoredFriend);
+          saveParticipant(urlRoomId, restoredFriend);
           setStatus("CONNECTED");
           setIsInitializing(false);
-        } else {
-          // New friend joining for the first time
-          const autoJoinFriend = async () => {
-            try {
-              setStatus("AUTO JOINING...");
-              const response = await axios.post(
-                `${API_URL}/api/voice-rooms/${roomId}/join`,
-                { name: currentUser.name },
-                authHeaders
-              );
-
-              const joinedParticipant = response.data.participant;
-              setParticipant(joinedParticipant);
-              setRoom((prev) => response.data.room || prev);
-              saveParticipant(roomId, joinedParticipant);
-
-              setStatus("CONNECTED");
-            } catch (requestError) {
-              console.error("Auto-join failed:", requestError);
-              setStatus("ROOM READY");
-            } finally {
-              setIsInitializing(false);
-            }
-          };
-
-          autoJoinFriend();
+          return;
         }
+
+        try {
+          setStatus("AUTO JOINING...");
+          const response = await axios.post(
+            `${API_URL}/api/voice-rooms/${room.id || urlRoomId}/join`,
+            { name: currentUser.name },
+            authHeaders
+          );
+
+          if (cancelled) return;
+
+          const joinedParticipant = response.data.participant;
+          setParticipant(joinedParticipant);
+          setRoom((prev) => response.data.room || prev);
+          saveParticipant(urlRoomId, joinedParticipant);
+          setStatus("CONNECTED");
+        } catch (requestError) {
+          console.error("Auto-join failed:", requestError);
+          if (!cancelled) {
+            setStatus("ROOM READY");
+          }
+        } finally {
+          if (!cancelled) {
+            setIsInitializing(false);
+          }
+        }
+        return;
       }
-    } else {
+
       // 3. Unauthenticated guest -> Drop lock, show the join form
       setStatus("ROOM READY");
       setIsInitializing(false);
-    }
-  }, [room, currentUser, roomId, isInitializing, authHeaders, isAuthLoading]);
+    };
+
+    initializeParticipant();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [room, currentUser, token, urlRoomId, isInitializing, authHeaders, isAuthLoading]);
 
   useEffect(() => {
-    loadRoom();
+    let active = true;
+
+    Promise.resolve().then(() => {
+      if (active) {
+        loadRoom();
+      }
+    });
 
     const refreshTimer = window.setInterval(() => {
       loadRoom();
-    }, 30000); 
+    }, 30000);
 
     return () => {
+      active = false;
       window.clearInterval(refreshTimer);
-      mediaRecorderRef.current?.stop();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
       stopSilenceMonitor();
       stopAiAudio();
 
@@ -780,49 +900,13 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
         window.speechSynthesis.cancel();
       }
     };
-  }, [loadRoom]);
-
-  const speakReply = (text) => {
-    if (!("speechSynthesis" in window)) {
-      setIsThinking(false);
-      isThinkingRef.current = false;
-      return;
-    }
-
-    window.speechSynthesis.cancel();
-
-    const utterance = new SpeechSynthesisUtterance(text);
-
-    utterance.rate = 1;
-    utterance.pitch = 1;
-    utterance.volume = 1;
-
-    utterance.onstart = () => {
-      setIsThinking(false);
-      isThinkingRef.current = false;
-      setIsSpeaking(true);
-      setStatus("CALLBUDDY SPEAKING");
-    };
-
-    const finishSpeaking = () => {
-      setIsSpeaking(false);
-      if (participantRef.current) {
-        setStatus(
-          participantRef.current.isHost ? "HOST CONNECTED" : "CONNECTED"
-        );
-      }
-    };
-
-    utterance.onend = finishSpeaking;
-    utterance.onerror = finishSpeaking;
-
-    window.speechSynthesis.speak(utterance);
-  };
+  }, [loadRoom, stopSilenceMonitor, stopAiAudio]);
 
   const joinRoom = async (event = null) => {
     event?.preventDefault();
 
-    if (isJoining || !roomId || room?.status === "ended") return;
+    const activeRoomId = room?.id || urlRoomId;
+    if (isJoining || !activeRoomId || room?.status === "ended") return;
 
     const typedName = currentUser ? currentUser.name : guestName.trim();
 
@@ -835,7 +919,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
 
     try {
       const response = await axios.post(
-        `${API_URL}/api/voice-rooms/${roomId}/join`,
+        `${API_URL}/api/voice-rooms/${activeRoomId}/join`,
         { name: typedName },
         authHeaders
       );
@@ -844,7 +928,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
 
       setParticipant(joinedParticipant);
       setRoom(response.data.room);
-      saveParticipant(roomId, joinedParticipant);
+      saveParticipant(urlRoomId, joinedParticipant);
 
       setStatus("CONNECTED");
     } catch (requestError) {
@@ -859,11 +943,11 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
     }
   };
 
-  
-  const emitAudioSegment = async (blob) => {
+  const emitAudioSegment = useCallback(async (blob) => {
+    const activeRoomId = canonicalRoomIdRef.current;
     if (
       !blob?.size ||
-      !roomId ||
+      !activeRoomId ||
       !participantRef.current?.participantId ||
       !socketRef.current?.connected ||
       isSpeakingRef.current
@@ -875,7 +959,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       const chunk = await blob.arrayBuffer();
 
       socketRef.current.emit("voice-room:audio-chunk", {
-        roomId,
+        roomId: activeRoomId,
         participantId: participantRef.current.participantId,
         mimeType: recordingMimeTypeRef.current || blob.type || "audio/webm",
         aiSpeakerMode: aiSpeakerModeRef.current,
@@ -886,103 +970,90 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       console.error("Could not upload audio segment:", chunkError);
       setStatus("VOICE ERROR");
     }
-  };
+  }, []);
 
-  const stopSilenceMonitor = () => {
-    if (silenceMonitorRef.current) {
-      window.clearInterval(silenceMonitorRef.current);
-      silenceMonitorRef.current = null;
-    }
-
-    if (segmentRestartTimerRef.current) {
-      window.clearTimeout(segmentRestartTimerRef.current);
-      segmentRestartTimerRef.current = null;
-    }
-
-    audioContextRef.current?.close().catch(() => {});
-    audioContextRef.current = null;
-    analyserRef.current = null;
-    speechDetectedRef.current = false;
-    lastVoiceActivityRef.current = 0;
-  };
-
-  const stopCurrentAiSegment = (shouldUpload = false) => {
+  const stopCurrentAiSegment = useCallback((shouldUpload = false) => {
     const recorder = mediaRecorderRef.current;
 
     if (!recorder || recorder.state === "inactive") return;
 
     shouldUploadSegmentRef.current = shouldUpload;
     recorder.stop();
-  };
+  }, []);
 
-  const scheduleNextAiSegment = () => {
+  const startSilenceMonitor = useCallback(
+    (stream, recorder) => {
+      stopSilenceMonitor();
+
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+
+      if (!AudioContext) return;
+
+      const audioContext = new AudioContext();
+      const analyser = audioContext.createAnalyser();
+      const source = audioContext.createMediaStreamSource(stream);
+
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      audioContextRef.current = audioContext;
+      analyserRef.current = analyser;
+
+      const samples = new Uint8Array(analyser.fftSize);
+
+      silenceMonitorRef.current = window.setInterval(() => {
+        if (recorder.state !== "recording") return;
+
+        analyser.getByteTimeDomainData(samples);
+
+        let sum = 0;
+
+        for (const sample of samples) {
+          const normalized = (sample - 128) / 128;
+          sum += normalized * normalized;
+        }
+
+        const volume = Math.sqrt(sum / samples.length);
+        const now = Date.now();
+        const segmentAge = now - segmentStartedAtRef.current;
+
+        if (volume > 0.026) {
+          speechDetectedRef.current = true;
+          segmentHadSpeechRef.current = true;
+          lastVoiceActivityRef.current = now;
+          return;
+        }
+
+        const pausedLongEnough =
+          speechDetectedRef.current &&
+          lastVoiceActivityRef.current &&
+          now - lastVoiceActivityRef.current > 1700 &&
+          now - lastFinalChunkAtRef.current > 1900 &&
+          segmentAge > 900;
+
+        const maxSegmentReached = segmentHadSpeechRef.current && segmentAge > 18000;
+
+        if (pausedLongEnough || maxSegmentReached) {
+          lastFinalChunkAtRef.current = now;
+          speechDetectedRef.current = false;
+          stopCurrentAiSegment(true);
+        }
+      }, 180);
+    },
+    [stopSilenceMonitor, stopCurrentAiSegment]
+  );
+
+  const startAiSegmentRef = useRef(null);
+
+  const scheduleNextAiSegment = useCallback(() => {
     if (!aiMicEnabledRef.current || segmentRestartTimerRef.current) return;
 
     segmentRestartTimerRef.current = window.setTimeout(() => {
       segmentRestartTimerRef.current = null;
-      startAiSegment();
+      startAiSegmentRef.current?.();
     }, 140);
-  };
+  }, []);
 
-  const startSilenceMonitor = (stream, recorder) => {
-    stopSilenceMonitor();
-
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-
-    if (!AudioContext) return;
-
-    const audioContext = new AudioContext();
-    const analyser = audioContext.createAnalyser();
-    const source = audioContext.createMediaStreamSource(stream);
-
-    analyser.fftSize = 1024;
-    source.connect(analyser);
-    audioContextRef.current = audioContext;
-    analyserRef.current = analyser;
-
-    const samples = new Uint8Array(analyser.fftSize);
-
-    silenceMonitorRef.current = window.setInterval(() => {
-      if (recorder.state !== "recording") return;
-
-      analyser.getByteTimeDomainData(samples);
-
-      let sum = 0;
-
-      for (const sample of samples) {
-        const normalized = (sample - 128) / 128;
-        sum += normalized * normalized;
-      }
-
-      const volume = Math.sqrt(sum / samples.length);
-      const now = Date.now();
-      const segmentAge = now - segmentStartedAtRef.current;
-
-      if (volume > 0.026) {
-        speechDetectedRef.current = true;
-        segmentHadSpeechRef.current = true;
-        lastVoiceActivityRef.current = now;
-        return;
-      }
-
-      const pausedLongEnough =
-        speechDetectedRef.current &&
-        lastVoiceActivityRef.current &&
-        now - lastVoiceActivityRef.current > 1700 &&
-        now - lastFinalChunkAtRef.current > 1900 &&
-        segmentAge > 900;
-
-      const maxSegmentReached = segmentHadSpeechRef.current && segmentAge > 18000;
-
-      if (pausedLongEnough || maxSegmentReached) {
-        lastFinalChunkAtRef.current = now;
-        speechDetectedRef.current = false;
-        stopCurrentAiSegment(true);
-      }
-    }, 180);
-  };
-
-  const startAiSegment = () => {
+  const startAiSegment = useCallback(() => {
     if (
       !aiMicEnabledRef.current ||
       !participantRef.current ||
@@ -1074,7 +1145,17 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
         "Could not start AI listening. Please check microphone permission and try again."
       );
     }
-  };
+  }, [
+    emitAudioSegment,
+    scheduleNextAiSegment,
+    startSilenceMonitor,
+    stopAiAudio,
+    stopSilenceMonitor,
+  ]);
+
+  useEffect(() => {
+    startAiSegmentRef.current = startAiSegment;
+  }, [startAiSegment]);
 
   const startRecording = async () => {
     if (
@@ -1082,30 +1163,31 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       !socketRef.current?.connected ||
       aiMicEnabledRef.current
     ) {
-      return;
+      return false;
     }
 
     if (!window.MediaRecorder) {
       window.alert(
         "Audio recording is not supported in this browser. Please update your browser and try again."
       );
-      return;
+      return false;
     }
 
     const audioReady = await startAiAudio();
 
     if (!audioReady || !aiStreamRef.current) {
       setStatus("MICROPHONE BLOCKED");
-      return;
+      return false;
     }
 
     aiMicEnabledRef.current = true;
     setIsListening(true);
     publishPrivacyState({ aiMicEnabled: true });
     startAiSegment();
+    return true;
   };
 
-  const stopRecording = () => {
+  const stopRecording = (uploadPending = true) => {
     aiMicEnabledRef.current = false;
 
     if (segmentRestartTimerRef.current) {
@@ -1113,7 +1195,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       segmentRestartTimerRef.current = null;
     }
 
-    stopCurrentAiSegment(segmentHadSpeechRef.current);
+    stopCurrentAiSegment(uploadPending && segmentHadSpeechRef.current);
 
     if (!mediaRecorderRef.current || mediaRecorderRef.current.state === "inactive") {
       mediaRecorderRef.current = null;
@@ -1138,7 +1220,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
   publishPrivacyState({ friendMicEnabled: nextValue });
 };
 
- const toggleAiMic = () => {
+ const toggleAiMic = async () => {
   if (
     !participant ||
     room?.status === "ended" ||
@@ -1154,7 +1236,8 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
     );
     publishPrivacyState({ aiMicEnabled: false });
   } else {
-    startRecording();
+    const started = await startRecording();
+    if (!started) return;
     addTimelineEvent(
       `${participantRef.current?.participantName || participantRef.current?.name || "You"} enabled AI Mic.`
     );
@@ -1173,7 +1256,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
   };
 
   const leaveRoom = async () => {
-    stopRecording();
+    stopRecording(false);
     stopAiAudio();
     stopLiveAudio();
 
@@ -1181,7 +1264,8 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       window.speechSynthesis.cancel();
     }
 
-    if (!participant || !roomId) {
+    const activeRoomId = canonicalRoomIdRef.current;
+    if (!participant || !activeRoomId) {
       window.location.assign("/");
       return;
     }
@@ -1195,12 +1279,12 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
         if (!confirmed) return;
 
         await axios.post(
-          `${API_URL}/api/voice-rooms/${roomId}/end`,
+          `${API_URL}/api/voice-rooms/${activeRoomId}/end`,
           {},
           authHeaders
         );
 
-        sessionStorage.removeItem(`callbuddy_voice_${roomId}`);
+        sessionStorage.removeItem(`callbuddy_voice_${urlRoomId}`);
 
         setRoom((currentRoom) =>
           currentRoom
@@ -1217,7 +1301,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
       }
 
       await axios.post(
-        `${API_URL}/api/voice-rooms/${roomId}/leave`,
+        `${API_URL}/api/voice-rooms/${activeRoomId}/leave`,
         {
           participantId: participant.participantId,
           roomToken: participant.roomToken,
@@ -1225,7 +1309,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
         authHeaders
       );
 
-      sessionStorage.removeItem(`callbuddy_voice_${roomId}`);
+      sessionStorage.removeItem(`callbuddy_voice_${urlRoomId}`);
       setParticipant(null);
       setStatus("LEFT ROOM");
       await loadRoom();
@@ -1239,7 +1323,7 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
   };
 
   const copyRoomLink = async () => {
-    const link = `${window.location.origin}/voice-room/${room?.inviteCode || roomId}`;
+    const link = `${window.location.origin}/voice-room/${room?.inviteCode || urlRoomId}`;
 
     try {
       await navigator.clipboard.writeText(link);
@@ -1273,8 +1357,6 @@ function VoiceRoom({ token, currentUser, isAuthLoading = false, onLogout }) {
     );
   }
 
-  const transcript = room?.transcript || [];
-  const visibleTranscript = [...transcript, ...privateTranscript];
   const selfPrivacyState = {
     friendMicEnabled,
     aiMicEnabled: isListening,
