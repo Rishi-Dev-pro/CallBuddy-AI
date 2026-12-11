@@ -22,6 +22,7 @@ const Session = require("./models/Session");
 const User = require("./models/User");
 const VoiceRoom = require("./models/VoiceRoom");
 const Device = require("./models/Device");
+const CallSession = require("./models/CallSession");
 const { createSpeechProvider } = require("./services/speechProvider");
 const { createVoiceRoomAudioPipeline } = require("./services/voiceRoomAudioPipeline");
 const {
@@ -45,6 +46,18 @@ const {
   registerUserDevice,
 } = require("./services/devices");
 const { createPresenceRegistry } = require("./services/presenceRegistry");
+const {
+  getSafeCallSession,
+  validateInvitePayload,
+  validateCallActionPayload,
+  parseCallHistoryQuery,
+  expireTimedOutCallSessions,
+  createCallInvitation,
+  acceptCallInvitation,
+  rejectCallInvitation,
+  cancelCallInvitation,
+  getUserCallHistory,
+} = require("./services/callSessions");
 
 require("dotenv").config();
 
@@ -184,7 +197,64 @@ const groq = new OpenAI({
 const speechProvider = createSpeechProvider({ client: groq });
 let voiceRoomAudioPipeline = null;
 const apiRateLimits = new Map();
+const callInviteRateLimits = new Map();
 const presenceRegistry = createPresenceRegistry();
+
+function emitExpiredCallSessions(expiredSessions = []) {
+  for (const session of expiredSessions || []) {
+    const safeCall = getSafeCallSession(session);
+    const payload = {
+      call: safeCall,
+      status: "missed",
+      reason: safeCall.endReason || "timeout",
+    };
+    if (safeCall.callerId) {
+      io.to(`user:${safeCall.callerId}`).emit("call:ended", payload);
+    }
+    if (safeCall.calleeId) {
+      io.to(`user:${safeCall.calleeId}`).emit("call:ended", payload);
+    }
+  }
+}
+
+async function sweepExpiredCallInvitations({ force = false, now = new Date() } = {}) {
+  if (!force && mongoose.connection.readyState !== 1) {
+    return [];
+  }
+  try {
+    const expiredSessions = await expireTimedOutCallSessions(now);
+    emitExpiredCallSessions(expiredSessions);
+    return expiredSessions;
+  } catch (error) {
+    console.error("Call expiration sweep error:", error);
+    return [];
+  }
+}
+
+setInterval(() => {
+  sweepExpiredCallInvitations();
+}, 5000).unref();
+
+function checkCallInviteRate(userId) {
+  const key = String(userId || "");
+  if (!key) return false;
+  const now = Date.now();
+  const windowMs = Number(process.env.CALL_INVITE_RATE_WINDOW_MS || 60_000);
+  const maxInvites = Number(process.env.CALL_INVITE_RATE_MAX || 10);
+  const entry = callInviteRateLimits.get(key) || {
+    count: 0,
+    resetAt: now + windowMs,
+  };
+
+  if (now > entry.resetAt) {
+    entry.count = 0;
+    entry.resetAt = now + windowMs;
+  }
+
+  entry.count += 1;
+  callInviteRateLimits.set(key, entry);
+  return entry.count <= maxInvites;
+}
 
 function sweepStalePresenceSockets() {
   const transitions = presenceRegistry.pruneStaleSockets((socketId) =>
@@ -208,6 +278,11 @@ setInterval(() => {
   for (const [key, entry] of apiRateLimits.entries()) {
     if (now > entry.resetAt) {
       apiRateLimits.delete(key);
+    }
+  }
+  for (const [key, entry] of callInviteRateLimits.entries()) {
+    if (now > entry.resetAt) {
+      callInviteRateLimits.delete(key);
     }
   }
 }, 300000).unref();
@@ -670,6 +745,265 @@ function handleSocketConnection(socket) {
         { deviceId: unregistered.deviceId, userId: unregistered.userId },
         { $set: { lastSeenAt: new Date() } }
       ).catch(() => {});
+    }
+  });
+
+  function respondCallError(socketTarget, callback, { callId = null, code, error }) {
+    const message = error || "Call action failed.";
+    socketTarget.emit("call:error", {
+      ...(callId ? { callId } : {}),
+      code,
+      message,
+    });
+    if (typeof callback === "function") {
+      callback({
+        ok: false,
+        ...(callId ? { callId } : {}),
+        code,
+        error: message,
+      });
+    }
+  }
+
+  function requireAuthenticatedCallSocket(socketTarget, callback) {
+    if (socketTarget.data?.isGuest) {
+      respondCallError(socketTarget, callback, {
+        code: "GUEST_NOT_ALLOWED",
+        error: "Guests cannot participate in direct calls.",
+      });
+      return false;
+    }
+    if (!socketTarget.data?.userId) {
+      respondCallError(socketTarget, callback, {
+        code: "UNAUTHENTICATED",
+        error: "Authentication required for calling.",
+      });
+      return false;
+    }
+    if (!mongoose.Types.ObjectId.isValid(socketTarget.data.userId)) {
+      respondCallError(socketTarget, callback, {
+        code: "UNAUTHENTICATED",
+        error: "Invalid user identity for calling.",
+      });
+      return false;
+    }
+    if (!checkSignalingRate()) {
+      respondCallError(socketTarget, callback, {
+        code: "RATE_LIMITED",
+        error: "Too many realtime requests. Please slow down.",
+      });
+      return false;
+    }
+    return true;
+  }
+
+  socket.on("call:invite", async (payload, callback) => {
+    if (!requireAuthenticatedCallSocket(socket, callback)) return;
+
+    if (!checkCallInviteRate(socket.data.userId)) {
+      return respondCallError(socket, callback, {
+        code: "RATE_LIMITED",
+        error: "Too many call invitations. Please wait a moment.",
+      });
+    }
+
+    const validation = validateInvitePayload(payload);
+    if (!validation.valid) {
+      return respondCallError(socket, callback, {
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    try {
+      const result = await createCallInvitation({
+        callerId: socket.data.userId,
+        callerDeviceId: socket.data.deviceId || "",
+        targetUserId: validation.value.targetUserId,
+        callType: validation.value.callType,
+        clientRequestId: validation.value.clientRequestId,
+        presenceRegistry,
+      });
+
+      if (result.expiredTransitions?.length) {
+        emitExpiredCallSessions(result.expiredTransitions);
+      }
+
+      if (!result.ok) {
+        return respondCallError(socket, callback, {
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      const safeCall = getSafeCallSession(result.session);
+      io.to(`user:${safeCall.callerId}`).emit("call:outgoing", { call: safeCall });
+      io.to(`user:${safeCall.calleeId}`).emit("call:incoming", { call: safeCall });
+
+      if (typeof callback === "function") {
+        callback({ ok: true, deduplicated: Boolean(result.deduplicated), call: safeCall });
+      }
+    } catch (error) {
+      console.error("Call invite error:", error);
+      respondCallError(socket, callback, {
+        code: "INVALID_CALL_STATE",
+        error: "Could not create call invitation.",
+      });
+    }
+  });
+
+  socket.on("call:accept", async (payload, callback) => {
+    if (!requireAuthenticatedCallSocket(socket, callback)) return;
+
+    const validation = validateCallActionPayload(payload, false);
+    if (!validation.valid) {
+      return respondCallError(socket, callback, {
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    try {
+      const result = await acceptCallInvitation({
+        callId: validation.value.callId,
+        userId: socket.data.userId,
+        calleeDeviceId: socket.data.deviceId || "",
+      });
+
+      if (result.expiredSession) {
+        emitExpiredCallSessions([result.expiredSession]);
+      }
+
+      if (!result.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      const safeCall = getSafeCallSession(result.session);
+      const evtPayload = {
+        call: safeCall,
+        status: "accepted",
+        acceptedByUserId: safeCall.calleeId,
+      };
+      io.to(`user:${safeCall.callerId}`).emit("call:accepted", evtPayload);
+      io.to(`user:${safeCall.calleeId}`).emit("call:accepted", evtPayload);
+
+      if (typeof callback === "function") {
+        callback({ ok: true, call: safeCall });
+      }
+    } catch (error) {
+      console.error("Call accept error:", error);
+      respondCallError(socket, callback, {
+        callId: validation.value.callId,
+        code: "INVALID_CALL_STATE",
+        error: "Could not accept call.",
+      });
+    }
+  });
+
+  socket.on("call:reject", async (payload, callback) => {
+    if (!requireAuthenticatedCallSocket(socket, callback)) return;
+
+    const validation = validateCallActionPayload(payload, true);
+    if (!validation.valid) {
+      return respondCallError(socket, callback, {
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    try {
+      const result = await rejectCallInvitation({
+        callId: validation.value.callId,
+        userId: socket.data.userId,
+        reason: validation.value.reason,
+      });
+
+      if (result.expiredSession) {
+        emitExpiredCallSessions([result.expiredSession]);
+      }
+
+      if (!result.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      const safeCall = getSafeCallSession(result.session);
+      const evtPayload = {
+        call: safeCall,
+        status: "rejected",
+        reason: safeCall.endReason || "declined",
+      };
+      io.to(`user:${safeCall.callerId}`).emit("call:rejected", evtPayload);
+      io.to(`user:${safeCall.calleeId}`).emit("call:rejected", evtPayload);
+
+      if (typeof callback === "function") {
+        callback({ ok: true, call: safeCall });
+      }
+    } catch (error) {
+      console.error("Call reject error:", error);
+      respondCallError(socket, callback, {
+        callId: validation.value.callId,
+        code: "INVALID_CALL_STATE",
+        error: "Could not reject call.",
+      });
+    }
+  });
+
+  socket.on("call:cancel", async (payload, callback) => {
+    if (!requireAuthenticatedCallSocket(socket, callback)) return;
+
+    const validation = validateCallActionPayload(payload, false);
+    if (!validation.valid) {
+      return respondCallError(socket, callback, {
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    try {
+      const result = await cancelCallInvitation({
+        callId: validation.value.callId,
+        userId: socket.data.userId,
+      });
+
+      if (result.expiredSession) {
+        emitExpiredCallSessions([result.expiredSession]);
+      }
+
+      if (!result.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      const safeCall = getSafeCallSession(result.session);
+      const evtPayload = {
+        call: safeCall,
+        status: "cancelled",
+        reason: safeCall.endReason || "caller_cancelled",
+      };
+      io.to(`user:${safeCall.callerId}`).emit("call:cancelled", evtPayload);
+      io.to(`user:${safeCall.calleeId}`).emit("call:cancelled", evtPayload);
+
+      if (typeof callback === "function") {
+        callback({ ok: true, call: safeCall });
+      }
+    } catch (error) {
+      console.error("Call cancel error:", error);
+      respondCallError(socket, callback, {
+        callId: validation.value.callId,
+        code: "INVALID_CALL_STATE",
+        error: "Could not cancel call.",
+      });
     }
   });
 }
@@ -1169,6 +1503,39 @@ app.get("/api/users/search", authRequired, userSearchRateLimit, async (req, res)
   } catch (error) {
     console.error("User discovery search error:", error);
     res.status(500).json({ error: "Could not search CallBuddy users." });
+  }
+});
+
+const callHistoryRateLimit = createOperationRateLimit({
+  windowMs: 60000,
+  max: 30,
+  message: "Too many call history requests. Please wait a moment.",
+});
+
+app.get("/api/calls/history", authRequired, callHistoryRateLimit, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+      return res.status(401).json({ error: "Invalid user token." });
+    }
+
+    const queryCheck = parseCallHistoryQuery(req.query);
+    if (!queryCheck.valid) {
+      return res.status(400).json({ error: queryCheck.error });
+    }
+
+    const calls = await getUserCallHistory({
+      userId: req.userId,
+      limit: queryCheck.limit,
+      beforeDate: queryCheck.beforeDate,
+    });
+
+    res.json({
+      count: calls.length,
+      calls,
+    });
+  } catch (error) {
+    console.error("Call history fetch error:", error);
+    res.status(500).json({ error: "Could not load call history." });
   }
 });
 
@@ -2370,6 +2737,8 @@ if (require.main === module) {
     .then(async () => {
       await User.createIndexes();
       await Device.createIndexes();
+      await CallSession.createIndexes();
+      await sweepExpiredCallInvitations({ force: true });
       console.info("✅ MongoDB Connected!");
       server.listen(PORT, () => {
         console.info(`CallBuddy AI server running at http://localhost:${PORT}`);
@@ -2397,4 +2766,6 @@ module.exports = {
   socketAuthMiddleware,
   handleSocketConnection,
   sweepStalePresenceSockets,
+  sweepExpiredCallInvitations,
+  callInviteRateLimits,
 };

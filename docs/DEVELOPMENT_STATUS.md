@@ -1,8 +1,8 @@
 # CallBuddy — Development Status
 
 **Last Updated:** 2026-12-11
-**Current Phase:** `PHASE 2 — Device Registration & Presence Foundation Complete (Task 2.1 Verified — Next: Phase 3 Task 3.1)`
-**Active Branch / Baseline Commit:** `main` (Task 1.2 commit `46efd8b`)
+**Current Phase:** `PHASE 3 — 1-to-1 Call Invitation Lifecycle Complete (Task 3.1 Verified — Next: Task 3.2)`
+**Active Branch / Baseline Commit:** `main` (Task 2.1 commit `a26acf2`)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -29,18 +29,23 @@
   - Built generation-safe `createPresenceRegistry()` in `backend/services/presenceRegistry.js` tracking `(userId -> deviceId -> socketId)` with monotonic `connectionSeq`, server-restart empty state, default `web_default:<userId>` compatibility for legacy web sockets, and `pruneStaleSockets()`.
   - Extended `socketAuthMiddleware` (`io.use`) and `io.on("connection")` to verify registered `deviceId` ownership on handshake or `presence:register`, isolate guest `roomToken` sockets from `user:<userId>` / `presence:authenticated`, emit self-only `presence:state`, and broadcast aggregate transitions via `presence:updated`.
   - Verified with `94/94` backend tests (`backend/tests/device-presence.test.js` + all prior suites), `4/4` live MongoDB + real Socket.IO client checks, ESLint (`0` errors/warnings), and clean Vite production build.
+- **Phase 3 — Task 3.1 `CallSession` Model & 1-to-1 Call Invitation Lifecycle (Completed):**
+  - Created `backend/models/CallSession.js` (`callerId`, `calleeId`, `status` enum `ringing | accepted | rejected | cancelled | missed | ended`, `callType: "audio"`, optional `clientRequestId`, lifecycle timestamps, `expiresAt`, non-self validation, history/ringing/partial-unique indexes, and intentionally NO TTL deletion).
+  - Implemented atomic call invitation lifecycle in `backend/services/callSessions.js` (`createCallInvitation`, `acceptCallInvitation`, `rejectCallInvitation`, `cancelCallInvitation`, `expireTimedOutCallSessions`, `getUserCallHistory`, `getSafeCallSession`) with configurable `CALL_INVITE_TIMEOUT_MS` (default `30000ms`), documented in `backend/.env.example`.
+  - Wired authenticated non-guest `call:invite`, `call:accept`, `call:reject`, `call:cancel` Socket.IO handlers (emitting scoped `call:outgoing`, `call:incoming`, `call:accepted`, `call:rejected`, `call:cancelled`, `call:ended`, `call:error` to `user:<id>` rooms), per-user `call:invite` rate limiting (`10/min`), startup recovery + single `5s` `.unref()` timeout sweep (`sweepExpiredCallInvitations`), and `GET /api/calls/history` (`authRequired` + `30/min` + pagination cap `50`) into `backend/server.js`.
+  - Verified with `105/105` backend tests (`backend/tests/call-invitations.test.js` + all prior suites), `4/4` live MongoDB + real multi-device Socket.IO client checks, ESLint (`0` errors/warnings), and clean Vite production build.
 
 ## Current Blockers & Constraints
 - **TURN Infrastructure Required Before Cross-Network QA (Phase 4):** Current frontend relies solely on Google STUN (`stun.l.google.com:19302`); symmetric NAT / mobile-data calls require a TURN relay configuration (cost implications must be documented per `AGENTS.md` Rule 11 before introducing paid TURN services).
 - **In-Memory Rate Limits & Presence:** Rate limits and the live multi-device `PresenceRegistry` reside in single-process Node memory (`createPresenceRegistry()`). Server restarts clear all live connections (rebuilt cleanly on client reconnect), `"busy"` call status awaits Phase 3 `CallSession`, and multi-instance scaling will require a shared Redis adapter later.
 
 ## Exact Next Small Implementation Task
-**Task 3.1 — 1-to-1 `CallSession` Model & Call Invitation Lifecycle (`call:invite`, `call:accept`, `call:reject`, `call:cancel`)**
+**Task 3.2 — 1-to-1 WebRTC Signaling, Hangup & Reconnection (`call:signal:*`, `call:hangup`, `GET /api/rtc/ice-servers`)**
 - **Scope:**
-  - Introduce persistent `CallSession` schema in `backend/models/CallSession.js` tracking `callerUserId`, `callerDeviceId`, `calleeUserId`, `calleeDeviceId`, `callType` (`"human" | "ai"`), `clientRequestId` idempotency, and server-authoritative status (`ringing -> accepted | rejected | cancelled | missed -> connecting -> active -> ended | failed`).
-  - Implement atomic Socket.IO call invitation, multi-device `call:incoming`, `call:accept` (`call:cancelled_elsewhere` to secondary callee devices), `call:reject`, `call:cancel`, and 35s ringing timeout (`call:missed`) for authenticated non-guest sockets bound to registered devices.
-  - Add backend unit, glare/race (`findOneAndUpdate`), and cross-user authorization tests in `backend/tests/`.
+  - Extend `CallSession` lifecycle transitions for accepted calls (`accepted -> connecting -> active -> reconnecting -> ended | failed`) with authenticated `call:hangup`, `call:reconnect`, and `call:state` handlers in `backend/services/callSessions.js` and `backend/server.js`.
+  - Relay 1-to-1 WebRTC signaling (`call:signal:offer`, `call:signal:answer`, `call:signal:ice`, `call:mute`) strictly between the verified `(callerId, callerDeviceId)` and `(calleeId, calleeDeviceId)` participants of an active `CallSession` (never trusting client `targetUserId` / `senderId`, rejecting guests and non-participants).
+  - Introduce configurable STUN/TURN ICE server configuration endpoint `GET /api/rtc/ice-servers` without introducing paid infrastructure automatically.
 - **Acceptance Criteria:**
-  - Unauthenticated or guest `roomToken` sockets cannot send or accept `call:*` events.
-  - Concurrent `call:accept` / `call:cancel` or overlapping busy calls resolve deterministically without dual active sessions.
-  - Existing Voice Rooms, device registration, presence, discovery, identity, frontend lint/build, and all backend tests pass; Gravitas independent review approves before commit.
+  - Only the exact two verified peers on an `accepted`/`connecting`/`active` `CallSession` can exchange SDP offers/answers/ICE candidates or hang up.
+  - Hanging up records `endedAt`, `endedBy`, duration/reason and notifies the peer across their authenticated room cleanly.
+  - Existing Voice Rooms, identity, discovery, device/presence, Task 3.1 invitations, frontend lint/build, and all backend tests pass; Gravitas independent review approves before commit.
