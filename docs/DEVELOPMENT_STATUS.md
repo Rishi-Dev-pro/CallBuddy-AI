@@ -1,8 +1,8 @@
 # CallBuddy — Development Status
 
 **Last Updated:** 2026-12-11
-**Current Phase:** `PHASE 1 — Identity & Discovery Complete (Task 1.2 Implemented & Verified — Next: Phase 2 Task 2.1)`
-**Active Branch / Baseline Commit:** `main` (Task 1.1 commit `0c12095`)
+**Current Phase:** `PHASE 2 — Device Registration & Presence Foundation Complete (Task 2.1 Verified — Next: Phase 3 Task 3.1)`
+**Active Branch / Baseline Commit:** `main` (Task 1.2 commit `46efd8b`)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -23,18 +23,24 @@
   - Extended `backend/services/identity.js` with `validateSearchQuery()`, `escapeRegex()`, `buildTagSearchPrefixRegex()`, and `parseSearchLimit()` (`min: 2`, `max: 24`, default `limit: 10`, hard ceiling `20`).
   - Added authenticated, per-user rate-limited (`30/min`) `GET /api/users/search?q=<query>&limit=<1..20>` and `getDiscoveryUser()` in `backend/server.js`, returning `{ query, count, users: [{ id, tag, displayTag, name }] }` (excluding caller, excluding legacy tagless accounts, never leaking `email`/`password`, and not fabricating presence fields).
   - Verified with `75/75` backend tests (`backend/tests/user-discovery.test.js` + all existing suites), live MongoDB `.explain("executionStats")` proving partial `IXSCAN` on `tag_1`, ESLint (`0` errors/warnings), and clean Vite production build.
+- **Phase 2 — Task 2.1 Device Registration & Presence Foundation (Completed):**
+  - Created `backend/models/Device.js` (`deviceId` unique index, `userId`, `platform: "web" | "windows" | "android" | "test"`, `deviceName`, `isActive`, `lastSeenAt`, safe `metadata`) and `backend/services/devices.js` (`validateDeviceRegistration`, `isValidDeviceId` blocking reserved `web_default:` prefix, `registerUserDevice` enforcing single-owner `409 Conflict` including `E11000` race protection, `getSafeDevice`).
+  - Added authenticated rate-limited `POST /api/devices/register` (`20/min` per user) and `Device.createIndexes()` on MongoDB startup in `backend/server.js`.
+  - Built generation-safe `createPresenceRegistry()` in `backend/services/presenceRegistry.js` tracking `(userId -> deviceId -> socketId)` with monotonic `connectionSeq`, server-restart empty state, default `web_default:<userId>` compatibility for legacy web sockets, and `pruneStaleSockets()`.
+  - Extended `socketAuthMiddleware` (`io.use`) and `io.on("connection")` to verify registered `deviceId` ownership on handshake or `presence:register`, isolate guest `roomToken` sockets from `user:<userId>` / `presence:authenticated`, emit self-only `presence:state`, and broadcast aggregate transitions via `presence:updated`.
+  - Verified with `94/94` backend tests (`backend/tests/device-presence.test.js` + all prior suites), `4/4` live MongoDB + real Socket.IO client checks, ESLint (`0` errors/warnings), and clean Vite production build.
 
 ## Current Blockers & Constraints
 - **TURN Infrastructure Required Before Cross-Network QA (Phase 4):** Current frontend relies solely on Google STUN (`stun.l.google.com:19302`); symmetric NAT / mobile-data calls require a TURN relay configuration (cost implications must be documented per `AGENTS.md` Rule 11 before introducing paid TURN services).
-- **In-Memory Rate Limits & Presence:** Current rate limits live in Node memory; single-instance hosting or Redis adapter is needed when scaling horizontally.
+- **In-Memory Rate Limits & Presence:** Rate limits and the live multi-device `PresenceRegistry` reside in single-process Node memory (`createPresenceRegistry()`). Server restarts clear all live connections (rebuilt cleanly on client reconnect), `"busy"` call status awaits Phase 3 `CallSession`, and multi-instance scaling will require a shared Redis adapter later.
 
 ## Exact Next Small Implementation Task
-**Task 2.1 — Device Registration & Presence Foundation (`Device` Model + Presence Registry)**
+**Task 3.1 — 1-to-1 `CallSession` Model & Call Invitation Lifecycle (`call:invite`, `call:accept`, `call:reject`, `call:cancel`)**
 - **Scope:**
-  - Introduce persistent per-installation device registration (`deviceId`, `platform: "web" | "windows" | "android"`, bound to `req.userId`) via `POST /api/devices/register`.
-  - Introduce authenticated Socket.IO `(userId, deviceId) -> socket.id` presence tracking and online/offline lifecycle cleanly separated from existing Voice Room `roomToken` guests.
-  - Add backend unit, multi-device authorization, and lifecycle tests in `backend/tests/`.
+  - Introduce persistent `CallSession` schema in `backend/models/CallSession.js` tracking `callerUserId`, `callerDeviceId`, `calleeUserId`, `calleeDeviceId`, `callType` (`"human" | "ai"`), `clientRequestId` idempotency, and server-authoritative status (`ringing -> accepted | rejected | cancelled | missed -> connecting -> active -> ended | failed`).
+  - Implement atomic Socket.IO call invitation, multi-device `call:incoming`, `call:accept` (`call:cancelled_elsewhere` to secondary callee devices), `call:reject`, `call:cancel`, and 35s ringing timeout (`call:missed`) for authenticated non-guest sockets bound to registered devices.
+  - Add backend unit, glare/race (`findOneAndUpdate`), and cross-user authorization tests in `backend/tests/`.
 - **Acceptance Criteria:**
-  - Unauthenticated or guest `roomToken` callers cannot register user devices or spoof another user's `deviceId`.
-  - Multi-device connect/disconnect transitions track active sockets accurately without breaking existing Voice Room signaling.
-  - All existing + new backend tests pass, frontend lint/build remain clean, and Gravitas independent review approves before commit.
+  - Unauthenticated or guest `roomToken` sockets cannot send or accept `call:*` events.
+  - Concurrent `call:accept` / `call:cancel` or overlapping busy calls resolve deterministically without dual active sessions.
+  - Existing Voice Rooms, device registration, presence, discovery, identity, frontend lint/build, and all backend tests pass; Gravitas independent review approves before commit.

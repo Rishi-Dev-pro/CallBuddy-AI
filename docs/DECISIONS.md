@@ -23,3 +23,8 @@
 ## ADR-006: Portable Hosting & Zero Vendor Lock-In
 - **Decision:** Keep infrastructure dependencies standard (Node.js, Express, Socket.IO, MongoDB, standard HTTPS/WSS) without provider-specific SDK coupling in core business logic.
 - **Rationale:** Enables running across local development (with Cloudflare Tunnel), Northflank, Render, or Oracle Cloud Always Free without rewriting core code. Note: in-memory rate limits/presence must eventually support Redis or sticky single-instance limits when scaling horizontally.
+
+## ADR-007: Single-Owner Persistent `Device` + Generation-Safe In-Memory Presence Registry
+- **Decision:** Separate persistent MongoDB device registrations (`Device` with globally unique `deviceId` bound to immutable `userId`) from live WebSocket presence (`createPresenceRegistry()` in-memory `(userId -> deviceId -> socketId)` store with monotonic `connectionSeq` guards and stale-socket pruning), while assigning isolated in-memory default web keys (`web_default:<userId>`) to authenticated sockets omitting `auth.deviceId`.
+- **Rationale:** Prevents one account from overwriting or hijacking another account's `deviceId` (`409 Conflict`), ensures server restarts never leave stale DB registrations falsely `online`, prevents late old-socket disconnect events from clearing newer tabs/devices, and keeps existing web Voice Room clients working without mandatory device-registration changes.
+- **Limitation:** The initial in-memory presence store is single-instance only and must be backed by a shared pub/sub / Redis adapter before horizontal multi-process deployment.

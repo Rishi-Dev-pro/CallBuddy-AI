@@ -21,6 +21,7 @@ const jwt = require("jsonwebtoken");
 const Session = require("./models/Session");
 const User = require("./models/User");
 const VoiceRoom = require("./models/VoiceRoom");
+const Device = require("./models/Device");
 const { createSpeechProvider } = require("./services/speechProvider");
 const { createVoiceRoomAudioPipeline } = require("./services/voiceRoomAudioPipeline");
 const {
@@ -37,6 +38,13 @@ const {
   generateAutoTagCandidate,
   isDuplicateKeyError,
 } = require("./services/identity");
+const {
+  isValidDeviceId,
+  validateDeviceRegistration,
+  getSafeDevice,
+  registerUserDevice,
+} = require("./services/devices");
+const { createPresenceRegistry } = require("./services/presenceRegistry");
 
 require("dotenv").config();
 
@@ -111,7 +119,7 @@ const io = new Server(server, {
   },
 });
 
-io.use((socket, next) => {
+async function socketAuthMiddleware(socket, next) {
   try {
     const token =
       socket.handshake.auth?.token ||
@@ -130,12 +138,42 @@ io.use((socket, next) => {
     socket.data.roomId = decoded.roomId || null;
     socket.data.isGuest = Boolean(decoded.isGuest);
     socket.data.auth = decoded;
+    socket.data.deviceId = null;
+    socket.data.devicePlatform = null;
+
+    const rawDeviceId = socket.handshake.auth?.deviceId;
+    if (
+      rawDeviceId !== undefined &&
+      rawDeviceId !== null &&
+      (typeof rawDeviceId !== "string" || rawDeviceId.trim() !== "")
+    ) {
+      if (socket.data.isGuest || !socket.data.userId) {
+        return next(new Error("Authenticated user account required for device binding"));
+      }
+      if (!isValidDeviceId(rawDeviceId)) {
+        return next(new Error("Invalid device identifier"));
+      }
+
+      const trimmedDeviceId = rawDeviceId.trim();
+      const device = await Device.findOne({ deviceId: trimmedDeviceId });
+      if (!device || !device.isActive) {
+        return next(new Error("Device is not registered for this account"));
+      }
+      if (String(device.userId) !== String(socket.data.userId)) {
+        return next(new Error("Device belongs to another account"));
+      }
+
+      socket.data.deviceId = device.deviceId;
+      socket.data.devicePlatform = device.platform;
+    }
 
     next();
   } catch {
     return next(new Error("Invalid or expired session token"));
   }
-});
+}
+
+io.use(socketAuthMiddleware);
 
 
 const groq = new OpenAI({
@@ -146,6 +184,23 @@ const groq = new OpenAI({
 const speechProvider = createSpeechProvider({ client: groq });
 let voiceRoomAudioPipeline = null;
 const apiRateLimits = new Map();
+const presenceRegistry = createPresenceRegistry();
+
+function sweepStalePresenceSockets() {
+  const transitions = presenceRegistry.pruneStaleSockets((socketId) =>
+    io.sockets.sockets.has(socketId)
+  );
+  for (const entry of transitions) {
+    io.to("presence:authenticated").emit("presence:updated", {
+      userId: entry.userId,
+      status: "offline",
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  return transitions;
+}
+
+setInterval(sweepStalePresenceSockets, 60000).unref();
 
 // Periodic cleanup of expired rate limit entries to prevent memory leaks
 setInterval(() => {
@@ -255,8 +310,64 @@ app.use(apiRateLimit);
    SOCKET.IO + WEBRTC SIGNALING
 ========================= */
 
-io.on("connection", (socket) => {
+function handleSocketConnection(socket) {
   const signalingRateLimits = [];
+
+  function bindAuthenticatedSocketPresence(targetSocket, resolvedDeviceId, resolvedPlatform) {
+    if (!targetSocket.data?.userId || targetSocket.data?.isGuest || targetSocket.disconnected) {
+      return null;
+    }
+
+    const userIdStr = String(targetSocket.data.userId);
+    const registration = presenceRegistry.registerConnection({
+      userId: userIdStr,
+      deviceId: resolvedDeviceId,
+      platform: resolvedPlatform || "web",
+      socketId: targetSocket.id,
+    });
+
+    if (!registration) return null;
+
+    targetSocket.data.presenceSeq = registration.connectionSeq;
+    targetSocket.data.deviceId = registration.deviceId;
+    targetSocket.data.devicePlatform = registration.platform;
+
+    targetSocket.join(`user:${userIdStr}`);
+    targetSocket.join("presence:authenticated");
+
+    const presenceSnapshot = presenceRegistry.getUserPresence(userIdStr);
+    targetSocket.emit("presence:state", {
+      userId: userIdStr,
+      status: presenceSnapshot.status,
+      activeDeviceCount: presenceSnapshot.activeDeviceCount,
+      activeSocketCount: presenceSnapshot.activeSocketCount,
+    });
+
+    if (registration.transitioned) {
+      io.to("presence:authenticated").emit("presence:updated", {
+        userId: userIdStr,
+        status: "online",
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    if (resolvedDeviceId && !resolvedDeviceId.startsWith("web_default:")) {
+      Device.updateOne(
+        { deviceId: resolvedDeviceId, userId: targetSocket.data.userId },
+        { $set: { lastSeenAt: new Date() } }
+      ).catch(() => {});
+    }
+
+    return registration;
+  }
+
+  if (socket.data?.userId && !socket.data?.isGuest) {
+    bindAuthenticatedSocketPresence(
+      socket,
+      socket.data.deviceId || null,
+      socket.data.devicePlatform || "web"
+    );
+  }
 
   function checkSignalingRate() {
     const now = Date.now();
@@ -269,6 +380,83 @@ io.on("connection", (socket) => {
     signalingRateLimits.push(now);
     return true;
   }
+
+  socket.on("presence:register", async (payload, callback) => {
+    const respond = typeof callback === "function" ? callback : () => {};
+
+    if (!socket.data?.userId || socket.data?.isGuest) {
+      return respond({
+        ok: false,
+        error: "Authentication required for device presence.",
+      });
+    }
+
+    if (socket.disconnected) {
+      return respond({
+        ok: false,
+        error: "Session disconnected.",
+      });
+    }
+
+    if (!checkSignalingRate()) {
+      return respond({
+        ok: false,
+        error: "Too many realtime requests. Please wait a moment.",
+      });
+    }
+
+    const rawDeviceId = payload?.deviceId;
+    if (!isValidDeviceId(rawDeviceId)) {
+      return respond({
+        ok: false,
+        error: "Invalid device identifier.",
+      });
+    }
+
+    try {
+      const device = await Device.findOne({ deviceId: rawDeviceId.trim() });
+      if (socket.disconnected) {
+        return respond({
+          ok: false,
+          error: "Session disconnected.",
+        });
+      }
+      if (!device || !device.isActive) {
+        return respond({
+          ok: false,
+          error: "Device is not registered for this account.",
+        });
+      }
+
+      if (String(device.userId) !== String(socket.data.userId)) {
+        return respond({
+          ok: false,
+          error: "This device identifier belongs to another account.",
+        });
+      }
+
+      const reg = bindAuthenticatedSocketPresence(
+        socket,
+        device.deviceId,
+        device.platform
+      );
+      const snapshot = presenceRegistry.getUserPresence(socket.data.userId);
+      return respond({
+        ok: Boolean(reg),
+        userId: String(socket.data.userId),
+        deviceId: device.deviceId,
+        platform: device.platform,
+        status: snapshot.status,
+        activeDeviceCount: snapshot.activeDeviceCount,
+      });
+    } catch (error) {
+      console.error("Presence register error:", error);
+      return respond({
+        ok: false,
+        error: "Could not associate device with session.",
+      });
+    }
+  });
 
   function isValidSignalingTarget(targetPeerId) {
     if (!targetPeerId || typeof targetPeerId !== "string") return false;
@@ -462,8 +650,31 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", () => {
     voiceRoomAudioPipeline?.cleanupSocket(socket.id);
+
+    const unregistered = presenceRegistry.unregisterConnection(
+      socket.id,
+      socket.data?.presenceSeq ?? null
+    );
+    if (unregistered?.transitioned) {
+      io.to("presence:authenticated").emit("presence:updated", {
+        userId: unregistered.userId,
+        status: "offline",
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    if (
+      unregistered?.deviceId &&
+      !unregistered.deviceId.startsWith("web_default:")
+    ) {
+      Device.updateOne(
+        { deviceId: unregistered.deviceId, userId: unregistered.userId },
+        { $set: { lastSeenAt: new Date() } }
+      ).catch(() => {});
+    }
   });
-});
+}
+
+io.on("connection", handleSocketConnection);
 
 const SYSTEM_PROMPT = `
 You are CallBuddy AI, a friendly conversational voice-agent project created by Rishi.
@@ -958,6 +1169,43 @@ app.get("/api/users/search", authRequired, userSearchRateLimit, async (req, res)
   } catch (error) {
     console.error("User discovery search error:", error);
     res.status(500).json({ error: "Could not search CallBuddy users." });
+  }
+});
+
+const deviceRegisterRateLimit = createOperationRateLimit({
+  windowMs: 60000,
+  max: 20,
+  message: "Too many device registration attempts. Please wait a moment.",
+});
+
+app.post("/api/devices/register", authRequired, deviceRegisterRateLimit, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+      return res.status(401).json({ error: "Invalid user token." });
+    }
+
+    const validation = validateDeviceRegistration(
+      req.body,
+      req.headers["user-agent"] || ""
+    );
+    if (!validation.valid) {
+      return res.status(400).json({ error: validation.error });
+    }
+
+    const { created, device } = await registerUserDevice({
+      userId: req.userId,
+      ...validation.value,
+    });
+
+    res.status(created ? 201 : 200).json({
+      device: getSafeDevice(device),
+    });
+  } catch (error) {
+    if (error?.statusCode === 409) {
+      return res.status(409).json({ error: error.message });
+    }
+    console.error("Device registration error:", error);
+    res.status(500).json({ error: "Could not register device." });
   }
 });
 
@@ -2121,6 +2369,7 @@ if (require.main === module) {
     .connect(mongoUri)
     .then(async () => {
       await User.createIndexes();
+      await Device.createIndexes();
       console.info("✅ MongoDB Connected!");
       server.listen(PORT, () => {
         console.info(`CallBuddy AI server running at http://localhost:${PORT}`);
@@ -2143,4 +2392,9 @@ module.exports = {
   getPublicVoiceRoom,
   getSafeUser,
   getDiscoveryUser,
+  getSafeDevice,
+  presenceRegistry,
+  socketAuthMiddleware,
+  handleSocketConnection,
+  sweepStalePresenceSockets,
 };
