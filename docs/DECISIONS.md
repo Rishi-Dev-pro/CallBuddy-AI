@@ -1,0 +1,25 @@
+# CallBuddy — Architecture Decisions (ADRs)
+
+## ADR-001: Modular Monolith Backend
+- **Decision:** Keep a single Node.js + Express 5 + Socket.IO modular monolith with clean service/model boundaries (`backend/models/`, `backend/services/`, `backend/routes/` as modules grow) rather than splitting into microservices.
+- **Rationale:** Minimizes deployment complexity, avoids cross-service auth/latency overhead on free/portable hosting, and keeps one shared signaling + REST origin for Web, Windows, and Android clients.
+
+## ADR-002: Immutable Internal `userId` + Mutable Public `@tag`
+- **Decision:** Use MongoDB `User._id` as the permanent internal primary key for all relationships, call history, contacts, and tokens, while adding a unique lowercase `tag` (e.g., `@rishi`) for public discovery.
+- **Rationale:** Allows users to update their `@tag` without corrupting call records, contacts, or active sessions, and avoids exposing raw database IDs as human-facing handles.
+
+## ADR-003: Distinct 1-to-1 Calling Core vs. Existing Mesh Voice Room
+- **Decision:** Introduce a dedicated 1-to-1 call session model and `call:*` signaling protocol alongside existing `VoiceRoom` (`voice-room:*`) rather than forcing 1-to-1 ringing/accept/reject flows into `VoiceRoom` or deleting Voice Rooms.
+- **Rationale:** Voice Rooms are link-based multi-user rooms with host/guest join screens and shared room transcripts; 1-to-1 calling requires user-targeted ringing, accept/reject/busy/timeout state machines, and device-aware notifications. Shared WebRTC/ICE/media helpers can be extracted into reusable adapters once both flows are proven.
+
+## ADR-004: STUN + TURN Relay Support for Real-World Connectivity
+- **Decision:** Support configurable ICE server lists (`STUN` + `TURN` credentials issued dynamically by the backend) instead of relying solely on public Google STUN (`stun.l.google.com:19302`).
+- **Rationale:** Direct P2P WebRTC fails behind symmetric NATs, strict mobile carrier NATs, and corporate firewalls. A TURN relay fallback is mandatory for reliable Web-to-Android and cross-network calling. Per `AGENTS.md` Rule 11, any paid TURN infrastructure must have its cost implications documented and approved before adoption.
+
+## ADR-005: Persistent Database-Backed Scheduled AI Calls
+- **Decision:** Store scheduled AI calls in MongoDB and trigger them via a server-side scheduler/worker loop rather than client timers.
+- **Rationale:** Browser and mobile timers stop when tabs close or OS background restrictions sleep the app. Server-side persistence allows reliable due-job dispatch, permission validation, retry tracking, and offline handling.
+
+## ADR-006: Portable Hosting & Zero Vendor Lock-In
+- **Decision:** Keep infrastructure dependencies standard (Node.js, Express, Socket.IO, MongoDB, standard HTTPS/WSS) without provider-specific SDK coupling in core business logic.
+- **Rationale:** Enables running across local development (with Cloudflare Tunnel), Northflank, Render, or Oracle Cloud Always Free without rewriting core code. Note: in-memory rate limits/presence must eventually support Redis or sticky single-instance limits when scaling horizontally.
