@@ -28,6 +28,12 @@ const {
   shouldCallBuddyReply: shouldCallBuddyReplyFromMemory,
 } = require("./services/voiceRoomAi");
 const { getLlmModel, formatLlmError } = require("./services/llmConfig");
+const {
+  formatPublicTag,
+  validateTag,
+  generateAutoTagCandidate,
+  isDuplicateKeyError,
+} = require("./services/identity");
 
 require("dotenv").config();
 
@@ -508,6 +514,8 @@ function getSafeUser(user) {
     id: user._id.toString(),
     name: user.name,
     email: user.email,
+    tag: user.tag || null,
+    displayTag: user.tag ? formatPublicTag(user.tag) : null,
     lastActiveSessionId: user.lastActiveSessionId
       ? user.lastActiveSessionId.toString()
       : null,
@@ -621,10 +629,11 @@ app.get("/", (req, res) => {
 
 app.post("/api/auth/register", async (req, res) => {
   try {
-    const { name, email, password } = req.body;
+    const { name, email, password, tag: rawTag } = req.body;
 
     const cleanName = name?.trim();
     const cleanEmail = email?.trim().toLowerCase();
+    const hasExplicitTag = rawTag !== undefined && rawTag !== null && String(rawTag).trim() !== "";
 
     if (!cleanName || cleanName.length < 2) {
       return res.status(400).json({
@@ -644,6 +653,15 @@ app.post("/api/auth/register", async (req, res) => {
       });
     }
 
+    let chosenTag = null;
+    if (hasExplicitTag) {
+      const tagValidation = validateTag(rawTag);
+      if (!tagValidation.valid) {
+        return res.status(400).json({ error: tagValidation.error });
+      }
+      chosenTag = tagValidation.tag;
+    }
+
     const existingUser = await User.findOne({ email: cleanEmail });
 
     if (existingUser) {
@@ -652,13 +670,49 @@ app.post("/api/auth/register", async (req, res) => {
       });
     }
 
+    if (chosenTag) {
+      const existingTagOwner = await User.findOne({ tag: chosenTag });
+      if (existingTagOwner) {
+        return res.status(409).json({
+          error: "This CallBuddy tag is already taken.",
+        });
+      }
+    }
+
     const hashedPassword = await bcrypt.hash(password, 12);
 
-    const user = await User.create({
-      name: cleanName.slice(0, 40),
-      email: cleanEmail,
-      password: hashedPassword,
-    });
+    let user = null;
+    if (chosenTag) {
+      user = await User.create({
+        name: cleanName.slice(0, 40),
+        email: cleanEmail,
+        password: hashedPassword,
+        tag: chosenTag,
+      });
+    } else {
+      const maxAutoTagAttempts = 6;
+      for (let attempt = 0; attempt < maxAutoTagAttempts; attempt += 1) {
+        const candidateTag = generateAutoTagCandidate(
+          cleanName,
+          cleanEmail,
+          attempt > 0
+        );
+        try {
+          user = await User.create({
+            name: cleanName.slice(0, 40),
+            email: cleanEmail,
+            password: hashedPassword,
+            tag: candidateTag,
+          });
+          break;
+        } catch (createError) {
+          if (isDuplicateKeyError(createError, "tag") && attempt < maxAutoTagAttempts - 1) {
+            continue;
+          }
+          throw createError;
+        }
+      }
+    }
 
     const greetingSession = await createGreetingSession(user);
     const token = createToken(user._id.toString());
@@ -672,6 +726,16 @@ app.post("/api/auth/register", async (req, res) => {
       },
     });
   } catch (error) {
+    if (isDuplicateKeyError(error, "email")) {
+      return res.status(409).json({
+        error: "An account with this email already exists. Please log in.",
+      });
+    }
+    if (isDuplicateKeyError(error, "tag")) {
+      return res.status(409).json({
+        error: "This CallBuddy tag is already taken.",
+      });
+    }
     console.error("Register error:", error);
     res.status(500).json({ error: "Could not create your account." });
   }
@@ -787,6 +851,54 @@ app.get("/api/auth/me", authRequired, async (req, res) => {
   } catch (error) {
     console.error("Get current user error:", error);
     res.status(500).json({ error: "Could not restore your account session." });
+  }
+});
+
+const tagUpdateRateLimit = createOperationRateLimit({
+  windowMs: 60000,
+  max: 10,
+  message: "Too many tag updates. Please wait a moment.",
+});
+
+app.patch("/api/auth/tag", authRequired, tagUpdateRateLimit, async (req, res) => {
+  try {
+    const tagValidation = validateTag(req.body?.tag);
+    if (!tagValidation.valid) {
+      return res.status(400).json({ error: tagValidation.error });
+    }
+
+    const user = await User.findById(req.userId);
+    if (!user) {
+      return res.status(404).json({ error: "User account not found." });
+    }
+
+    if (user.tag === tagValidation.tag) {
+      return res.json({ user: getSafeUser(user) });
+    }
+
+    const existingTagOwner = await User.findOne({
+      tag: tagValidation.tag,
+      _id: { $ne: user._id },
+    });
+
+    if (existingTagOwner) {
+      return res.status(409).json({
+        error: "This CallBuddy tag is already taken.",
+      });
+    }
+
+    user.tag = tagValidation.tag;
+    await user.save();
+
+    res.json({ user: getSafeUser(user) });
+  } catch (error) {
+    if (isDuplicateKeyError(error, "tag")) {
+      return res.status(409).json({
+        error: "This CallBuddy tag is already taken.",
+      });
+    }
+    console.error("Update user tag error:", error);
+    res.status(500).json({ error: "Could not update your CallBuddy tag." });
   }
 });
 
@@ -1948,7 +2060,8 @@ if (require.main === module) {
 
   mongoose
     .connect(mongoUri)
-    .then(() => {
+    .then(async () => {
+      await User.createIndexes();
       console.info("✅ MongoDB Connected!");
       server.listen(PORT, () => {
         console.info(`CallBuddy AI server running at http://localhost:${PORT}`);
@@ -1969,4 +2082,5 @@ module.exports = {
   createRoomToken,
   JWT_SECRET,
   getPublicVoiceRoom,
+  getSafeUser,
 };

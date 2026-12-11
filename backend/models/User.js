@@ -23,6 +23,17 @@ const userSchema = new mongoose.Schema(
       required: true,
     },
 
+    // Omit default so legacy documents without a tag stay undefined;
+    // partialFilterExpression enforces uniqueness only for string tags.
+    tag: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      minlength: 3,
+      maxlength: 24,
+      match: /^[a-z0-9_]{3,24}$/,
+    },
+
     lastActiveSessionId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Session",
@@ -31,6 +42,14 @@ const userSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
+  }
+);
+
+userSchema.index(
+  { tag: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { tag: { $type: "string" } },
   }
 );
 
