@@ -5,6 +5,10 @@ const crypto = require("crypto");
 const TAG_REGEX = /^[a-z0-9_]{3,24}$/;
 const TAG_MIN_LENGTH = 3;
 const TAG_MAX_LENGTH = 24;
+const SEARCH_QUERY_MIN_LENGTH = 2;
+const SEARCH_QUERY_MAX_LENGTH = TAG_MAX_LENGTH;
+const SEARCH_DEFAULT_LIMIT = 10;
+const SEARCH_MAX_LIMIT = 20;
 
 const RESERVED_TAGS = new Set([
   "admin",
@@ -113,6 +117,65 @@ function generateAutoTagCandidate(name = "", email = "", withSuffix = true) {
   return `${base.slice(0, TAG_MAX_LENGTH - 5)}_${suffix}`;
 }
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function validateSearchQuery(rawQuery) {
+  if (typeof rawQuery !== "string") {
+    return { valid: false, error: "Search query is required." };
+  }
+
+  const trimmed = rawQuery.trim();
+  if (!trimmed || trimmed === "@") {
+    return { valid: false, error: "Search query is required." };
+  }
+
+  const normalized = normalizeTag(trimmed);
+
+  if (
+    normalized.length < SEARCH_QUERY_MIN_LENGTH ||
+    normalized.length > SEARCH_QUERY_MAX_LENGTH
+  ) {
+    return {
+      valid: false,
+      error: `Search query must be between ${SEARCH_QUERY_MIN_LENGTH} and ${SEARCH_QUERY_MAX_LENGTH} characters.`,
+    };
+  }
+
+  if (!/^[a-z0-9_]+$/.test(normalized) || /^_+$/.test(normalized)) {
+    return {
+      valid: false,
+      error:
+        "Search query can only contain letters, numbers, and underscores, and cannot be only underscores.",
+    };
+  }
+
+  return { valid: true, query: normalized };
+}
+
+function buildTagSearchPrefixRegex(normalizedPrefix) {
+  return new RegExp(`^${escapeRegex(normalizedPrefix)}`);
+}
+
+function parseSearchLimit(rawLimit) {
+  if (rawLimit === undefined || rawLimit === null || rawLimit === "") {
+    return { valid: true, limit: SEARCH_DEFAULT_LIMIT };
+  }
+  if (typeof rawLimit !== "string" && typeof rawLimit !== "number") {
+    return { valid: false, error: "Invalid search limit." };
+  }
+  const text = String(rawLimit).trim();
+  if (!/^\d+$/.test(text)) {
+    return { valid: false, error: "Search limit must be a positive integer." };
+  }
+  const parsed = Number.parseInt(text, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return { valid: false, error: "Search limit must be at least 1." };
+  }
+  return { valid: true, limit: Math.min(parsed, SEARCH_MAX_LIMIT) };
+}
+
 function isDuplicateKeyError(error, field = null) {
   if (!error || error.code !== 11000) return false;
   if (!field) return true;
@@ -129,10 +192,18 @@ module.exports = {
   TAG_REGEX,
   TAG_MIN_LENGTH,
   TAG_MAX_LENGTH,
+  SEARCH_QUERY_MIN_LENGTH,
+  SEARCH_QUERY_MAX_LENGTH,
+  SEARCH_DEFAULT_LIMIT,
+  SEARCH_MAX_LIMIT,
   RESERVED_TAGS,
   normalizeTag,
   formatPublicTag,
   validateTag,
+  escapeRegex,
+  validateSearchQuery,
+  buildTagSearchPrefixRegex,
+  parseSearchLimit,
   buildAutoTagBase,
   generateAutoTagCandidate,
   isDuplicateKeyError,

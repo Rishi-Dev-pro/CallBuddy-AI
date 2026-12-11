@@ -31,6 +31,9 @@ const { getLlmModel, formatLlmError } = require("./services/llmConfig");
 const {
   formatPublicTag,
   validateTag,
+  validateSearchQuery,
+  buildTagSearchPrefixRegex,
+  parseSearchLimit,
   generateAutoTagCandidate,
   isDuplicateKeyError,
 } = require("./services/identity");
@@ -522,6 +525,15 @@ function getSafeUser(user) {
   };
 }
 
+function getDiscoveryUser(user) {
+  return {
+    id: user._id.toString(),
+    tag: user.tag,
+    displayTag: formatPublicTag(user.tag),
+    name: user.name || null,
+  };
+}
+
 function createToken(userId) {
   return jwt.sign({ userId }, JWT_SECRET, { expiresIn: "30d" });
 }
@@ -899,6 +911,53 @@ app.patch("/api/auth/tag", authRequired, tagUpdateRateLimit, async (req, res) =>
     }
     console.error("Update user tag error:", error);
     res.status(500).json({ error: "Could not update your CallBuddy tag." });
+  }
+});
+
+const userSearchRateLimit = createOperationRateLimit({
+  windowMs: 60000,
+  max: 30,
+  message: "Too many user search requests. Please wait a moment.",
+});
+
+app.get("/api/users/search", authRequired, userSearchRateLimit, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+      return res.status(401).json({ error: "Invalid user token." });
+    }
+
+    const queryValidation = validateSearchQuery(req.query?.q);
+    if (!queryValidation.valid) {
+      return res.status(400).json({ error: queryValidation.error });
+    }
+
+    const limitValidation = parseSearchLimit(req.query?.limit);
+    if (!limitValidation.valid) {
+      return res.status(400).json({ error: limitValidation.error });
+    }
+
+    const matches = await User.find({
+      _id: { $ne: req.userId },
+      tag: {
+        $type: "string",
+        $regex: buildTagSearchPrefixRegex(queryValidation.query),
+      },
+    })
+      .select("_id name tag")
+      .sort({ tag: 1 })
+      .limit(limitValidation.limit)
+      .lean();
+
+    const users = matches.map(getDiscoveryUser);
+
+    res.json({
+      query: queryValidation.query,
+      count: users.length,
+      users,
+    });
+  } catch (error) {
+    console.error("User discovery search error:", error);
+    res.status(500).json({ error: "Could not search CallBuddy users." });
   }
 });
 
@@ -2083,4 +2142,5 @@ module.exports = {
   JWT_SECRET,
   getPublicVoiceRoom,
   getSafeUser,
+  getDiscoveryUser,
 };

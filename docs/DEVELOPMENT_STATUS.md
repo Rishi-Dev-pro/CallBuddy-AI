@@ -1,8 +1,8 @@
 # CallBuddy — Development Status
 
 **Last Updated:** 2026-12-11
-**Current Phase:** `PHASE 1 — Identity Foundation (Task 1.1 Implemented & Verified — Next: Task 1.2)`
-**Active Branch / Baseline Commit:** `main` (Phase 0 baseline `0ae640c`)
+**Current Phase:** `PHASE 1 — Identity & Discovery Complete (Task 1.2 Implemented & Verified — Next: Phase 2 Task 2.1)`
+**Active Branch / Baseline Commit:** `main` (Task 1.1 commit `0c12095`)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -19,19 +19,22 @@
   - Created `backend/services/identity.js` with normalization, validation, 26 reserved tags, collision-retried auto-tag generation, and `E11000` helper.
   - Integrated optional explicit/auto `@tag` claiming into `POST /api/auth/register`, exposed `tag` and `displayTag` in `getSafeUser()`, added authenticated rate-limited `PATCH /api/auth/tag`, and ensured `User.createIndexes()` on DB startup.
   - Verified with `62/62` backend tests (`backend/tests/identity.test.js` + existing suites), live MongoDB index & concurrent duplicate registration check, frontend ESLint (`0` errors/warnings), and Vite production build.
+- **Phase 1 — Task 1.2 Authenticated User Discovery API (Completed):**
+  - Extended `backend/services/identity.js` with `validateSearchQuery()`, `escapeRegex()`, `buildTagSearchPrefixRegex()`, and `parseSearchLimit()` (`min: 2`, `max: 24`, default `limit: 10`, hard ceiling `20`).
+  - Added authenticated, per-user rate-limited (`30/min`) `GET /api/users/search?q=<query>&limit=<1..20>` and `getDiscoveryUser()` in `backend/server.js`, returning `{ query, count, users: [{ id, tag, displayTag, name }] }` (excluding caller, excluding legacy tagless accounts, never leaking `email`/`password`, and not fabricating presence fields).
+  - Verified with `75/75` backend tests (`backend/tests/user-discovery.test.js` + all existing suites), live MongoDB `.explain("executionStats")` proving partial `IXSCAN` on `tag_1`, ESLint (`0` errors/warnings), and clean Vite production build.
 
 ## Current Blockers & Constraints
 - **TURN Infrastructure Required Before Cross-Network QA (Phase 4):** Current frontend relies solely on Google STUN (`stun.l.google.com:19302`); symmetric NAT / mobile-data calls require a TURN relay configuration (cost implications must be documented per `AGENTS.md` Rule 11 before introducing paid TURN services).
 - **In-Memory Rate Limits & Presence:** Current rate limits live in Node memory; single-instance hosting or Redis adapter is needed when scaling horizontally.
 
 ## Exact Next Small Implementation Task
-**Task 1.2 — User `@tag` Discovery API (`GET /api/users/search`)**
+**Task 2.1 — Device Registration & Presence Foundation (`Device` Model + Presence Registry)**
 - **Scope:**
-  - Implement authenticated, rate-limited `GET /api/users/search?q=<tag-or-prefix>` returning minimal safe public discovery summaries (`{ tag, displayTag, name, availability }`, keeping internal MongoDB `_id`, emails, password hashes, and private session metadata server-side per `CALLING_PROTOCOL.md`).
-  - Normalize query prefix (`@rishi` -> `rishi`), escape regex metacharacters safely to prevent ReDoS, bound result limits, and exclude or cleanly handle users without claimed tags.
-  - Add backend unit/security/authorization tests covering unauthenticated rejection, regex-injection resistance, email/secret non-disclosure, and exact/prefix `@tag` matching.
+  - Introduce persistent per-installation device registration (`deviceId`, `platform: "web" | "windows" | "android"`, bound to `req.userId`) via `POST /api/devices/register`.
+  - Introduce authenticated Socket.IO `(userId, deviceId) -> socket.id` presence tracking and online/offline lifecycle cleanly separated from existing Voice Room `roomToken` guests.
+  - Add backend unit, multi-device authorization, and lifecycle tests in `backend/tests/`.
 - **Acceptance Criteria:**
-  - Unauthenticated requests to `GET /api/users/search` fail with `401`.
-  - Valid authenticated queries return matching users sorted cleanly with no `email` or `password` fields leaked.
-  - Legacy users without a `tag` do not break search queries.
+  - Unauthenticated or guest `roomToken` callers cannot register user devices or spoof another user's `deviceId`.
+  - Multi-device connect/disconnect transitions track active sockets accurately without breaking existing Voice Room signaling.
   - All existing + new backend tests pass, frontend lint/build remain clean, and Gravitas independent review approves before commit.
