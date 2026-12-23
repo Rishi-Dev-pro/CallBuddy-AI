@@ -39,6 +39,16 @@ export function createOneToOneCallRtcClient({
   let transientDisconnectTimer = null;
   let listenersBound = false;
   let isCleaningUp = false;
+  let isMuted = false;
+
+  function applyMuteToStream(stream, muted) {
+    if (!stream) return;
+    for (const track of stream.getTracks()) {
+      if (!track.kind || track.kind === "audio") {
+        track.enabled = !muted;
+      }
+    }
+  }
 
   function clearDisconnectTimer() {
     if (transientDisconnectTimer !== null) {
@@ -287,6 +297,7 @@ export function createOneToOneCallRtcClient({
         stopTracks(localStream);
         localStream = null;
       }
+      isMuted = false;
 
       if (remoteStream) {
         remoteStream = null;
@@ -345,6 +356,7 @@ export function createOneToOneCallRtcClient({
       }
 
       localStream = capturedStream;
+      applyMuteToStream(localStream, isMuted);
 
       const pc = instantiatePeerConnection(PeerConnectionClass, {
         iceServers: iceConfig.iceServers,
@@ -372,7 +384,11 @@ export function createOneToOneCallRtcClient({
 
       pc.ontrack = (event) => {
         if (!isSameActivePc(pc, callId)) return;
-        const stream = event?.streams?.[0] || null;
+        const stream =
+          event?.streams?.[0] ||
+          (event?.track && typeof globalThis.MediaStream === "function"
+            ? new globalThis.MediaStream([event.track])
+            : null);
         remoteStream = stream;
         onRemoteStream(stream);
       };
@@ -388,6 +404,7 @@ export function createOneToOneCallRtcClient({
           clearDisconnectTimer();
           transientDisconnectTimer = globalThis.setTimeout(() => {
             if (isSameActivePc(pc, callId) && pc.connectionState === "disconnected") {
+              hangup("network");
               onError({
                 code: "PEER_DISCONNECTED",
                 message: "Call connection interrupted and did not recover.",
@@ -397,11 +414,11 @@ export function createOneToOneCallRtcClient({
         } else if (state === "failed" || state === "closed") {
           clearDisconnectTimer();
           if (state === "failed") {
+            hangup("network");
             onError({
               code: "PEER_CONNECTION_FAILED",
               message: "WebRTC peer connection failed.",
             });
-            hangup("network");
           }
         }
       };
@@ -433,6 +450,12 @@ export function createOneToOneCallRtcClient({
     }
   }
 
+  function setMuted(muted) {
+    isMuted = Boolean(muted);
+    applyMuteToStream(localStream, isMuted);
+    return isMuted;
+  }
+
   function getState() {
     return {
       activeCallId,
@@ -442,6 +465,7 @@ export function createOneToOneCallRtcClient({
       hasPendingOffer: Boolean(pendingOffer),
       pendingIceCandidateCount: pendingIceCandidates.length,
       listenersBound,
+      isMuted,
       connectionState: peerConnection?.connectionState || "closed",
     };
   }
@@ -452,6 +476,7 @@ export function createOneToOneCallRtcClient({
     startCall,
     hangup,
     cleanup,
+    setMuted,
     getState,
   };
 }

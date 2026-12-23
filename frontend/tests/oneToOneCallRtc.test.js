@@ -347,4 +347,88 @@ test("oneToOneCallRtcClient handles mic permission, duplicate prevention, ICE bu
     assert.equal(client.getState().hasPeerConnection, false);
     assert.equal(client.getState().listenersBound, false);
   });
+
+  await t.test("setMuted toggles track.enabled without stopping tracks and resets on cleanup", async () => {
+    const socket = createMockSocket();
+    const audioTrack = { kind: "audio", enabled: true, stopped: false, stop() { this.stopped = true; } };
+
+    const client = createOneToOneCallRtcClient({
+      apiBaseUrl: "http://localhost:5000",
+      getAuthToken: () => "jwt_token_123",
+      socket,
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({ mode: "stun-only", iceServers: [] }),
+      }),
+      PeerConnectionClass: (cfg) => new MockRTCPeerConnection(cfg),
+      getMediaDevices: () => ({
+        getUserMedia: async () => ({ getTracks: () => [audioTrack] }),
+      }),
+    });
+
+    await client.startCall({ callId: "call_mute_test", isCaller: true });
+    assert.equal(audioTrack.enabled, true);
+    assert.equal(client.getState().isMuted, false);
+
+    assert.equal(client.setMuted(true), true);
+    assert.equal(audioTrack.enabled, false);
+    assert.equal(audioTrack.stopped, false);
+    assert.equal(client.getState().isMuted, true);
+
+    assert.equal(client.setMuted(false), false);
+    assert.equal(audioTrack.enabled, true);
+    assert.equal(audioTrack.stopped, false);
+
+    client.setMuted(true);
+    client.hangup("hangup");
+    assert.equal(audioTrack.stopped, true);
+    assert.equal(client.getState().isMuted, false);
+  });
+
+  await t.test("PEER_DISCONNECTED grace timeout stops tracks, closes PC, and emits call:hangup(network)", async () => {
+    const socket = createMockSocket();
+    let activePc = null;
+    const errors = [];
+    const audioTrack = { kind: "audio", enabled: true, stopped: false, stop() { this.stopped = true; } };
+
+    const client = createOneToOneCallRtcClient({
+      apiBaseUrl: "http://localhost:5000",
+      getAuthToken: () => "jwt_token_123",
+      socket,
+      disconnectGraceMs: 25,
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({ mode: "stun-only", iceServers: [] }),
+      }),
+      PeerConnectionClass: (cfg) => {
+        activePc = new MockRTCPeerConnection(cfg);
+        return activePc;
+      },
+      getMediaDevices: () => ({
+        getUserMedia: async () => ({ getTracks: () => [audioTrack] }),
+      }),
+      onError: (err) => errors.push(err),
+    });
+
+    await client.startCall({ callId: "call_disc_timeout", isCaller: true });
+    activePc.simulateState("connected");
+    activePc.simulateState("disconnected");
+
+    await new Promise((r) => setTimeout(r, 45));
+
+    assert.equal(errors.some((e) => e.code === "PEER_DISCONNECTED"), true);
+    assert.equal(audioTrack.stopped, true);
+    assert.equal(activePc.closed, true);
+    assert.equal(client.getState().hasPeerConnection, false);
+    assert.equal(client.getState().activeCallId, null);
+    assert.equal(
+      socket.emitted.some(
+        (e) =>
+          e.event === "call:hangup" &&
+          e.payload.callId === "call_disc_timeout" &&
+          e.payload.reason === "network"
+      ),
+      true
+    );
+  });
 });

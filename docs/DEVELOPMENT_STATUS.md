@@ -1,8 +1,8 @@
 # CallBuddy — Development Status
 
-**Last Updated:** 2026-12-11
-**Current Phase:** `PHASE 3 — 1-to-1 WebRTC Signaling, Hangup & ICE Config Complete (Task 3.2 Verified — Next: Task 3.3)`
-**Active Branch / Baseline Commit:** `main` (Task 3.1 commit `6222c78`)
+**Last Updated:** 2026-12-23
+**Current Phase:** `PHASE 3 — 1-to-1 Calling UI Integrated in Call Studio (Task 3.3 Verified — Next: Task 3.4 / Phase 4 Connectivity QA)`
+**Active Branch / Baseline Commit:** `main` (Task 3.2 commit `0941448`)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -40,16 +40,19 @@
   - Wired `call:signal:offer`, `call:signal:answer`, `call:signal:ice-candidate` (relayed strictly to `user:<otherUserId>` with `240/10s` per-user limit `checkCallSignalRate`), and `call:hangup` (`call:ended` emitted once across participants) into `backend/server.js`.
   - Created isolated reusable frontend WebRTC controller `frontend/src/services/oneToOneCallRtc.js` (`fetchIceServers`, explicit mic capture + error classification, duplicate peer prevention, ICE buffering, transient disconnect timer vs. terminal failure, idempotent `cleanup()`/`hangup()`), keeping `VoiceRoom.jsx` untouched.
   - Verified with `116/116` backend tests (`backend/tests/webrtc-signaling.test.js` + all prior suites), `6/6` frontend unit tests (`frontend/tests/oneToOneCallRtc.test.js`), `4/4` live MongoDB + real Socket.IO checks, ESLint (`0` errors/warnings), and clean Vite production build. *(Physical-device audio verification NOT PERFORMED.)*
+- **Phase 3 — Task 3.3 Minimal 1-to-1 Calling UI in Call Studio (Completed):**
+  - Extended `frontend/src/services/oneToOneCallRtc.js` with `setMuted()` (toggling audio `track.enabled` without stopping tracks, resetting cleanly on `cleanup()`) and `event?.track` `MediaStream` fallback.
+  - Created `frontend/src/services/callStudioController.js` implementing debounced `@tag` discovery (`GET /api/users/search` with stale-response prevention & self-exclusion), live `presence:updated` tracking (defaulting to `unknown` without polling), per-user browser device registration, strict per-socket multi-device endpoint ownership (`activeEndpointCallId`), single-FSM call state machine, `connected`-gated call duration timer, and complete error/disconnect/logout teardown.
+  - Created `frontend/src/components/CallStudioCallingPanel.jsx` (`CallStudioCallingPanel` + `GlobalCallBanner`) and wired authenticated Socket.IO + remote `<audio>` playback + `@tag` Settings display into `frontend/src/App.jsx` & `frontend/src/App.css` while keeping `VoiceRoom.jsx` untouched.
+  - Verified with `116/116` backend tests, `16/16` frontend tests (`callStudioController.test.js` + `oneToOneCallRtc.test.js`), ESLint (`0` errors/warnings), Vite production build, and live MongoDB + real `socket.io-client` controller integration checks. *(PHYSICAL-DEVICE AUDIO VERIFICATION NOT PERFORMED.)*
 
 ## Current Blockers & Constraints
 - **TURN Infrastructure & Physical-Device Audio QA Required (Phase 4):** `GET /api/rtc/ice-servers` defaults to STUN-only (`stun.l.google.com:19302`, `stun1`) unless `RTC_TURN_*` env vars are provided (static env credentials are development-only; paid TURN cost implications must be documented per `AGENTS.md` Rule 11 before adoption). **Physical-device audio verification NOT PERFORMED** — symmetric NAT / mobile-data audio remains unverified until two-device real-network QA runs.
 - **In-Memory Rate Limits, Mutexes & Presence:** Rate limits, participant call mutexes, and the live multi-device `PresenceRegistry` reside in single-process Node memory. Server restarts clear all live connections (rebuilt cleanly on client reconnect), `"busy"` call status awaits full UI/call state sync, and multi-instance scaling will require a shared Redis adapter later.
 
 ## Exact Next Small Implementation Task
-**Task 3.3 — Call Studio 1-to-1 Calling UI Integration (`App.jsx` + `oneToOneCallRtc.js`)**
+**Task 3.4 / Phase 4 — Reconnection / Mute Signaling & Real-Network Two-Device Connectivity QA**
 - **Scope:**
-  - Integrate `@tag` discovery (`GET /api/users/search`), outgoing/incoming call ring controls, accept/reject/cancel/hangup actions, and `createOneToOneCallRtcClient()` into the existing Call Studio experience cleanly without breaking Voice Room launching or legacy features.
-  - Add ICE restart / reconnection (`call:reconnect` / `call:mute`) or audio device status error UX as needed for stable browser-to-browser calls.
+  - Add ICE restart / reconnection (`call:reconnect`), live mute indicator signaling (`call:mute` / `call:peer_muted`), and `"busy"` call presence state, plus execute two-device physical-network WebRTC audio + TURN relay verification.
 - **Acceptance Criteria:**
-  - Two independent browser sessions can search `@tag`, place/accept/reject/cancel calls, negotiate WebRTC audio, mute/hang up cleanly, and release microphone indicators.
-  - All existing + new backend/frontend tests, ESLint, and Vite production build pass; Gravitas independent review approves before commit.
+  - Real-device two-way audio passes across separate networks with clean mute/reconnect/hangup indicators and independent Gravitas review before commit.

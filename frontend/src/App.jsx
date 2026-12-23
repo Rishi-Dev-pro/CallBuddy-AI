@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
+import { io } from "socket.io-client";
 import {
   Archive,
   ArrowLeft,
@@ -27,6 +28,8 @@ import {
   X,
 } from "lucide-react";
 import "./App.css";
+import { CALL_STATES, createCallStudioController } from "./services/callStudioController";
+import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
@@ -123,6 +126,31 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const chatRecorderRef = useRef(null);
   const chatRecordChunksRef = useRef([]);
 
+  const [callStateData, setCallStateData] = useState({
+    callState: CALL_STATES.IDLE,
+    socketConnected: false,
+    searchQuery: "",
+    searchStatus: "idle",
+    searchResults: [],
+    searchError: "",
+    searchHint: "",
+    presenceByUserId: {},
+    activeCall: null,
+    remoteParticipant: null,
+    isCaller: false,
+    connectionStatus: "idle",
+    durationSeconds: 0,
+    isMuted: false,
+    callError: "",
+    notice: "",
+    remoteStream: null,
+  });
+
+  const callControllerRef = useRef(null);
+  const remoteCallAudioRef = useRef(null);
+  const tokenRef = useRef(token);
+  const currentUserRef = useRef(currentUser);
+
   const authHeaders = useMemo(
     () => ({
       headers: {
@@ -143,6 +171,60 @@ function App({ token, currentUser, initialSession, onLogout }) {
   useEffect(() => {
     currentUserNameRef.current = currentUser?.name;
   }, [currentUser?.name]);
+
+  useEffect(() => {
+    tokenRef.current = token;
+    currentUserRef.current = currentUser;
+  }, [token, currentUser]);
+
+  useEffect(() => {
+    if (!token || !currentUser?.id) return undefined;
+
+    const socket = io(API_URL, {
+      auth: { token },
+      transports: ["websocket", "polling"],
+    });
+
+    const controller = createCallStudioController({
+      apiBaseUrl: API_URL,
+      getAuthToken: () => tokenRef.current,
+      getCurrentUser: () => currentUserRef.current,
+      socket,
+      storage: window.localStorage,
+      onStateChange: (nextState) => {
+        setCallStateData(nextState);
+      },
+    });
+
+    callControllerRef.current = controller;
+    setCallStateData(controller.getState());
+
+    return () => {
+      controller.destroy({ reason: "peer_disconnected" });
+      if (callControllerRef.current === controller) {
+        callControllerRef.current = null;
+      }
+      socket.disconnect();
+    };
+  }, [token, currentUser?.id]);
+
+  useEffect(() => {
+    const audioEl = remoteCallAudioRef.current;
+    if (!audioEl) return;
+
+    if (callStateData.remoteStream) {
+      audioEl.srcObject = callStateData.remoteStream;
+      audioEl.play?.().catch(() => {});
+    } else {
+      audioEl.pause?.();
+      audioEl.srcObject = null;
+    }
+
+    return () => {
+      audioEl.pause?.();
+      audioEl.srcObject = null;
+    };
+  }, [callStateData.remoteStream]);
 
   const railItems = [
     { icon: Bot, label: "Chat", key: "chat" },
@@ -714,6 +796,21 @@ window.location.assign(roomLink);
 
   return (
     <main className="app-shell">
+      <audio ref={remoteCallAudioRef} autoPlay playsInline style={{ display: "none" }} />
+
+      {activeView !== "calls" && (
+        <GlobalCallBanner
+          callStateData={callStateData}
+          onAcceptIncoming={() => callControllerRef.current?.acceptIncomingCall()}
+          onRejectIncoming={(reason) => callControllerRef.current?.rejectIncomingCall(reason)}
+          onCancelOutgoing={() => callControllerRef.current?.cancelOutgoingCall()}
+          onToggleMute={() => callControllerRef.current?.toggleMute()}
+          onHangup={(reason) => callControllerRef.current?.hangupCall(reason)}
+          onDismissError={() => callControllerRef.current?.dismissError()}
+          onOpenCallStudio={() => handleRailClick("calls")}
+        />
+      )}
+
       <header className="topbar">
         <div className="brand">
           <div className="brand-mark">
@@ -978,7 +1075,21 @@ window.location.assign(roomLink);
                 </div>
               </div>
 
-              <form className="voice-room-create-card" onSubmit={createVoiceRoom}>
+              <div className="call-studio-stack">
+                <CallStudioCallingPanel
+                  callStateData={callStateData}
+                  currentUser={currentUser}
+                  onSearchChange={(q) => callControllerRef.current?.setSearchQuery(q)}
+                  onInitiateCall={(targetUser) => callControllerRef.current?.initiateCall(targetUser)}
+                  onCancelOutgoing={() => callControllerRef.current?.cancelOutgoingCall()}
+                  onAcceptIncoming={() => callControllerRef.current?.acceptIncomingCall()}
+                  onRejectIncoming={(reason) => callControllerRef.current?.rejectIncomingCall(reason)}
+                  onToggleMute={() => callControllerRef.current?.toggleMute()}
+                  onHangup={(reason) => callControllerRef.current?.hangupCall(reason)}
+                  onDismissError={() => callControllerRef.current?.dismissError()}
+                />
+
+                <form className="voice-room-create-card" onSubmit={createVoiceRoom}>
                 <div className="voice-room-create-heading">
                   <div>
                     <span>FREE MODE</span>
@@ -1161,6 +1272,7 @@ window.location.assign(roomLink);
                   NO CALL WILL BE PLACED UNTIL VOICE INTEGRATION IS CONNECTED
                 </p>
               </form>
+              </div>
             </div>
           </section>
         )}
@@ -1603,6 +1715,10 @@ window.location.assign(roomLink);
                   <Mail size={13} />
                   {currentUser?.email || "No email found"}
                 </span>
+
+                {currentUser?.displayTag && (
+                  <span className="settings-tag">{currentUser.displayTag}</span>
+                )}
               </div>
             </div>
 
@@ -1632,6 +1748,7 @@ window.location.assign(roomLink);
                 );
 
                 if (confirmed) {
+                  callControllerRef.current?.destroy({ reason: "peer_disconnected" });
                   onLogout();
                 }
               }}
