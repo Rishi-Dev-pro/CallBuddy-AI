@@ -617,6 +617,154 @@ function cancelCallInvitation({ callId, userId, now = new Date() }) {
   });
 }
 
+const VALID_HANGUP_REASONS = new Set([
+  "hangup",
+  "network",
+  "peer_disconnected",
+  "media_error",
+]);
+
+function validateHangupPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || Object.keys(payload).length > 6) {
+    return { valid: false, code: "CALL_NOT_FOUND", error: "Invalid hangup payload." };
+  }
+
+  const callId = validateObjectId(payload.callId);
+  if (!callId) {
+    return { valid: false, code: "CALL_NOT_FOUND", error: "A valid callId is required." };
+  }
+
+  let reason = "hangup";
+  if (payload.reason !== undefined && payload.reason !== null && payload.reason !== "") {
+    if (typeof payload.reason !== "string" || CONTROL_CHARS_REGEX.test(payload.reason)) {
+      return { valid: false, code: "INVALID_CALL_STATE", error: "Invalid hangup reason." };
+    }
+    const cleaned = payload.reason.trim().toLowerCase();
+    if (!VALID_HANGUP_REASONS.has(cleaned)) {
+      return {
+        valid: false,
+        code: "INVALID_CALL_STATE",
+        error: "Unsupported hangup reason.",
+      };
+    }
+    reason = cleaned;
+  }
+
+  return {
+    valid: true,
+    value: {
+      callId,
+      reason,
+    },
+  };
+}
+
+async function hangupCallSession({ callId, userId, reason = "hangup", now = new Date() }) {
+  if (!validateObjectId(callId)) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Invalid call session ID." };
+  }
+
+  const safeReason = VALID_HANGUP_REASONS.has(String(reason || "").toLowerCase())
+    ? String(reason).toLowerCase()
+    : "hangup";
+
+  const ended = await CallSession.findOneAndUpdate(
+    {
+      _id: callId,
+      status: "accepted",
+      $or: [{ callerId: userId }, { calleeId: userId }],
+    },
+    {
+      $set: {
+        status: "ended",
+        endedAt: now,
+        endedBy: userId,
+        endReason: safeReason,
+      },
+    },
+    { returnDocument: "after" }
+  );
+
+  if (ended) {
+    return { ok: true, idempotent: false, session: ended };
+  }
+
+  const existing = await CallSession.findById(callId);
+  if (!existing) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Call session not found." };
+  }
+
+  const isParticipant =
+    String(existing.callerId) === String(userId) ||
+    String(existing.calleeId) === String(userId);
+  if (!isParticipant) {
+    return {
+      ok: false,
+      code: "NOT_CALL_PARTICIPANT",
+      error: "You are not a participant in this call.",
+    };
+  }
+
+  if (existing.status === "ended") {
+    return { ok: true, idempotent: true, session: existing };
+  }
+
+  return {
+    ok: false,
+    code: existing.status === "missed" ? "CALL_EXPIRED" : "INVALID_CALL_STATE",
+    error: `Cannot hang up call in '${existing.status}' state.`,
+  };
+}
+
+async function authorizeCallSignaling({ callId, userId, socketDeviceId = "" }) {
+  if (!validateObjectId(callId)) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Invalid call session ID." };
+  }
+
+  const session = await CallSession.findById(callId);
+  if (!session) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Call session not found." };
+  }
+
+  const isCaller = String(session.callerId) === String(userId);
+  const isCallee = String(session.calleeId) === String(userId);
+  if (!isCaller && !isCallee) {
+    return {
+      ok: false,
+      code: "NOT_CALL_PARTICIPANT",
+      error: "You are not a participant in this call.",
+    };
+  }
+
+  if (session.status !== "accepted") {
+    return {
+      ok: false,
+      code: session.status === "missed" ? "CALL_EXPIRED" : "INVALID_CALL_STATE",
+      error: `Cannot exchange media signaling while call is '${session.status}'.`,
+    };
+  }
+
+  const expectedDeviceId = isCaller
+    ? session.callerDeviceId || ""
+    : session.calleeDeviceId || "";
+  if (expectedDeviceId && socketDeviceId !== expectedDeviceId) {
+    return {
+      ok: false,
+      code: "NOT_ACTIVE_ENDPOINT",
+      error: "Only the active call endpoint device may negotiate media.",
+    };
+  }
+
+  return {
+    ok: true,
+    session,
+    senderUserId: String(userId),
+    recipientUserId: isCaller
+      ? String(session.calleeId)
+      : String(session.callerId),
+  };
+}
+
 async function getUserCallHistory({ userId, limit = CALL_HISTORY_DEFAULT_LIMIT, beforeDate = null }) {
   const filter = {
     $or: [{ callerId: userId }, { calleeId: userId }],
@@ -643,6 +791,7 @@ module.exports = {
   getSafeCallSession,
   validateInvitePayload,
   validateCallActionPayload,
+  validateHangupPayload,
   parseCallHistoryQuery,
   expireSingleSessionIfDue,
   expireTimedOutCallSessions,
@@ -650,5 +799,7 @@ module.exports = {
   acceptCallInvitation,
   rejectCallInvitation,
   cancelCallInvitation,
+  hangupCallSession,
+  authorizeCallSignaling,
   getUserCallHistory,
 };

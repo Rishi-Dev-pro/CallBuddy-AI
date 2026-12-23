@@ -50,14 +50,22 @@ const {
   getSafeCallSession,
   validateInvitePayload,
   validateCallActionPayload,
+  validateHangupPayload,
   parseCallHistoryQuery,
   expireTimedOutCallSessions,
   createCallInvitation,
   acceptCallInvitation,
   rejectCallInvitation,
   cancelCallInvitation,
+  hangupCallSession,
+  authorizeCallSignaling,
   getUserCallHistory,
 } = require("./services/callSessions");
+const {
+  getIceServerConfig,
+  validateSdpSignalPayload,
+  validateIceCandidatePayload,
+} = require("./services/webrtcSignaling");
 
 require("dotenv").config();
 
@@ -198,6 +206,7 @@ const speechProvider = createSpeechProvider({ client: groq });
 let voiceRoomAudioPipeline = null;
 const apiRateLimits = new Map();
 const callInviteRateLimits = new Map();
+const callSignalRateLimits = new Map();
 const presenceRegistry = createPresenceRegistry();
 
 function emitExpiredCallSessions(expiredSessions = []) {
@@ -256,6 +265,27 @@ function checkCallInviteRate(userId) {
   return entry.count <= maxInvites;
 }
 
+function checkCallSignalRate(userId) {
+  const key = String(userId || "");
+  if (!key) return false;
+  const now = Date.now();
+  const windowMs = 10_000;
+  const maxSignals = Number(process.env.CALL_SIGNAL_RATE_MAX || 240);
+  const entry = callSignalRateLimits.get(key) || {
+    count: 0,
+    resetAt: now + windowMs,
+  };
+
+  if (now > entry.resetAt) {
+    entry.count = 0;
+    entry.resetAt = now + windowMs;
+  }
+
+  entry.count += 1;
+  callSignalRateLimits.set(key, entry);
+  return entry.count <= maxSignals;
+}
+
 function sweepStalePresenceSockets() {
   const transitions = presenceRegistry.pruneStaleSockets((socketId) =>
     io.sockets.sockets.has(socketId)
@@ -283,6 +313,11 @@ setInterval(() => {
   for (const [key, entry] of callInviteRateLimits.entries()) {
     if (now > entry.resetAt) {
       callInviteRateLimits.delete(key);
+    }
+  }
+  for (const [key, entry] of callSignalRateLimits.entries()) {
+    if (now > entry.resetAt) {
+      callSignalRateLimits.delete(key);
     }
   }
 }, 300000).unref();
@@ -765,7 +800,11 @@ function handleSocketConnection(socket) {
     }
   }
 
-  function requireAuthenticatedCallSocket(socketTarget, callback) {
+  function requireAuthenticatedCallSocket(
+    socketTarget,
+    callback,
+    { applySocketBurstLimit = true } = {}
+  ) {
     if (socketTarget.data?.isGuest) {
       respondCallError(socketTarget, callback, {
         code: "GUEST_NOT_ALLOWED",
@@ -787,7 +826,7 @@ function handleSocketConnection(socket) {
       });
       return false;
     }
-    if (!checkSignalingRate()) {
+    if (applySocketBurstLimit && !checkSignalingRate()) {
       respondCallError(socketTarget, callback, {
         code: "RATE_LIMITED",
         error: "Too many realtime requests. Please slow down.",
@@ -1003,6 +1042,178 @@ function handleSocketConnection(socket) {
         callId: validation.value.callId,
         code: "INVALID_CALL_STATE",
         error: "Could not cancel call.",
+      });
+    }
+  });
+
+  async function relaySdpSignal(signalEvent, expectedType, payload, callback) {
+    if (!requireAuthenticatedCallSocket(socket, callback, { applySocketBurstLimit: false })) {
+      return;
+    }
+    if (!checkCallSignalRate(socket.data.userId)) {
+      return respondCallError(socket, callback, {
+        callId: typeof payload?.callId === "string" ? payload.callId : null,
+        code: "RATE_LIMITED",
+        error: "Too many WebRTC signaling messages. Please slow down.",
+      });
+    }
+
+    const validation = validateSdpSignalPayload(payload, expectedType);
+    if (!validation.valid) {
+      return respondCallError(socket, callback, {
+        callId: typeof payload?.callId === "string" ? payload.callId : null,
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    try {
+      const auth = await authorizeCallSignaling({
+        callId: validation.value.callId,
+        userId: socket.data.userId,
+        socketDeviceId: socket.data.deviceId || "",
+      });
+
+      if (!auth.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: auth.code,
+          error: auth.error,
+        });
+      }
+
+      io.to(`user:${auth.recipientUserId}`).emit(signalEvent, {
+        callId: validation.value.callId,
+        fromUserId: auth.senderUserId,
+        description: validation.value.description,
+      });
+
+      if (typeof callback === "function") {
+        callback({ ok: true, callId: validation.value.callId });
+      }
+    } catch (error) {
+      console.error(`Relay ${signalEvent} error:`, error);
+      respondCallError(socket, callback, {
+        callId: validation.value.callId,
+        code: "INVALID_CALL_STATE",
+        error: "Could not relay call signal.",
+      });
+    }
+  }
+
+  socket.on("call:signal:offer", (payload, callback) => {
+    relaySdpSignal("call:signal:offer", "offer", payload, callback);
+  });
+
+  socket.on("call:signal:answer", (payload, callback) => {
+    relaySdpSignal("call:signal:answer", "answer", payload, callback);
+  });
+
+  socket.on("call:signal:ice-candidate", async (payload, callback) => {
+    if (!requireAuthenticatedCallSocket(socket, callback, { applySocketBurstLimit: false })) {
+      return;
+    }
+    if (!checkCallSignalRate(socket.data.userId)) {
+      return respondCallError(socket, callback, {
+        callId: typeof payload?.callId === "string" ? payload.callId : null,
+        code: "RATE_LIMITED",
+        error: "Too many ICE candidate messages. Please slow down.",
+      });
+    }
+
+    const validation = validateIceCandidatePayload(payload);
+    if (!validation.valid) {
+      return respondCallError(socket, callback, {
+        callId: typeof payload?.callId === "string" ? payload.callId : null,
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    try {
+      const auth = await authorizeCallSignaling({
+        callId: validation.value.callId,
+        userId: socket.data.userId,
+        socketDeviceId: socket.data.deviceId || "",
+      });
+
+      if (!auth.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: auth.code,
+          error: auth.error,
+        });
+      }
+
+      io.to(`user:${auth.recipientUserId}`).emit("call:signal:ice-candidate", {
+        callId: validation.value.callId,
+        fromUserId: auth.senderUserId,
+        candidate: validation.value.candidate,
+      });
+
+      if (typeof callback === "function") {
+        callback({ ok: true, callId: validation.value.callId });
+      }
+    } catch (error) {
+      console.error("Relay call:signal:ice-candidate error:", error);
+      respondCallError(socket, callback, {
+        callId: validation.value.callId,
+        code: "INVALID_CALL_STATE",
+        error: "Could not relay ICE candidate.",
+      });
+    }
+  });
+
+  socket.on("call:hangup", async (payload, callback) => {
+    if (!requireAuthenticatedCallSocket(socket, callback, { applySocketBurstLimit: false })) {
+      return;
+    }
+
+    const validation = validateHangupPayload(payload);
+    if (!validation.valid) {
+      return respondCallError(socket, callback, {
+        callId: typeof payload?.callId === "string" ? payload.callId : null,
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    try {
+      const result = await hangupCallSession({
+        callId: validation.value.callId,
+        userId: socket.data.userId,
+        reason: validation.value.reason,
+      });
+
+      if (!result.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      const safeCall = getSafeCallSession(result.session);
+      if (!result.idempotent) {
+        const evtPayload = {
+          call: safeCall,
+          status: "ended",
+          reason: safeCall.endReason || "hangup",
+          endedBy: safeCall.endedBy,
+        };
+        io.to(`user:${safeCall.callerId}`).emit("call:ended", evtPayload);
+        io.to(`user:${safeCall.calleeId}`).emit("call:ended", evtPayload);
+      }
+
+      if (typeof callback === "function") {
+        callback({ ok: true, idempotent: Boolean(result.idempotent), call: safeCall });
+      }
+    } catch (error) {
+      console.error("Call hangup error:", error);
+      respondCallError(socket, callback, {
+        callId: validation.value.callId,
+        code: "INVALID_CALL_STATE",
+        error: "Could not end call.",
       });
     }
   });
@@ -1504,6 +1715,25 @@ app.get("/api/users/search", authRequired, userSearchRateLimit, async (req, res)
     console.error("User discovery search error:", error);
     res.status(500).json({ error: "Could not search CallBuddy users." });
   }
+});
+
+const rtcConfigRateLimit = createOperationRateLimit({
+  windowMs: 60000,
+  max: 30,
+  message: "Too many ICE server configuration requests. Please wait a moment.",
+});
+
+app.get("/api/rtc/ice-servers", authRequired, rtcConfigRateLimit, (req, res) => {
+  if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+    return res.status(401).json({ error: "Invalid user token." });
+  }
+
+  const iceConfig = getIceServerConfig();
+  if (!iceConfig.valid) {
+    return res.status(500).json({ error: iceConfig.error });
+  }
+
+  res.json(iceConfig.config);
 });
 
 const callHistoryRateLimit = createOperationRateLimit({
@@ -2768,4 +2998,5 @@ module.exports = {
   sweepStalePresenceSockets,
   sweepExpiredCallInvitations,
   callInviteRateLimits,
+  callSignalRateLimits,
 };

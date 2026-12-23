@@ -1,8 +1,8 @@
 # CallBuddy — Development Status
 
 **Last Updated:** 2026-12-11
-**Current Phase:** `PHASE 3 — 1-to-1 Call Invitation Lifecycle Complete (Task 3.1 Verified — Next: Task 3.2)`
-**Active Branch / Baseline Commit:** `main` (Task 2.1 commit `a26acf2`)
+**Current Phase:** `PHASE 3 — 1-to-1 WebRTC Signaling, Hangup & ICE Config Complete (Task 3.2 Verified — Next: Task 3.3)`
+**Active Branch / Baseline Commit:** `main` (Task 3.1 commit `6222c78`)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -34,18 +34,22 @@
   - Implemented atomic call invitation lifecycle in `backend/services/callSessions.js` (`createCallInvitation`, `acceptCallInvitation`, `rejectCallInvitation`, `cancelCallInvitation`, `expireTimedOutCallSessions`, `getUserCallHistory`, `getSafeCallSession`) with configurable `CALL_INVITE_TIMEOUT_MS` (default `30000ms`), documented in `backend/.env.example`.
   - Wired authenticated non-guest `call:invite`, `call:accept`, `call:reject`, `call:cancel` Socket.IO handlers (emitting scoped `call:outgoing`, `call:incoming`, `call:accepted`, `call:rejected`, `call:cancelled`, `call:ended`, `call:error` to `user:<id>` rooms), per-user `call:invite` rate limiting (`10/min`), startup recovery + single `5s` `.unref()` timeout sweep (`sweepExpiredCallInvitations`), and `GET /api/calls/history` (`authRequired` + `30/min` + pagination cap `50`) into `backend/server.js`.
   - Verified with `105/105` backend tests (`backend/tests/call-invitations.test.js` + all prior suites), `4/4` live MongoDB + real multi-device Socket.IO client checks, ESLint (`0` errors/warnings), and clean Vite production build.
+- **Phase 3 — Task 3.2 1-to-1 WebRTC Signaling, Active Hangup & ICE Server Config (Completed):**
+  - Created `backend/services/webrtcSignaling.js` (`getIceServerConfig()` reading `RTC_STUN_URLS` + optional `RTC_TURN_*`, `validateSdpSignalPayload()`, `validateIceCandidatePayload()`) and `GET /api/rtc/ice-servers` (`authRequired`, `30/min`, rejecting guests `401`).
+  - Added `validateHangupPayload()`, atomic idempotent `hangupCallSession()` (`accepted -> ended`), and `authorizeCallSignaling()` (`status === "accepted"` + active `callerDeviceId`/`calleeDeviceId` endpoint lock returning `NOT_ACTIVE_ENDPOINT` for secondary devices) in `backend/services/callSessions.js`.
+  - Wired `call:signal:offer`, `call:signal:answer`, `call:signal:ice-candidate` (relayed strictly to `user:<otherUserId>` with `240/10s` per-user limit `checkCallSignalRate`), and `call:hangup` (`call:ended` emitted once across participants) into `backend/server.js`.
+  - Created isolated reusable frontend WebRTC controller `frontend/src/services/oneToOneCallRtc.js` (`fetchIceServers`, explicit mic capture + error classification, duplicate peer prevention, ICE buffering, transient disconnect timer vs. terminal failure, idempotent `cleanup()`/`hangup()`), keeping `VoiceRoom.jsx` untouched.
+  - Verified with `116/116` backend tests (`backend/tests/webrtc-signaling.test.js` + all prior suites), `6/6` frontend unit tests (`frontend/tests/oneToOneCallRtc.test.js`), `4/4` live MongoDB + real Socket.IO checks, ESLint (`0` errors/warnings), and clean Vite production build. *(Physical-device audio verification NOT PERFORMED.)*
 
 ## Current Blockers & Constraints
-- **TURN Infrastructure Required Before Cross-Network QA (Phase 4):** Current frontend relies solely on Google STUN (`stun.l.google.com:19302`); symmetric NAT / mobile-data calls require a TURN relay configuration (cost implications must be documented per `AGENTS.md` Rule 11 before introducing paid TURN services).
-- **In-Memory Rate Limits & Presence:** Rate limits and the live multi-device `PresenceRegistry` reside in single-process Node memory (`createPresenceRegistry()`). Server restarts clear all live connections (rebuilt cleanly on client reconnect), `"busy"` call status awaits Phase 3 `CallSession`, and multi-instance scaling will require a shared Redis adapter later.
+- **TURN Infrastructure & Physical-Device Audio QA Required (Phase 4):** `GET /api/rtc/ice-servers` defaults to STUN-only (`stun.l.google.com:19302`, `stun1`) unless `RTC_TURN_*` env vars are provided (static env credentials are development-only; paid TURN cost implications must be documented per `AGENTS.md` Rule 11 before adoption). **Physical-device audio verification NOT PERFORMED** — symmetric NAT / mobile-data audio remains unverified until two-device real-network QA runs.
+- **In-Memory Rate Limits, Mutexes & Presence:** Rate limits, participant call mutexes, and the live multi-device `PresenceRegistry` reside in single-process Node memory. Server restarts clear all live connections (rebuilt cleanly on client reconnect), `"busy"` call status awaits full UI/call state sync, and multi-instance scaling will require a shared Redis adapter later.
 
 ## Exact Next Small Implementation Task
-**Task 3.2 — 1-to-1 WebRTC Signaling, Hangup & Reconnection (`call:signal:*`, `call:hangup`, `GET /api/rtc/ice-servers`)**
+**Task 3.3 — Call Studio 1-to-1 Calling UI Integration (`App.jsx` + `oneToOneCallRtc.js`)**
 - **Scope:**
-  - Extend `CallSession` lifecycle transitions for accepted calls (`accepted -> connecting -> active -> reconnecting -> ended | failed`) with authenticated `call:hangup`, `call:reconnect`, and `call:state` handlers in `backend/services/callSessions.js` and `backend/server.js`.
-  - Relay 1-to-1 WebRTC signaling (`call:signal:offer`, `call:signal:answer`, `call:signal:ice`, `call:mute`) strictly between the verified `(callerId, callerDeviceId)` and `(calleeId, calleeDeviceId)` participants of an active `CallSession` (never trusting client `targetUserId` / `senderId`, rejecting guests and non-participants).
-  - Introduce configurable STUN/TURN ICE server configuration endpoint `GET /api/rtc/ice-servers` without introducing paid infrastructure automatically.
+  - Integrate `@tag` discovery (`GET /api/users/search`), outgoing/incoming call ring controls, accept/reject/cancel/hangup actions, and `createOneToOneCallRtcClient()` into the existing Call Studio experience cleanly without breaking Voice Room launching or legacy features.
+  - Add ICE restart / reconnection (`call:reconnect` / `call:mute`) or audio device status error UX as needed for stable browser-to-browser calls.
 - **Acceptance Criteria:**
-  - Only the exact two verified peers on an `accepted`/`connecting`/`active` `CallSession` can exchange SDP offers/answers/ICE candidates or hang up.
-  - Hanging up records `endedAt`, `endedBy`, duration/reason and notifies the peer across their authenticated room cleanly.
-  - Existing Voice Rooms, identity, discovery, device/presence, Task 3.1 invitations, frontend lint/build, and all backend tests pass; Gravitas independent review approves before commit.
+  - Two independent browser sessions can search `@tag`, place/accept/reject/cancel calls, negotiate WebRTC audio, mute/hang up cleanly, and release microphone indicators.
+  - All existing + new backend/frontend tests, ESLint, and Vite production build pass; Gravitas independent review approves before commit.

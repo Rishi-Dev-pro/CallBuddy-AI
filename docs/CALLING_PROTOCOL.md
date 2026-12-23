@@ -1,7 +1,7 @@
 # CallBuddy — Universal Calling Protocol
 
-> **STATUS: PARTIALLY IMPLEMENTED (Identity, Discovery, Devices, Presence, 1-to-1 Invitations & Call History) / PROPOSED (1-to-1 WebRTC Media, Hangup/Reconnect, Busy State & Scheduled AI).**
-> Implemented through Phase 3 Task 3.1: `PATCH /api/auth/tag`, `GET /api/users/search`, `POST /api/devices/register`, `GET /api/calls/history`, `presence:*`, and 1-to-1 invitation events (`call:invite`, `call:accept`, `call:reject`, `call:cancel` -> `call:outgoing`, `call:incoming`, `call:accepted`, `call:rejected`, `call:cancelled`, `call:ended`, `call:error`). WebRTC 1-to-1 media signaling (`call:signal:*`, `call:hangup`), `"busy"` presence, TURN credentials (`/api/rtc/ice-servers`), and scheduled AI calls remain **PROPOSED** until Task 3.2+. Existing Voice Room endpoints (`/api/voice-rooms/*`) and Socket.IO events (`voice-room:*`, `webrtc:*`) remain unchanged.
+> **STATUS: PARTIALLY IMPLEMENTED (Identity, Discovery, Devices, Presence, 1-to-1 Invitations, Signaling & Hangup, ICE Config, Call History) / PROPOSED (Call Studio UI, Reconnection/Mute Events, Busy State, TURN Hosting & Scheduled AI).**
+> Implemented through Phase 3 Task 3.2: `PATCH /api/auth/tag`, `GET /api/users/search`, `POST /api/devices/register`, `GET /api/calls/history`, `GET /api/rtc/ice-servers`, `presence:*`, 1-to-1 invitations (`call:invite`, `call:accept`, `call:reject`, `call:cancel`), WebRTC signaling (`call:signal:offer`, `call:signal:answer`, `call:signal:ice-candidate`), and active hangup (`call:hangup` -> `call:ended`). In-call `"busy"` presence, `call:reconnect`, `call:mute`, `call:state`, deployed TURN server hosting, and scheduled AI calls remain **PROPOSED**. Existing Voice Room endpoints (`/api/voice-rooms/*`) and Socket.IO events (`voice-room:*`, `webrtc:*`) remain unchanged.
 
 ## 1. Identity & Addressing Contract
 - **Internal User ID (`userId`):** Immutable MongoDB `ObjectId` string used in JWT claims (`sub` / `userId`), database foreign keys, and authorization checks. Never changeable.
@@ -23,24 +23,24 @@
     - `presence:updated` *(Server -> `presence:authenticated` room)*: Emits `{ userId, status, updatedAt }` strictly on aggregate `offline <-> online` transitions — omitting internal `socketId`, `deviceId`, emails, and secrets; guest sockets never receive it.
   - **Current Limitation:** Live presence uses a single-process in-memory `Map` registry; multi-instance horizontal scaling requires a shared pub/sub / Redis adapter (`[PROPOSED]` for future scale) while server restarts reset all sessions until clients reconnect.
 
-## 3. 1-to-1 Call Session State Machine (`IMPLEMENTED: Invitation Lifecycle` | `PROPOSED: Media & Active Hangup`)
+## 3. 1-to-1 Call Session State Machine (`IMPLEMENTED: Invitation, Signaling & Hangup` | `PROPOSED: Reconnecting & Active Media Transitions`)
 Each call creates a persistent MongoDB `CallSession` (`_id` returned as `call.id`, preserved without TTL deletion) with atomic `findOneAndUpdate` server-controlled transitions:
-- **Implemented (Task 3.1):**
+- **Implemented (Tasks 3.1–3.2):**
   - `ringing` -> `accepted` | `rejected` | `cancelled` | `missed` (configurable `CALL_INVITE_TIMEOUT_MS`, default `30000ms`, swept on startup and every `5s` via a single server `.unref()` interval + lazy checks).
-  - Terminal states (`rejected`, `cancelled`, `missed`, `ended`) cannot be reopened; `accepted` cannot be cancelled via `call:cancel` or rejected via `call:reject`.
-- **Proposed (Task 3.2+):**
-  - `accepted` -> `connecting` -> `active` (WebRTC connected) -> `ended` | `failed`
-  - `active` -> `reconnecting` -> `active` | `failed`
+  - `accepted` -> WebRTC signaling authorized strictly between bound `(callerId, callerDeviceId)` and `(calleeId, calleeDeviceId)` endpoints -> `ended` via atomic idempotent `call:hangup`.
+  - Terminal states (`rejected`, `cancelled`, `missed`, `ended`) cannot be reopened or negotiate signaling; `accepted` cannot be cancelled via `call:cancel` or rejected via `call:reject`.
+- **Proposed (Future Tasks):**
+  - Granular media sub-states `accepted` -> `connecting` -> `active` -> `reconnecting` -> `ended` | `failed` (`call:state` / `call:reconnect` / `call:mute`).
 
 ### REST Endpoints (`IMPLEMENTED` vs `PROPOSED`)
 - `PATCH /api/auth/tag` **`[IMPLEMENTED]`** — Auth required; claims or updates the authenticated user's `@tag`.
-- `GET /api/users/search?q=<query>&limit=<1..20>` **`[IMPLEMENTED]`** — Auth required; returns `{ query, count, users: [{ id, tag, displayTag, name }] }` excluding caller and tagless accounts (`availability` field is a **`[PROPOSED — Phase 3.2]`** extension).
-- `GET /api/rtc/ice-servers` **`[PROPOSED]`** — Auth required; returns server-configured STUN + short-lived TURN credentials (never hardcoded in client binaries).
+- `GET /api/users/search?q=<query>&limit=<1..20>` **`[IMPLEMENTED]`** — Auth required; returns `{ query, count, users: [{ id, tag, displayTag, name }] }` excluding caller and tagless accounts (`availability` field is a **`[PROPOSED]`** extension).
+- `GET /api/rtc/ice-servers` **`[IMPLEMENTED]`** — Auth required (`30/min`; rejects guests `401`); returns `{ mode, iceTransportPolicy, iceServers }` from `RTC_STUN_URLS` (default Google STUN) and optional `RTC_TURN_URLS` + `RTC_TURN_USERNAME` + `RTC_TURN_CREDENTIAL` (returns `500` without leaking secrets if TURN env config is incomplete). *(Current static TURN env support is intended only as an explicit temporary dev config until short-lived TURN credentials are adopted alongside hosted TURN infrastructure.)*
 - `GET /api/calls/history?limit=<1..50>&before=<ISO>` **`[IMPLEMENTED]`** — Auth required (`30/min`); returns paginated `getSafeCallSession` history where caller or callee matches `req.userId` (no `deviceId`, secrets, or internal fields).
 - `POST /api/devices/register` **`[IMPLEMENTED]`** — Auth required (`20/min`); registers `deviceId`, `platform` (`"web" | "windows" | "android" | "test"`), optional `deviceName`/`appVersion`, returning `{ device }`; rejects cross-owner collisions with `409`.
 
-## 4. Socket.IO Calling Events (`IMPLEMENTED` Invitations vs `PROPOSED` Media/AI)
-All `call:*` events require an authenticated user socket (`socket.data.userId`; guest `roomToken` sockets receive `GUEST_NOT_ALLOWED`, unauthenticated sockets receive `UNAUTHENTICATED`). **The server NEVER trusts a client-supplied `callerId`, `calleeId`, or `userId` — events route strictly via verified `user:<userId>` rooms.**
+## 4. Socket.IO Calling Events (`IMPLEMENTED` Invitations, Signaling & Hangup vs `PROPOSED` Reconnect/Mute/AI)
+All `call:*` events require an authenticated user socket (`socket.data.userId`; guest `roomToken` sockets receive `GUEST_NOT_ALLOWED`, unauthenticated sockets receive `UNAUTHENTICATED`). **The server NEVER trusts a client-supplied `callerId`, `calleeId`, or target participant ID — events route strictly via verified `user:<userId>` rooms, and active media signaling enforces the locked endpoint `deviceId` (`NOT_ACTIVE_ENDPOINT`).**
 
 | Event | Direction | Status & Payload / Server Validation |
 | :--- | :--- | :--- |
@@ -50,15 +50,15 @@ All `call:*` events require an authenticated user socket (`socket.data.userId`; 
 | `call:accept` | Callee -> Server | **`[IMPLEMENTED]`** `{ callId }` (ack supported). Requires `calleeId === socket.data.userId`, `status === "ringing"`, `expiresAt > now`. Atomic `findOneAndUpdate` ensures at most one device wins `accepted` (second concurrent device gets `INVALID_CALL_STATE`). Emits `call:accepted` `{ call, status: "accepted", acceptedByUserId }` to both `user:<callerId>` and `user:<calleeId>` (notifying secondary callee devices). |
 | `call:reject` | Callee -> Server | **`[IMPLEMENTED]`** `{ callId, reason?: "declined" \| "busy" }` (ack supported). Requires `calleeId === socket.data.userId`, `status === "ringing"`, `expiresAt > now`. Atomically sets `rejected` + `rejectedAt`/`endedAt`/`endedBy`; emits `call:rejected` `{ call, status: "rejected", reason }` to both `user:<callerId>` and `user:<calleeId>`. |
 | `call:cancel` | Caller -> Server | **`[IMPLEMENTED]`** `{ callId }` (ack supported). Requires `callerId === socket.data.userId`, `status === "ringing"`, `expiresAt > now`. Atomically sets `cancelled` + `cancelledAt`/`endedAt`/`endedBy`; emits `call:cancelled` `{ call, status: "cancelled", reason: "caller_cancelled" }` to both `user:<callerId>` and `user:<calleeId>`. |
-| `call:ended` | Server -> Both Peers | **`[IMPLEMENTED for missed timeout]`** `{ call, status: "missed", reason: "timeout" }` emitted idempotently on expiration sweep/startup recovery/lazy expiration to `user:<callerId>` and `user:<calleeId>`. *(Active call hangup `{ callId, reason }` remains `[PROPOSED]` Task 3.2; unifies earlier draft `call:missed`/`call:cancelled_elsewhere` into status-scoped lifecycle events.)* |
-| `call:signal:offer` | Peer -> Server -> Peer | **`[PROPOSED]`** `{ callId, sdp }` -> Relays SDP offer between bound peers in `accepted \| connecting \| active \| reconnecting`. |
-| `call:signal:answer` | Peer -> Server -> Peer | **`[PROPOSED]`** `{ callId, sdp }` -> Relays SDP answer between bound peers. |
-| `call:signal:ice` | Peer -> Server -> Peer | **`[PROPOSED]`** `{ callId, candidate }` -> Relays ICE candidate between bound peers. |
+| `call:signal:offer` | Peer -> Server -> Peer | **`[IMPLEMENTED]`** `{ callId, description: { type: "offer", sdp } }` (ack supported). Requires `status === "accepted"`, verified participant, bound active endpoint `deviceId` (`NOT_ACTIVE_ENDPOINT` otherwise), per-user rate limit (`240/10s`), and valid bounded SDP (`16..65536` chars, `v=0` header). Relays `{ callId, fromUserId, description }` strictly to `user:<otherUserId>`. |
+| `call:signal:answer` | Peer -> Server -> Peer | **`[IMPLEMENTED]`** `{ callId, description: { type: "answer", sdp } }` (ack supported). Same participant, state, endpoint, rate, and SDP validation as `call:signal:offer`. |
+| `call:signal:ice-candidate` | Peer -> Server -> Peer | **`[IMPLEMENTED]`** `{ callId, candidate: { candidate, sdpMid?, sdpMLineIndex?, usernameFragment? } }` (ack supported). Requires `status === "accepted"`, bound endpoint `deviceId`, candidate length `<= 4096` (permits empty `""` end-of-candidates), overall JSON `<= 8192`, `sdpMLineIndex` integer `[0..64]`. Relays `{ callId, fromUserId, candidate }` to `user:<otherUserId>`. *(Aligned naming replacing draft `call:signal:ice`.)* |
+| `call:hangup` | Either Peer -> Server | **`[IMPLEMENTED]`** `{ callId, reason?: "hangup" \| "network" \| "peer_disconnected" \| "media_error" }` (ack supported). Atomically transitions `accepted -> ended`, sets `endedAt`, `endedBy`, `endReason`; emits `call:ended` `{ call, status: "ended", reason, endedBy }` to both `user:<callerId>` and `user:<calleeId>` once (`idempotent: true` on repeated/simultaneous hangup). Rejects ringing calls (`INVALID_CALL_STATE`). |
+| `call:ended` | Server -> Both Peers | **`[IMPLEMENTED]`** Emitted idempotently on `call:hangup` (`status: "ended"`) or timeout sweep/startup recovery (`status: "missed"`, `reason: "timeout"`) to `user:<callerId>` and `user:<calleeId>`. *(Unifies earlier draft `call:missed`/`call:cancelled_elsewhere` via status-scoped lifecycle events.)* |
 | `call:mute` | Peer -> Server -> Peer | **`[PROPOSED]`** `{ callId, muted: boolean }` -> Relays mute indicator (`call:peer_muted`) without mutating call lifecycle state. |
 | `call:reconnect` | Peer -> Server | **`[PROPOSED]`** `{ callId }` -> Permits ICE restart after Socket.IO reconnect. |
 | `call:state` | Server -> Peers | **`[PROPOSED]`** `{ callId, state, updatedAt }` -> Server-authoritative WebRTC lifecycle notifications. |
-| `call:hangup` | Either Peer -> Server | **`[PROPOSED]`** `{ callId, reason?: "normal" \| "network" }` -> Terminates active/accepted call cleanly. |
-| `call:error` | Server -> Client | **`[IMPLEMENTED]`** `{ callId?, code, message }` (`UNAUTHENTICATED`, `GUEST_NOT_ALLOWED`, `INVALID_TARGET`, `SELF_CALL`, `USER_OFFLINE`, `CALL_NOT_FOUND`, `NOT_CALL_PARTICIPANT`, `INVALID_CALL_STATE`, `CALL_EXPIRED`, `RATE_LIMITED`, `DUPLICATE_INVITATION`). |
+| `call:error` | Server -> Client | **`[IMPLEMENTED]`** `{ callId?, code, message }` (`UNAUTHENTICATED`, `GUEST_NOT_ALLOWED`, `INVALID_TARGET`, `SELF_CALL`, `USER_OFFLINE`, `CALL_NOT_FOUND`, `NOT_CALL_PARTICIPANT`, `NOT_ACTIVE_ENDPOINT`, `INVALID_CALL_STATE`, `INVALID_SIGNAL_PAYLOAD`, `INVALID_SDP`, `INVALID_ICE_CANDIDATE`, `CALL_EXPIRED`, `RATE_LIMITED`, `DUPLICATE_INVITATION`). |
 
 ## 5. Edge Cases, Races & Security Rules
 - **Glare / Cancel-Accept & Mutual Invite Races:** Server serializes overlapping invitations via sorted participant locks (`withParticipantLocks`) and uses atomic MongoDB state transitions (`findOneAndUpdate` conditioned on `status: "ringing"`) so simultaneous `call:cancel` and `call:accept` resolve deterministically. If `A` and `B` call each other simultaneously, active-ringing user checks reject the overlapping invite with `INVALID_CALL_STATE` rather than creating dual sessions.
