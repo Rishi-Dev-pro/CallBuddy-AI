@@ -18,19 +18,69 @@ const TERMINAL_CALL_STATUSES = new Set([
 
 const ACTIVE_OR_RINGING_STATUSES = ["ringing", "accepted"];
 const CALL_TYPES = ["audio"];
+const CALLER_TYPES = ["human", "ai"];
 
 const callSessionSchema = new mongoose.Schema(
   {
+    callerType: {
+      type: String,
+      required: true,
+      enum: CALLER_TYPES,
+      default: "human",
+    },
+
     callerId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
-      required: true,
+      required: function () {
+        return this.callerType !== "ai";
+      },
+      default: null,
     },
 
     calleeId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
+    },
+
+    onBehalfOfUserId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
+    scheduledAiCallId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "ScheduledAiCall",
+      default: null,
+    },
+
+    aiAgent: {
+      agentKey: {
+        type: String,
+        trim: true,
+        maxlength: 32,
+        default: "",
+      },
+      displayName: {
+        type: String,
+        trim: true,
+        maxlength: 40,
+        default: "",
+      },
+      mode: {
+        type: String,
+        trim: true,
+        maxlength: 32,
+        default: "",
+      },
+      voiceId: {
+        type: String,
+        trim: true,
+        maxlength: 32,
+        default: "",
+      },
     },
 
     callerDeviceId: {
@@ -141,6 +191,18 @@ const callSessionSchema = new mongoose.Schema(
         maxlength: 40,
         default: "",
       },
+      sponsoredByTag: {
+        type: String,
+        trim: true,
+        maxlength: 24,
+        default: "",
+      },
+      sponsoredByName: {
+        type: String,
+        trim: true,
+        maxlength: 40,
+        default: "",
+      },
     },
   },
   {
@@ -155,6 +217,15 @@ callSessionSchema.pre("validate", function validateParticipantsAndWindow() {
     String(this.callerId) === String(this.calleeId)
   ) {
     this.invalidate("calleeId", "Caller and callee must be different users.");
+  }
+
+  if (
+    this.callerType === "ai" &&
+    this.onBehalfOfUserId &&
+    this.calleeId &&
+    String(this.onBehalfOfUserId) === String(this.calleeId)
+  ) {
+    this.invalidate("calleeId", "Sponsor and callee must be different users for AI calls.");
   }
 
   if (this.initiatedAt && this.expiresAt && this.expiresAt <= this.initiatedAt) {
@@ -180,6 +251,18 @@ callSessionSchema.index(
   }
 );
 
+// Prevent duplicate active or ringing CallSession records for the same ScheduledAiCall
+callSessionSchema.index(
+  { scheduledAiCallId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      scheduledAiCallId: { $type: "objectId" },
+      status: { $in: ACTIVE_OR_RINGING_STATUSES },
+    },
+  }
+);
+
 // Deduplicate explicit retries while the same clientRequestId invitation exists
 callSessionSchema.index(
   { callerId: 1, clientRequestId: 1 },
@@ -194,3 +277,4 @@ module.exports.CALL_STATUSES = CALL_STATUSES;
 module.exports.TERMINAL_CALL_STATUSES = TERMINAL_CALL_STATUSES;
 module.exports.ACTIVE_OR_RINGING_STATUSES = ACTIVE_OR_RINGING_STATUSES;
 module.exports.CALL_TYPES = CALL_TYPES;
+module.exports.CALLER_TYPES = CALLER_TYPES;

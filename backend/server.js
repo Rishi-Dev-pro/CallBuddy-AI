@@ -74,6 +74,7 @@ const {
 const { migrateLegacyDefaultAiPreferences } = require("./services/aiCallScheduler");
 const { createAiCallWorker } = require("./services/aiCallWorker");
 const { createAiCallsRouter } = require("./routes/aiCalls");
+const { createAiMediaBridge } = require("./services/aiMediaBridge");
 
 require("dotenv").config();
 
@@ -249,6 +250,7 @@ const apiRateLimits = new Map();
 const callInviteRateLimits = new Map();
 const callSignalRateLimits = new Map();
 const presenceRegistry = createPresenceRegistry();
+const aiMediaBridge = createAiMediaBridge();
 
 function emitExpiredCallSessions(expiredSessions = []) {
   for (const session of expiredSessions || []) {
@@ -258,6 +260,9 @@ function emitExpiredCallSessions(expiredSessions = []) {
       status: "missed",
       reason: safeCall.endReason || "timeout",
     };
+    if (safeCall.callerType === "ai") {
+      aiMediaBridge.notifyEnded(payload);
+    }
     if (safeCall.callerId) {
       io.to(`user:${safeCall.callerId}`).emit("call:ended", payload);
     }
@@ -968,7 +973,12 @@ function handleSocketConnection(socket) {
         status: "accepted",
         acceptedByUserId: safeCall.calleeId,
       };
-      io.to(`user:${safeCall.callerId}`).emit("call:accepted", evtPayload);
+      if (safeCall.callerType === "ai") {
+        aiMediaBridge.notifyAccepted(evtPayload);
+      }
+      if (safeCall.callerId) {
+        io.to(`user:${safeCall.callerId}`).emit("call:accepted", evtPayload);
+      }
       io.to(`user:${safeCall.calleeId}`).emit("call:accepted", evtPayload);
 
       if (typeof callback === "function") {
@@ -1020,7 +1030,12 @@ function handleSocketConnection(socket) {
         status: "rejected",
         reason: safeCall.endReason || "declined",
       };
-      io.to(`user:${safeCall.callerId}`).emit("call:rejected", evtPayload);
+      if (safeCall.callerType === "ai") {
+        aiMediaBridge.notifyRejected(evtPayload);
+      }
+      if (safeCall.callerId) {
+        io.to(`user:${safeCall.callerId}`).emit("call:rejected", evtPayload);
+      }
       io.to(`user:${safeCall.calleeId}`).emit("call:rejected", evtPayload);
 
       if (typeof callback === "function") {
@@ -1071,7 +1086,9 @@ function handleSocketConnection(socket) {
         status: "cancelled",
         reason: safeCall.endReason || "caller_cancelled",
       };
-      io.to(`user:${safeCall.callerId}`).emit("call:cancelled", evtPayload);
+      if (safeCall.callerId) {
+        io.to(`user:${safeCall.callerId}`).emit("call:cancelled", evtPayload);
+      }
       io.to(`user:${safeCall.calleeId}`).emit("call:cancelled", evtPayload);
 
       if (typeof callback === "function") {
@@ -1123,11 +1140,26 @@ function handleSocketConnection(socket) {
         });
       }
 
-      io.to(`user:${auth.recipientUserId}`).emit(signalEvent, {
-        callId: validation.value.callId,
-        fromUserId: auth.senderUserId,
-        description: validation.value.description,
-      });
+      if (auth.targetIsAi) {
+        const dispatched = aiMediaBridge.dispatchSignal(validation.value.callId, {
+          type: expectedType,
+          fromUserId: auth.senderUserId,
+          description: validation.value.description,
+        });
+        if (!dispatched) {
+          return respondCallError(socket, callback, {
+            callId: validation.value.callId,
+            code: "INVALID_CALL_STATE",
+            error: "AI media session is not active for signaling.",
+          });
+        }
+      } else if (auth.recipientUserId) {
+        io.to(`user:${auth.recipientUserId}`).emit(signalEvent, {
+          callId: validation.value.callId,
+          fromUserId: auth.senderUserId,
+          description: validation.value.description,
+        });
+      }
 
       if (typeof callback === "function") {
         callback({ ok: true, callId: validation.value.callId });
@@ -1186,11 +1218,19 @@ function handleSocketConnection(socket) {
         });
       }
 
-      io.to(`user:${auth.recipientUserId}`).emit("call:signal:ice-candidate", {
-        callId: validation.value.callId,
-        fromUserId: auth.senderUserId,
-        candidate: validation.value.candidate,
-      });
+      if (auth.targetIsAi) {
+        aiMediaBridge.dispatchSignal(validation.value.callId, {
+          type: "ice-candidate",
+          fromUserId: auth.senderUserId,
+          candidate: validation.value.candidate,
+        });
+      } else if (auth.recipientUserId) {
+        io.to(`user:${auth.recipientUserId}`).emit("call:signal:ice-candidate", {
+          callId: validation.value.callId,
+          fromUserId: auth.senderUserId,
+          candidate: validation.value.candidate,
+        });
+      }
 
       if (typeof callback === "function") {
         callback({ ok: true, callId: validation.value.callId });
@@ -1242,7 +1282,12 @@ function handleSocketConnection(socket) {
           reason: safeCall.endReason || "hangup",
           endedBy: safeCall.endedBy,
         };
-        io.to(`user:${safeCall.callerId}`).emit("call:ended", evtPayload);
+        if (safeCall.callerType === "ai") {
+          aiMediaBridge.notifyEnded(evtPayload);
+        }
+        if (safeCall.callerId) {
+          io.to(`user:${safeCall.callerId}`).emit("call:ended", evtPayload);
+        }
         io.to(`user:${safeCall.calleeId}`).emit("call:ended", evtPayload);
       }
 
@@ -3078,6 +3123,7 @@ module.exports = {
   getDiscoveryUser,
   getSafeDevice,
   presenceRegistry,
+  aiMediaBridge,
   socketAuthMiddleware,
   handleSocketConnection,
   sweepStalePresenceSockets,

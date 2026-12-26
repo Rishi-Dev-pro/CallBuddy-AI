@@ -24,20 +24,27 @@ function getCallInviteTimeoutMs() {
 }
 
 function getSafeCallSession(session) {
-  const callerId = session.callerId ? session.callerId.toString() : null;
+  const callerType = session.callerType === "ai" ? "ai" : "human";
+  const callerId = callerType === "ai" ? null : (session.callerId ? session.callerId.toString() : null);
   const calleeId = session.calleeId ? session.calleeId.toString() : null;
-  const callerTag = session.metadata?.callerTag || null;
+  const callerTag = callerType === "ai" ? "callbuddy" : (session.metadata?.callerTag || null);
   const calleeTag = session.metadata?.calleeTag || null;
+  const sponsoredByTag = session.metadata?.sponsoredByTag || null;
 
   return {
     id: session._id.toString(),
+    callerType,
     callerId,
     calleeId,
     caller: {
       id: callerId,
       tag: callerTag,
       displayTag: callerTag ? formatPublicTag(callerTag) : null,
-      name: session.metadata?.callerName || null,
+      name:
+        callerType === "ai"
+          ? session.aiAgent?.displayName || "CallBuddy AI"
+          : session.metadata?.callerName || null,
+      type: callerType,
     },
     callee: {
       id: calleeId,
@@ -45,6 +52,25 @@ function getSafeCallSession(session) {
       displayTag: calleeTag ? formatPublicTag(calleeTag) : null,
       name: session.metadata?.calleeName || null,
     },
+    onBehalfOf:
+      callerType === "ai"
+        ? {
+            id: session.onBehalfOfUserId ? session.onBehalfOfUserId.toString() : null,
+            tag: sponsoredByTag,
+            displayTag: sponsoredByTag ? formatPublicTag(sponsoredByTag) : null,
+            name: session.metadata?.sponsoredByName || null,
+          }
+        : null,
+    aiAgent:
+      callerType === "ai"
+        ? {
+            agentKey: session.aiAgent?.agentKey || "callbuddy_ai",
+            displayName: session.aiAgent?.displayName || "CallBuddy AI",
+            mode: session.aiAgent?.mode || "",
+            voiceId: session.aiAgent?.voiceId || "default",
+          }
+        : null,
+    scheduledAiCallId: session.scheduledAiCallId ? session.scheduledAiCallId.toString() : null,
     status: session.status,
     callType: session.callType,
     initiatedAt: session.initiatedAt ? new Date(session.initiatedAt).toISOString() : null,
@@ -497,8 +523,8 @@ async function resolveRingingTransition({
     return { ok: false, code: "CALL_NOT_FOUND", error: "Call session not found." };
   }
 
-  const isCaller = String(existing.callerId) === String(actorUserId);
-  const isCallee = String(existing.calleeId) === String(actorUserId);
+  const isCaller = Boolean(existing.callerId) && String(existing.callerId) === String(actorUserId);
+  const isCallee = Boolean(existing.calleeId) && String(existing.calleeId) === String(actorUserId);
 
   if (!isCaller && !isCallee) {
     return {
@@ -546,16 +572,27 @@ async function acceptCallInvitation({ callId, userId, calleeDeviceId = "", now =
     return { ok: false, code: "CALL_NOT_FOUND", error: "Call session not found." };
   }
 
-  return withParticipantLocks([targetSession.callerId, targetSession.calleeId], async () => {
-    const concurrentAccepted = await CallSession.findOne({
-      _id: { $ne: targetSession._id },
-      status: "accepted",
-      $or: [
+  const lockParticipants = targetSession.callerId
+    ? [targetSession.callerId, targetSession.calleeId]
+    : [targetSession.calleeId];
+
+  const busyOrClauses = targetSession.callerId
+    ? [
         { callerId: targetSession.callerId },
         { calleeId: targetSession.callerId },
         { callerId: targetSession.calleeId },
         { calleeId: targetSession.calleeId },
-      ],
+      ]
+    : [
+        { callerId: targetSession.calleeId },
+        { calleeId: targetSession.calleeId },
+      ];
+
+  return withParticipantLocks(lockParticipants, async () => {
+    const concurrentAccepted = await CallSession.findOne({
+      _id: { $ne: targetSession._id },
+      status: "accepted",
+      $or: busyOrClauses,
     });
     if (concurrentAccepted) {
       return {
@@ -578,6 +615,126 @@ async function acceptCallInvitation({ callId, userId, calleeDeviceId = "", now =
       wrongRoleMessage: "Only the callee can accept this call.",
       now,
     });
+  });
+}
+
+async function createAiCallInvitation({
+  scheduledAiCallId = null,
+  onBehalfOfUserId,
+  recipientUserId,
+  aiAgent = {},
+  presenceRegistry = null,
+  timeoutMs = getCallInviteTimeoutMs(),
+  now = new Date(),
+}) {
+  if (!onBehalfOfUserId || !recipientUserId || String(onBehalfOfUserId) === String(recipientUserId)) {
+    return {
+      ok: false,
+      code: "INVALID_TARGET",
+      error: "Sponsor and recipient must be distinct valid users.",
+    };
+  }
+
+  return withParticipantLocks([recipientUserId], async () => {
+    const expiredTransitions = await expireTimedOutCallSessions(now);
+
+    if (scheduledAiCallId) {
+      const existingForSchedule = await CallSession.findOne({
+        scheduledAiCallId,
+        status: { $in: ["ringing", "accepted"] },
+      });
+      if (existingForSchedule) {
+        return {
+          ok: false,
+          code: "DUPLICATE_INVITATION",
+          error: "An AI call session is already active or ringing for this schedule.",
+          expiredTransitions,
+        };
+      }
+    }
+
+    const [senderUser, recipientUser] = await Promise.all([
+      findUserSummary(onBehalfOfUserId),
+      findUserSummary(recipientUserId),
+    ]);
+
+    if (!senderUser || !recipientUser) {
+      return {
+        ok: false,
+        code: "INVALID_TARGET",
+        error: "Recipient or sponsor user no longer exists.",
+        expiredTransitions,
+      };
+    }
+
+    const recipientPresence = presenceRegistry?.getUserPresence?.(String(recipientUserId));
+    if (presenceRegistry && (!recipientPresence || recipientPresence.status !== "online")) {
+      return {
+        ok: false,
+        code: "USER_OFFLINE",
+        error: "Recipient has no online CallBuddy devices.",
+        expiredTransitions,
+      };
+    }
+
+    const busySession = await CallSession.findOne({
+      status: { $in: ["ringing", "accepted"] },
+      $or: [{ callerId: recipientUserId }, { calleeId: recipientUserId }],
+    });
+    if (busySession) {
+      return {
+        ok: false,
+        code: "CALLEE_BUSY",
+        error: "Recipient is currently in another call or ringing.",
+        expiredTransitions,
+      };
+    }
+
+    const expiresAt = new Date(now.getTime() + timeoutMs);
+
+    try {
+      const created = await CallSession.create({
+        callerType: "ai",
+        callerId: null,
+        calleeId: recipientUserId,
+        onBehalfOfUserId,
+        scheduledAiCallId: scheduledAiCallId || null,
+        aiAgent: {
+          agentKey: aiAgent.agentKey || "callbuddy_ai",
+          displayName: aiAgent.displayName || "CallBuddy AI",
+          mode: aiAgent.mode || "",
+          voiceId: aiAgent.voiceId || "default",
+        },
+        status: "ringing",
+        callType: "audio",
+        initiatedAt: now,
+        expiresAt,
+        metadata: {
+          callerTag: "callbuddy",
+          callerName: aiAgent.displayName || "CallBuddy AI",
+          sponsoredByTag: senderUser.tag || "",
+          sponsoredByName: senderUser.name || "",
+          calleeTag: recipientUser.tag || "",
+          calleeName: recipientUser.name || "",
+        },
+      });
+
+      return {
+        ok: true,
+        session: created,
+        expiredTransitions,
+      };
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        return {
+          ok: false,
+          code: "DUPLICATE_INVITATION",
+          error: "An active AI call invitation already exists.",
+          expiredTransitions,
+        };
+      }
+      throw error;
+    }
   });
 }
 
@@ -695,8 +852,8 @@ async function hangupCallSession({ callId, userId, reason = "hangup", now = new 
   }
 
   const isParticipant =
-    String(existing.callerId) === String(userId) ||
-    String(existing.calleeId) === String(userId);
+    (existing.callerId && String(existing.callerId) === String(userId)) ||
+    (existing.calleeId && String(existing.calleeId) === String(userId));
   if (!isParticipant) {
     return {
       ok: false,
@@ -716,6 +873,59 @@ async function hangupCallSession({ callId, userId, reason = "hangup", now = new 
   };
 }
 
+/**
+ * Transitions an AI-initiated CallSession to a terminal status ("ended" or "missed") from the server AI runtime.
+ */
+async function terminateAiCallSession({
+  callId,
+  targetStatus = "ended",
+  endReason = "ai_completed",
+  now = new Date(),
+}) {
+  if (!validateObjectId(callId)) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Invalid call session ID." };
+  }
+
+  const allowedStatus = targetStatus === "missed" ? "missed" : "ended";
+  const updateFields = {
+    status: allowedStatus,
+    endedAt: now,
+    endedBy: null,
+    endReason: String(endReason || "ai_completed").slice(0, 64),
+    ...(allowedStatus === "missed" ? { missedAt: now } : {}),
+  };
+
+  const transitioned = await CallSession.findOneAndUpdate(
+    {
+      _id: callId,
+      callerType: "ai",
+      status: { $in: ["ringing", "accepted"] },
+    },
+    { $set: updateFields },
+    { returnDocument: "after" }
+  );
+
+  if (transitioned) {
+    return { ok: true, idempotent: false, session: transitioned };
+  }
+
+  const existing = await CallSession.findById(callId);
+  if (!existing) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Call session not found." };
+  }
+  if (existing.callerType !== "ai") {
+    return { ok: false, code: "INVALID_CALL_STATE", error: "Not an AI call session." };
+  }
+  if (existing.status === "ended" || existing.status === "missed") {
+    return { ok: true, idempotent: true, session: existing };
+  }
+  return {
+    ok: false,
+    code: "INVALID_CALL_STATE",
+    error: `Cannot terminate AI call in '${existing.status}' state.`,
+  };
+}
+
 async function authorizeCallSignaling({ callId, userId, socketDeviceId = "" }) {
   if (!validateObjectId(callId)) {
     return { ok: false, code: "CALL_NOT_FOUND", error: "Invalid call session ID." };
@@ -726,8 +936,8 @@ async function authorizeCallSignaling({ callId, userId, socketDeviceId = "" }) {
     return { ok: false, code: "CALL_NOT_FOUND", error: "Call session not found." };
   }
 
-  const isCaller = String(session.callerId) === String(userId);
-  const isCallee = String(session.calleeId) === String(userId);
+  const isCaller = Boolean(session.callerId) && String(session.callerId) === String(userId);
+  const isCallee = Boolean(session.calleeId) && String(session.calleeId) === String(userId);
   if (!isCaller && !isCallee) {
     return {
       ok: false,
@@ -759,9 +969,10 @@ async function authorizeCallSignaling({ callId, userId, socketDeviceId = "" }) {
     ok: true,
     session,
     senderUserId: String(userId),
+    targetIsAi: session.callerType === "ai",
     recipientUserId: isCaller
       ? String(session.calleeId)
-      : String(session.callerId),
+      : (session.callerId ? String(session.callerId) : null),
   };
 }
 
@@ -796,10 +1007,12 @@ module.exports = {
   expireSingleSessionIfDue,
   expireTimedOutCallSessions,
   createCallInvitation,
+  createAiCallInvitation,
   acceptCallInvitation,
   rejectCallInvitation,
   cancelCallInvitation,
   hangupCallSession,
+  terminateAiCallSession,
   authorizeCallSignaling,
   getUserCallHistory,
 };
