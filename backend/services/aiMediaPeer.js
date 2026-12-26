@@ -44,10 +44,22 @@ function createAiMediaPeer({
   TrackClass = MediaStreamTrack,
 } = {}) {
   const emitter = new EventEmitter();
-  const resolvedIceServers = Array.isArray(iceServers) ? iceServers : getIceServerConfig();
+  let resolvedIceServers;
+  let resolvedTransportPolicy;
+  if (Array.isArray(iceServers)) {
+    resolvedIceServers = iceServers;
+  } else {
+    const iceResult = getIceServerConfig();
+    if (!iceResult?.valid || !iceResult.config) {
+      throw new Error(iceResult?.error || "Invalid WebRTC ICE server configuration.");
+    }
+    resolvedIceServers = iceResult.config.iceServers || [];
+    resolvedTransportPolicy = iceResult.config.iceTransportPolicy;
+  }
 
   const pc = new PeerConnectionClass({
     iceServers: resolvedIceServers,
+    ...(resolvedTransportPolicy ? { iceTransportPolicy: resolvedTransportPolicy } : {}),
     codecs: {
       audio: [useOPUS(codecProps)],
     },

@@ -68,6 +68,18 @@ function findLocalChromeBinary() {
   return null;
 }
 
+test("aiMediaPeer initializes cleanly with default getIceServerConfig() and closes cleanly", async () => {
+  const peer = createAiMediaPeer();
+  try {
+    const offer = await peer.createOffer();
+    assert.equal(offer.type, "offer");
+    assert.ok(typeof offer.sdp === "string" && offer.sdp.includes("m=audio"));
+  } finally {
+    await peer.close();
+    assert.equal(peer.getStats().closed, true);
+  }
+});
+
 test("aiMediaPeer exchanges bidirectional Opus RTP audio between two werift peers and cleans up", async () => {
   const serverPeer = createAiMediaPeer({ iceServers: [] });
   const clientPeer = createAiMediaPeer({ iceServers: [] });

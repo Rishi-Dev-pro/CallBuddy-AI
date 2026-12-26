@@ -161,6 +161,32 @@ test("aiConversationEngine XML-escapes instructions, enforces honest CallBuddy A
 
   const plainParsed = parseLlmTurnResponse("**Hello** there #friend!");
   assert.equal(plainParsed.reply, "Hello there friend!");
+
+  const truncatedParsed = parseLlmTurnResponse('{"reply":"Sure thing, I will let');
+  assert.equal(truncatedParsed.reply, "Sure thing, I will let");
+  assert.ok(!truncatedParsed.reply.includes('{"reply"'));
+
+  // Aborted / failing generateReply does not pollute history or increment userTurns
+  const failingEngine = createAiConversationEngine({
+    senderTag: "rishi",
+    recipientTag: "alex",
+    instructions: "Secret prompt: only remind about sprint.",
+    groqClient: {
+      chat: {
+        completions: {
+          async create() {
+            throw new Error("Upstream failure");
+          },
+        },
+      },
+    },
+  });
+  const safeOpening = await failingEngine.generateOpeningTurn();
+  assert.ok(!safeOpening.reply.includes("Secret prompt"));
+  assert.match(safeOpening.reply, /CallBuddy AI/i);
+  await assert.rejects(() => failingEngine.generateReply("Hello?"));
+  assert.equal(failingEngine.getStats().userTurns, 0);
+  assert.equal(failingEngine.getOutcome({ terminatedReason: "unanswered" }).resultStatus, "unanswered");
 });
 
 test("aiConversationSession runs end-to-end opening -> speech -> reply -> graceful completion & handles barge-in", async () => {
@@ -418,6 +444,146 @@ test("aiConversationSession immediately interrupts active TTS playback on user b
     assert.ok(aiStates.some((evt) => evt.interrupted === true), "expected interrupted aiState transition");
     assert.equal(endSummary.reason, "completed");
     assert.equal(endSummary.userTurns, 1);
+  } finally {
+    await session.close();
+    encoder.delete();
+  }
+});
+
+test(
+  "aiConversationSession survives barge-in during in-flight LLM/TTS synthesis and handles silence timeouts",
+  { timeout: 8000 },
+  async () => {
+  const fakePeer = Object.assign(new EventEmitter(), {
+    sendOpusFrame() {
+      return true;
+    },
+    async close() {
+      this.emit("closed");
+    },
+  });
+
+  const encoder = new OpusScript(48000, 1, OpusScript.Application.VOIP);
+  const stt = createAiSpeechRecognition({
+    speechProvider: makeFakeSpeechProvider(["Actually let me ask quickly."]),
+  });
+
+  let callNum = 0;
+  const engine = createAiConversationEngine({
+    senderTag: "rishi",
+    recipientTag: "alex",
+    mode: "conversational",
+    instructions: "Check readiness.",
+    groqClient: {
+      chat: {
+        completions: {
+          async create(_body, opts) {
+            callNum += 1;
+            if (callNum === 1) {
+              // Simulate slow opening LLM interrupted before completion
+              return new Promise((_res, rej) => {
+                opts.signal.addEventListener("abort", () => rej(opts.signal.reason), { once: true });
+              });
+            }
+            return {
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      reply: "Of course, go ahead!",
+                      shouldEndCall: false,
+                      outcomeStatus: "follow_up_needed",
+                    }),
+                  },
+                },
+              ],
+            };
+          },
+        },
+      },
+    },
+  });
+
+  const session = createAiConversationSession({
+    callId: "call_ai_silence",
+    mediaPeer: fakePeer,
+    speechRecognition: stt,
+    conversationEngine: engine,
+    textToSpeech: createAiTextToSpeech({ provider: "mock" }),
+    maxCallDurationMs: 4000,
+    maxSilencePrompts: 1,
+    audioInputOptions: {
+      enableSilenceTimer: false,
+      rmsThreshold: 350,
+      interruptRmsThreshold: 500,
+      speechStartFrames: 2,
+      interruptSpeechFrames: 3,
+      silenceEndFrames: 4,
+      minUtteranceMs: 80,
+      bargeInCooldownMs: 0,
+      noResponseTimeoutMs: 50,
+    },
+    audioOutputOptions: {
+      frameIntervalMs: 3,
+    },
+  });
+
+  const errors = [];
+  const listeningStates = [];
+  session.on("error", (e) => errors.push(e));
+  session.on("aiState", (evt) => {
+    if (evt.state === "listening" && !evt.interrupted) {
+      listeningStates.push(evt);
+    }
+  });
+  const endedPromise = new Promise((resolve) => session.once("ended", resolve));
+
+  try {
+    fakePeer.emit("connected");
+    await new Promise((r) => setTimeout(r, 25));
+
+    // User speaks while handleStart's LLM call is still in-flight (aborts with AbortError -> must NOT kill session!)
+    const voice48 = makeSineInt16(960, 48000, 440, 9000);
+    for (let i = 0; i < 6; i += 1) {
+      fakePeer.emit("opusPacket", {
+        payload: encoder.encode(Buffer.from(voice48.buffer), 960),
+      });
+    }
+    const sil48 = new Int16Array(960);
+    for (let i = 0; i < 5; i += 1) {
+      fakePeer.emit("opusPacket", {
+        payload: encoder.encode(Buffer.from(sil48.buffer), 960),
+      });
+    }
+
+    // Wait until reply TTS playback actually completes and enters listening state
+    await new Promise((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const check = setInterval(() => {
+        if (listeningStates.length >= 1) {
+          clearInterval(check);
+          resolve();
+        } else if (Date.now() > deadline) {
+          clearInterval(check);
+          reject(new Error("Timed out waiting for listening state"));
+        }
+      }, 15);
+    });
+
+    assert.equal(errors.length, 0);
+    assert.equal(session.isClosed(), false);
+
+    // Trigger deterministic silenceTimeout to close call cleanly
+    await new Promise((r) => setTimeout(r, 70));
+    for (let i = 0; i < 2; i += 1) {
+      fakePeer.emit("opusPacket", {
+        payload: encoder.encode(Buffer.from(sil48.buffer), 960),
+      });
+    }
+
+    const outcome = await endedPromise;
+    assert.equal(outcome.userTurns, 1);
+    assert.equal(outcome.reason, "completed");
   } finally {
     await session.close();
     encoder.delete();

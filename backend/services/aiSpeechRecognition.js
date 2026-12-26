@@ -81,6 +81,10 @@ function createAiSpeechRecognition({
       signal
     );
 
+    if (signal?.aborted) {
+      return { text: "", filtered: true, reason: "aborted" };
+    }
+
     const cleaned = sanitizeTranscriptOutput(rawText || "");
     if (!cleaned) {
       return { text: "", filtered: true, reason: "artifact_or_silence" };

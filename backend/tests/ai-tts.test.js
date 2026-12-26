@@ -34,6 +34,30 @@ test("resolveTtsConfig and splitTextIntoTtsChunks handle Groq/OpenAI presets and
   const unconfigured = resolveTtsConfig({});
   assert.equal(unconfigured.provider, "unconfigured");
 
+  const nanTimeoutCfg = resolveTtsConfig({
+    TTS_PROVIDER: "mock",
+    TTS_TIMEOUT_MS: "not-a-number",
+  });
+  assert.equal(nanTimeoutCfg.timeoutMs, 15000);
+
+  const customKeyPrecedence = resolveTtsConfig({
+    GROQ_API_KEY: "gsk_secondary",
+    TTS_API_KEY: "sk_explicit_openai",
+  });
+  assert.equal(customKeyPrecedence.baseUrl, "https://api.openai.com/v1");
+
+  // Off-by-one punctuation boundary check (punctuation exactly at index `limit`)
+  const boundaryDot = `${"a".repeat(200)}. next sentence here`;
+  const dotChunks = splitTextIntoTtsChunks(boundaryDot, 200);
+  for (const chunk of dotChunks) {
+    assert.ok(chunk.length <= 200, `dot boundary exceeded 200 chars: ${chunk.length}`);
+  }
+  const boundaryComma = `${"b".repeat(200)}, trailing tail`;
+  const commaChunks = splitTextIntoTtsChunks(boundaryComma, 200);
+  for (const chunk of commaChunks) {
+    assert.ok(chunk.length <= 200, `comma boundary exceeded 200 chars: ${chunk.length}`);
+  }
+
   const longSentence =
     "Hello Alex, this is CallBuddy AI calling on behalf of Rishi. " +
     "Rishi wanted to remind you about tomorrow morning's architecture presentation and ask if the slide deck is complete. " +
@@ -152,12 +176,14 @@ test("openai_compatible TTS chunks multi-sentence text cleanly, merges WAVs, and
     /Unsupported or unconfigured TTS provider/i
   );
 
-  // Concat utility check
+  // Concat utility check including mismatched sample rates (16k + 24k -> resampled cleanly)
   const a = generateDeterministicMockWav("One", 24000);
-  const b = generateDeterministicMockWav("Two", 24000);
+  const b = generateDeterministicMockWav("Two", 16000);
   const combined = concatWavBuffers([a, b]);
-  assert.equal(
-    decodeWavBuffer(combined).samples.length,
-    decodeWavBuffer(a).samples.length + decodeWavBuffer(b).samples.length
+  const parsedCombined = decodeWavBuffer(combined);
+  assert.equal(parsedCombined.sampleRate, 24000);
+  assert.ok(
+    parsedCombined.samples.length >
+      decodeWavBuffer(a).samples.length + decodeWavBuffer(b).samples.length
   );
 });

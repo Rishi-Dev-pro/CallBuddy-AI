@@ -6,6 +6,9 @@ const OPUS_CHANNELS = 1;
 const FRAME_SAMPLES_48K = 960; // 20ms @ 48kHz
 const DEFAULT_FRAME_MS = 20;
 const MAX_WAV_BYTES = 4 * 1024 * 1024; // 4 MB cap for a single spoken turn
+const MIN_WAV_SAMPLE_RATE = 8000;
+const MAX_WAV_SAMPLE_RATE = 192000;
+const MAX_RESAMPLED_SAMPLES = 48000 * 60; // Max 60 seconds per synthesized clip
 
 /**
  * Parses an uncompressed RIFF PCM WAV buffer into { sampleRate, channels, samples (Int16Array mono) }.
@@ -51,7 +54,13 @@ function decodeWavBuffer(wavBuffer) {
   if (audioFormat !== 1) {
     throw new Error(`Unsupported WAV audio format: ${audioFormat}`);
   }
-  if (channels < 1 || channels > 2 || !sampleRate) {
+  if (
+    channels < 1 ||
+    channels > 2 ||
+    !sampleRate ||
+    sampleRate < MIN_WAV_SAMPLE_RATE ||
+    sampleRate > MAX_WAV_SAMPLE_RATE
+  ) {
     throw new Error(`Unsupported WAV channel/sample configuration: ${channels}ch @ ${sampleRate}Hz`);
   }
   if (bitsPerSample !== 16 && bitsPerSample !== 8) {
@@ -92,7 +101,10 @@ function resampleTo48k(samples, sourceSampleRate, targetSampleRate = OUTPUT_OPUS
     return samples;
   }
   const ratio = sourceSampleRate / targetSampleRate;
-  const outLength = Math.max(1, Math.round(samples.length / ratio));
+  const outLength = Math.min(
+    MAX_RESAMPLED_SAMPLES,
+    Math.max(1, Math.round(samples.length / ratio))
+  );
   const out = new Int16Array(outLength);
 
   for (let i = 0; i < outLength; i += 1) {
@@ -182,6 +194,7 @@ function createAiAudioOutput({
           framesSent,
           interrupted: Boolean(outcome?.interrupted),
           closed: Boolean(outcome?.closed),
+          error: outcome?.error || null,
           reason: outcome?.reason || (outcome?.interrupted ? "interrupted" : "completed"),
         });
       };
@@ -205,16 +218,26 @@ function createAiAudioOutput({
           framePcm.set(pcm48k.subarray(startSample));
         }
 
-        const opusPayload = encoder.encode(
-          Buffer.from(framePcm.buffer, framePcm.byteOffset, framePcm.byteLength),
-          FRAME_SAMPLES_48K
-        );
+        try {
+          const opusPayload = encoder.encode(
+            Buffer.from(framePcm.buffer, framePcm.byteOffset, framePcm.byteLength),
+            FRAME_SAMPLES_48K
+          );
 
-        if (typeof sendOpusFrame === "function") {
-          sendOpusFrame(opusPayload, {
-            marker: frameIndex === 0,
-            durationSamples: FRAME_SAMPLES_48K,
+          if (typeof sendOpusFrame === "function") {
+            sendOpusFrame(opusPayload, {
+              marker: frameIndex === 0,
+              durationSamples: FRAME_SAMPLES_48K,
+            });
+          }
+        } catch (err) {
+          clearActivePlayback({
+            interrupted: false,
+            error: String(err?.message || err),
+            reason: "send_error",
           });
+          emitter.emit("error", err);
+          return;
         }
 
         frameIndex += 1;

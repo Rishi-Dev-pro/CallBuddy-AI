@@ -181,9 +181,9 @@ function createAiAudioInput({
     return eventPayload;
   }
 
-  function appendPreRoll(chunk16k) {
+  function appendPreRoll(chunk16k, isVoiced) {
     if (preRollFrames <= 0) return;
-    preRollQueue.push(chunk16k);
+    preRollQueue.push({ chunk: chunk16k, isVoiced });
     while (preRollQueue.length > preRollFrames) {
       preRollQueue.shift();
     }
@@ -211,7 +211,9 @@ function createAiAudioInput({
     if (closed || !pcm16k || pcm16k.length === 0) return;
 
     const rms = computePcmRms(pcm16k);
-    const isSpeech = rms >= rmsThreshold;
+    // While assistant is speaking, raise utterance onset threshold to reject faint speaker echo
+    const effectiveRmsThreshold = assistantSpeaking ? interruptRmsThreshold : rmsThreshold;
+    const isSpeech = rms >= effectiveRmsThreshold;
     const now = Date.now();
 
     if (assistantSpeaking) {
@@ -241,13 +243,13 @@ function createAiAudioInput({
       if (rms > peakRms) peakRms = rms;
 
       if (!speaking) {
-        appendPreRoll(pcm16k);
+        appendPreRoll(pcm16k, true);
         if (consecutiveSpeech >= speechStartFrames) {
           speaking = true;
           emitter.emit("speechStart", { rms });
           const seed = preRollQueue.splice(0, preRollQueue.length);
-          for (const chunk of seed) {
-            appendToUtterance(chunk, true);
+          for (const item of seed) {
+            appendToUtterance(item.chunk, item.isVoiced);
           }
         }
       } else {
@@ -259,7 +261,7 @@ function createAiAudioInput({
     consecutiveSpeech = 0;
 
     if (!speaking) {
-      appendPreRoll(pcm16k);
+      appendPreRoll(pcm16k, false);
       if (noResponseTimeoutMs > 0 && !assistantSpeaking && !enableSilenceTimer) {
         // Fallback inactivity trigger for packet-driven deterministic tests
         if (now - lastActivityAt >= noResponseTimeoutMs) {

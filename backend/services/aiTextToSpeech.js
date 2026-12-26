@@ -1,7 +1,7 @@
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const OpenAI = require("openai");
-const { decodeWavBuffer } = require("./aiAudioOutput");
+const { decodeWavBuffer, resampleTo48k } = require("./aiAudioOutput");
 const { encodePcm16ToWav } = require("./aiAudioInput");
 
 const DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1";
@@ -91,22 +91,22 @@ function splitTextIntoTtsChunks(text, maxChunkChars = DEFAULT_GROQ_CHUNK_LIMIT) 
   let remaining = clean;
 
   while (remaining.length > limit) {
-    const window = remaining.slice(0, limit + 1);
+    const window = remaining.slice(0, limit);
     let splitIdx = -1;
 
-    // 1. Prefer sentence endings (.!?) within bounds
-    for (let i = window.length - 1; i >= Math.floor(limit * 0.45); i -= 1) {
+    // 1. Prefer sentence endings (.!?) strictly within limit bounds
+    for (let i = limit - 1; i >= Math.floor(limit * 0.45); i -= 1) {
       if (window[i] === "." || window[i] === "!" || window[i] === "?") {
-        if (i + 1 === window.length || /\s/.test(window[i + 1])) {
+        if (i + 1 === remaining.length || /\s/.test(remaining[i + 1])) {
           splitIdx = i + 1;
           break;
         }
       }
     }
 
-    // 2. Fallback to punctuation (,;:) or space
+    // 2. Fallback to punctuation (,;:) or space strictly < limit
     if (splitIdx < 0) {
-      for (let i = window.length - 1; i >= Math.floor(limit * 0.45); i -= 1) {
+      for (let i = limit - 1; i >= Math.floor(limit * 0.45); i -= 1) {
         if (window[i] === "," || window[i] === ";" || window[i] === ":") {
           splitIdx = i + 1;
           break;
@@ -115,6 +115,9 @@ function splitTextIntoTtsChunks(text, maxChunkChars = DEFAULT_GROQ_CHUNK_LIMIT) 
     }
     if (splitIdx < 0) {
       splitIdx = window.lastIndexOf(" ");
+      if (splitIdx < 0 && remaining[limit] === " ") {
+        splitIdx = limit;
+      }
     }
     if (splitIdx <= 0) {
       splitIdx = limit;
@@ -132,7 +135,7 @@ function splitTextIntoTtsChunks(text, maxChunkChars = DEFAULT_GROQ_CHUNK_LIMIT) 
 }
 
 /**
- * Concatenates multiple mono/stereo PCM WAV chunks (resampling only if chunk rates differ).
+ * Concatenates multiple mono/stereo PCM WAV chunks, resampling any mismatched chunk rates.
  */
 function concatWavBuffers(wavBuffers) {
   if (!Array.isArray(wavBuffers) || wavBuffers.length === 0) {
@@ -144,23 +147,29 @@ function concatWavBuffers(wavBuffers) {
 
   const decodedChunks = wavBuffers.map((buf) => decodeWavBuffer(buf));
   const targetRate = decodedChunks[0].sampleRate || 24000;
+  const normalizedChunks = decodedChunks.map((chunk) =>
+    chunk.sampleRate === targetRate
+      ? chunk.samples
+      : resampleTo48k(chunk.samples, chunk.sampleRate, targetRate)
+  );
+
   let totalSamples = 0;
-  for (const chunk of decodedChunks) {
-    totalSamples += chunk.samples.length;
+  for (const samples of normalizedChunks) {
+    totalSamples += samples.length;
+  }
+
+  if (totalSamples * 2 + 44 > MAX_TTS_OUTPUT_BYTES) {
+    throw new Error(`Combined TTS WAV output exceeds ${MAX_TTS_OUTPUT_BYTES} bytes`);
   }
 
   const combined = new Int16Array(totalSamples);
   let offset = 0;
-  for (const chunk of decodedChunks) {
-    combined.set(chunk.samples, offset);
-    offset += chunk.samples.length;
+  for (const samples of normalizedChunks) {
+    combined.set(samples, offset);
+    offset += samples.length;
   }
 
-  const wav = encodePcm16ToWav(combined, targetRate, 1);
-  if (wav.length > MAX_TTS_OUTPUT_BYTES) {
-    throw new Error(`Combined TTS WAV output exceeds ${MAX_TTS_OUTPUT_BYTES} bytes`);
-  }
-  return wav;
+  return encodePcm16ToWav(combined, targetRate, 1);
 }
 
 function resolveTtsConfig(env = process.env, overrides = {}) {
@@ -189,9 +198,11 @@ function resolveTtsConfig(env = process.env, overrides = {}) {
 
   let baseUrl = String(overrides.baseUrl ?? env.TTS_BASE_URL ?? "").trim();
   if (!baseUrl && provider === "openai_compatible") {
-    if (explicitApiKey && !groqKey && openAiKey) {
-      baseUrl = "https://api.openai.com/v1";
-    } else if (!explicitApiKey && !groqKey && openAiKey) {
+    if (explicitApiKey) {
+      baseUrl = explicitApiKey.startsWith("gsk_")
+        ? DEFAULT_GROQ_BASE_URL
+        : "https://api.openai.com/v1";
+    } else if (!groqKey && openAiKey) {
       baseUrl = "https://api.openai.com/v1";
     } else {
       baseUrl = DEFAULT_GROQ_BASE_URL;
@@ -211,13 +222,25 @@ function resolveTtsConfig(env = process.env, overrides = {}) {
       (isGroqEndpoint ? DEFAULT_GROQ_TTS_VOICE : DEFAULT_OPENAI_TTS_VOICE)
   ).trim();
 
-  const chunkLimit = Number(
+  const parsedChunkLimit = Number(
     overrides.maxChunkChars ||
       env.TTS_CHUNK_LIMIT ||
       (isGroqEndpoint || model.includes("orpheus")
         ? DEFAULT_GROQ_CHUNK_LIMIT
         : DEFAULT_OPENAI_CHUNK_LIMIT)
   );
+
+  const rawTimeout = Number(overrides.timeoutMs ?? env.TTS_TIMEOUT_MS);
+  const timeoutMs =
+    Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.max(1000, rawTimeout)
+      : DEFAULT_TTS_TIMEOUT_MS;
+
+  const rawMaxChars = Number(overrides.maxCharsPerSynthesis);
+  const maxCharsPerSynthesis =
+    Number.isFinite(rawMaxChars) && rawMaxChars > 0
+      ? Math.max(50, rawMaxChars)
+      : DEFAULT_MAX_CHARS_PER_SYNTHESIS;
 
   return {
     provider,
@@ -226,17 +249,14 @@ function resolveTtsConfig(env = process.env, overrides = {}) {
     isGroqEndpoint,
     model,
     defaultVoice,
-    chunkLimit: Number.isFinite(chunkLimit) && chunkLimit >= 40 ? chunkLimit : DEFAULT_GROQ_CHUNK_LIMIT,
+    chunkLimit:
+      Number.isFinite(parsedChunkLimit) && parsedChunkLimit >= 40
+        ? parsedChunkLimit
+        : DEFAULT_GROQ_CHUNK_LIMIT,
     piperBinPath,
     piperModelPath,
-    timeoutMs: Math.max(
-      1000,
-      Number(overrides.timeoutMs || env.TTS_TIMEOUT_MS || DEFAULT_TTS_TIMEOUT_MS)
-    ),
-    maxCharsPerSynthesis: Math.max(
-      50,
-      Number(overrides.maxCharsPerSynthesis || DEFAULT_MAX_CHARS_PER_SYNTHESIS)
-    ),
+    timeoutMs,
+    maxCharsPerSynthesis,
   };
 }
 
@@ -348,6 +368,7 @@ function createAiTextToSpeech(options = {}) {
       );
 
       if (child.stdin) {
+        child.stdin.on("error", () => {});
         child.stdin.write(`${cleanText}\n`);
         child.stdin.end();
       }

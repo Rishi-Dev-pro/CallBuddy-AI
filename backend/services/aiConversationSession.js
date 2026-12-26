@@ -5,6 +5,23 @@ const { createAiAudioOutput } = require("./aiAudioOutput");
 const DEFAULT_MAX_CALL_DURATION_MS = 300000; // 5 minutes
 const DEFAULT_MAX_SILENCE_PROMPTS = 2;
 
+function createSessionAbortError(reason = "cancelled") {
+  const err = new Error(`Cancelled due to ${reason}`);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function isAbortLikeError(err) {
+  return Boolean(
+    err &&
+      (err.name === "AbortError" ||
+        err.code === "ABORT_ERR" ||
+        err.code === "TTS_ABORTED" ||
+        err.code === "STT_ABORTED")
+  );
+}
+
 /**
  * Orchestrates one live bidirectional AI voice session over WebRTC audio:
  * aiMediaPeer <-> aiAudioInput <-> STT <-> ConversationEngine <-> TTS <-> aiAudioOutput.
@@ -61,7 +78,7 @@ function createAiConversationSession({
   function cancelInFlightOutput(reason = "barge_in") {
     turnGeneration += 1;
     if (activeResponseAbort) {
-      activeResponseAbort.abort(new Error(`Cancelled due to ${reason}`));
+      activeResponseAbort.abort(createSessionAbortError(reason));
       activeResponseAbort = null;
     }
     output.interrupt(reason);
@@ -89,19 +106,22 @@ function createAiConversationSession({
 
       input.setAssistantSpeaking(true);
       const playback = await output.playWav(synth.wavBuffer);
-      input.setAssistantSpeaking(false);
-
-      if (!closed && generationAtStart === turnGeneration && !playback.interrupted) {
-        emitAiState("listening");
+      if (!closed && generationAtStart === turnGeneration) {
+        input.setAssistantSpeaking(false);
+        if (!playback.interrupted && !playback.closed) {
+          emitAiState("listening");
+        }
       }
 
       return {
-        completed: !playback.interrupted && !playback.closed,
+        completed: !playback.interrupted && !playback.closed && !playback.error,
         interrupted: Boolean(playback.interrupted),
       };
     } catch (err) {
-      input.setAssistantSpeaking(false);
-      if (err?.name === "AbortError" || err?.code === "TTS_ABORTED") {
+      if (generationAtStart === turnGeneration) {
+        input.setAssistantSpeaking(false);
+      }
+      if (isAbortLikeError(err) || generationAtStart !== turnGeneration) {
         return { completed: false, interrupted: true };
       }
       throw err;
@@ -138,13 +158,17 @@ function createAiConversationSession({
       if (closed || gen !== turnGeneration || !opening?.reply) return;
 
       const spoken = await speakText(opening.reply, gen);
-      if (spoken.completed && opening.shouldEndCall && !closed) {
+      if (spoken.completed && opening.shouldEndCall && !closed && gen === turnGeneration) {
         await finish("completed");
       }
     } catch (err) {
-      if (!closed && err?.name !== "AbortError") {
+      if (!closed && gen === turnGeneration && !isAbortLikeError(err)) {
         emitter.emit("error", err);
         await finish("failed", err);
+      }
+    } finally {
+      if (activeResponseAbort === controller) {
+        activeResponseAbort = null;
       }
     }
   }
@@ -153,7 +177,7 @@ function createAiConversationSession({
     if (closed) return;
     silencePromptCount = 0;
 
-    // Supersede any stale output when a completed human turn arrives
+    // Supersede any stale output/thinking turn when a fresh utterance is submitted
     cancelInFlightOutput("new_utterance");
     const gen = ++turnGeneration;
     const controller = new AbortController();
@@ -183,7 +207,9 @@ function createAiConversationSession({
       });
 
       if (closed || gen !== turnGeneration || !reply) {
-        if (!closed) emitAiState("listening");
+        if (!closed && gen === turnGeneration) {
+          emitAiState("listening");
+        }
         return;
       }
 
@@ -194,11 +220,11 @@ function createAiConversationSession({
       });
 
       const playback = await speakText(reply.reply, gen);
-      if (playback.completed && reply.shouldEndCall && !closed) {
+      if (playback.completed && reply.shouldEndCall && !closed && gen === turnGeneration) {
         await finish("completed");
       }
     } catch (err) {
-      if (!closed && err?.name !== "AbortError" && err?.code !== "STT_ABORTED") {
+      if (!closed && gen === turnGeneration && !isAbortLikeError(err)) {
         emitter.emit("error", err);
         emitAiState("listening");
       }
@@ -221,7 +247,7 @@ function createAiConversationSession({
       } catch {
         // Ignore TTS failure on timeout close
       }
-      if (!closed) {
+      if (!closed && gen === turnGeneration) {
         const stats = conversationEngine.getStats();
         await finish(stats.userTurns > 0 ? "completed" : "unanswered");
       }

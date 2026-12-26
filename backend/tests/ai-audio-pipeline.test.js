@@ -140,9 +140,25 @@ test("aiAudioInput detects speech utterances from Opus packets, caps duration, a
 
     // Flush trailing buffered speech cleanly before testing barge-in
     input.flush("manual");
+    const utterancesBeforeEcho = utterances.length;
 
-    // 4. Barge-in during active assistant output
+    // 4. Low-RMS murmur during assistantSpeaking must not trigger utterance or barge-in
     input.setAssistantSpeaking(true);
+    const faintNoise = makeSineInt16(FRAME_SAMPLES_48K, 48000, 350, 720); // ~509 RMS
+    for (let i = 0; i < 12; i += 1) {
+      input.pushOpusPacket(encodeFrame(faintNoise));
+    }
+    for (let i = 0; i < 8; i += 1) {
+      input.pushOpusPacket(encodeFrame(makeSilentInt16(FRAME_SAMPLES_48K)));
+    }
+    assert.equal(bargeIns.length, 0);
+    assert.equal(
+      utterances.length,
+      utterancesBeforeEcho,
+      "echo murmur must not emit utterance while assistant speaks"
+    );
+
+    // 5. Loud barge-in during active assistant output triggers immediately
     for (let i = 0; i < 4; i += 1) {
       input.pushOpusPacket(encodeFrame(voice48));
     }
@@ -152,6 +168,35 @@ test("aiAudioInput detects speech utterances from Opus packets, caps duration, a
     input.close();
     input.close(); // idempotent check
     encoder.delete();
+  }
+});
+
+test("aiAudioOutput settles cleanly if sendOpusFrame throws mid-playback and decodeWavBuffer bounds sampleRate", async () => {
+  const badRateWav = encodePcm16ToWav(makeSineInt16(100, 16000, 440, 5000), 16000, 1);
+  badRateWav.writeUInt32LE(1, 24); // corrupt rate 1 Hz
+  assert.throws(() => decodeWavBuffer(badRateWav), /Unsupported WAV channel\/sample/i);
+
+  let callCount = 0;
+  const outputErrors = [];
+  const brokenOutput = createAiAudioOutput({
+    frameIntervalMs: 4,
+    sendOpusFrame() {
+      callCount += 1;
+      if (callCount === 2) {
+        throw new Error("Simulated SRTP write failure");
+      }
+    },
+  });
+  brokenOutput.on("error", (err) => outputErrors.push(err));
+
+  try {
+    const res = await brokenOutput.playPcm48k(makeSineInt16(4800, 48000, 440, 8000));
+    assert.equal(res.reason, "send_error");
+    assert.match(res.error, /Simulated SRTP write failure/);
+    assert.equal(brokenOutput.isSpeaking(), false);
+    assert.equal(outputErrors.length, 1);
+  } finally {
+    brokenOutput.close();
   }
 });
 
