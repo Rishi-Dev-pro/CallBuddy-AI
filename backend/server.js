@@ -72,6 +72,7 @@ const {
   validateIceCandidatePayload,
 } = require("./services/webrtcSignaling");
 const { migrateLegacyDefaultAiPreferences } = require("./services/aiCallScheduler");
+const { createAiCallWorker } = require("./services/aiCallWorker");
 const { createAiCallsRouter } = require("./routes/aiCalls");
 
 require("dotenv").config();
@@ -3004,6 +3005,33 @@ if (require.main === module) {
     process.exit(1);
   }
 
+  const aiCallWorker = createAiCallWorker();
+  let isShuttingDown = false;
+
+  async function shutdownGracefully(signal) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.info(`Received ${signal}. Stopping scheduled AI call worker and closing server...`);
+    try {
+      await aiCallWorker.stop();
+    } catch (err) {
+      console.error("Error stopping AI call worker:", err?.message || err);
+    }
+    try {
+      io.close();
+      await new Promise((resolve) => server.close(resolve));
+      if (mongoose.connection.readyState !== 0) {
+        await mongoose.disconnect();
+      }
+    } catch (err) {
+      console.error("Error during server shutdown:", err?.message || err);
+    }
+    process.exit(0);
+  }
+
+  process.once("SIGINT", () => void shutdownGracefully("SIGINT"));
+  process.once("SIGTERM", () => void shutdownGracefully("SIGTERM"));
+
   mongoose
     .connect(mongoUri)
     .then(async () => {
@@ -3014,7 +3042,10 @@ if (require.main === module) {
       await AiCallPreferences.createIndexes();
       await migrateLegacyDefaultAiPreferences();
       await sweepExpiredCallInvitations({ force: true });
-      console.info("✅ MongoDB Connected!");
+      aiCallWorker.start();
+      console.info(
+        `✅ MongoDB Connected! Scheduled AI worker active (poll=${aiCallWorker.pollIntervalMs}ms).`
+      );
       server.listen(PORT, HOST, () => {
         const protocol = isHttpsServer ? "https" : "http";
         const displayHost = HOST === "0.0.0.0" ? "localhost" : HOST;
