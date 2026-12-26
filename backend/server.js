@@ -26,6 +26,8 @@ const User = require("./models/User");
 const VoiceRoom = require("./models/VoiceRoom");
 const Device = require("./models/Device");
 const CallSession = require("./models/CallSession");
+const ScheduledAiCall = require("./models/ScheduledAiCall");
+const AiCallPreferences = require("./models/AiCallPreferences");
 const { createSpeechProvider } = require("./services/speechProvider");
 const { createVoiceRoomAudioPipeline } = require("./services/voiceRoomAudioPipeline");
 const {
@@ -3004,6 +3006,8 @@ if (require.main === module) {
       await User.createIndexes();
       await Device.createIndexes();
       await CallSession.createIndexes();
+      await ScheduledAiCall.createIndexes();
+      await AiCallPreferences.createIndexes();
       await sweepExpiredCallInvitations({ force: true });
       console.info("✅ MongoDB Connected!");
       server.listen(PORT, HOST, () => {
