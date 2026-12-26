@@ -1,0 +1,99 @@
+# CallBuddy — Scheduled AI Calling Lifecycle, Contracts & Platform Integration
+
+> **Status:** Foundation implemented (`ScheduledAiCall`, `AiCallPreferences`, `aiCallValidation.js`, `aiCallScheduler.js` in Task 4.1). REST APIs, durable polling worker loop, server-side AI WebRTC media worker, and Call Studio scheduling UI below are **`PROPOSED`** for Tasks 4.2–4.4.
+
+---
+
+## 1. Scheduling & Execution Sequence
+
+```mermaid
+sequenceDiagram
+    actor Sender as "Sender (@rishi)"
+    participant API as "Express Scheduling API (Task 4.2)"
+    participant DB as "MongoDB (ScheduledAiCall / AiCallPreferences)"
+    participant Worker as "Durable AI Worker Loop (Task 4.2)"
+    participant Signaling as "CallSession + Socket.IO (user:@alex)"
+    participant Media as "AI Media Worker (Task 4.3)"
+    actor Recipient as "Recipient (@alex)"
+
+    Sender->>API: "Schedule AI call (@alex, date, time, tz, instructions)"
+    API->>DB: "Resolve @alex, check AiCallPreferences & daily cap, validate DST"
+    API->>DB: "Insert ScheduledAiCall (status: scheduled)"
+    API-->>Sender: "201 Created (safe schedule summary)"
+
+    Note over Worker,DB: "At scheduledAtUtc (survives server restarts)"
+    Worker->>DB: "Atomic findOneAndUpdate (status scheduled -> queued + lease)"
+    Worker->>DB: "Revalidate AiCallPreferences (quietHours, enabled, blocklist, cap)"
+    Worker->>Signaling: "Check PresenceRegistry + create AI CallSession (CallBuddy AI on behalf of @rishi)"
+    Signaling-->>Recipient: "call:incoming (callerType: ai, onBehalfOf: @rishi)"
+
+    alt "Recipient Accepts"
+        Recipient->>Signaling: "call:accept"
+        Signaling->>Media: "Bind AI endpoint + exchange SDP offer/answer/ICE"
+        Media<<-->>Recipient: "Live 2-way WebRTC Opus Audio (Whisper STT -> Groq LLM -> Server TTS)"
+        Media->>DB: "Persist outcome summary + mark completed"
+    else "Recipient Rejects or Timeout"
+        Recipient-->>Signaling: "call:reject or ring timeout"
+        Signaling->>DB: "Mark ScheduledAiCall rejected / missed (no retry for reject)"
+    end
+```
+
+---
+
+## 2. AI Audio Turn Flow (Server-Side Media Worker — Task 4.3)
+
+```mermaid
+flowchart LR
+    Rx["Inbound Recipient WebRTC Opus Audio"] --> Decode["Opus Decode to PCM"]
+    Decode --> VAD["Server Energy / Voice Activity Detection"]
+    VAD --> STT["WhisperProvider STT (reused)"]
+    STT --> Guard["Sanitize + Wrap in Untrusted XML Tags"]
+    Guard --> LLM["Groq Chat LLM (Caller Instructions + Turn Memory)"]
+    LLM --> TTS["Server-Side TTS Engine"]
+    TTS --> Encode["PCM to Opus RTP Frames"]
+    Encode --> Tx["Outbound AI WebRTC Audio Track"]
+```
+
+---
+
+## 3. Comprehensive Failure & Edge-Case Handling
+
+| Scenario | Trigger / Cause | Authoritative Handling |
+| :--- | :--- | :--- |
+| **Recipient Offline** | `PresenceRegistry` shows 0 live sockets at `scheduledAtUtc` | Phase 1: retry within bounded window or wait for FCM/Web Push wakeup (`Task 4.4`); after max attempts or wake timeout, mark `missed` (`RECIPIENT_OFFLINE`) and notify sender in history. |
+| **Recipient Busy** | Recipient already in human or AI `CallSession` (`ringing` / `active`) | Do not interrupt active call; mark `missed` (`RECIPIENT_BUSY`) or reschedule brief retry backoff (`nextRetryAt`) inside remaining lead window. |
+| **Recipient Rejects** | Recipient taps Reject (`call:reject`) | Immediately transition `ScheduledAiCall -> rejected`; **never auto-retry** a user rejection. |
+| **Recipient Does Not Answer** | Ring timer (`CALL_INVITE_TIMEOUT_MS`) expires | Server sweeps `CallSession -> missed` (`timeout`) and transitions `ScheduledAiCall -> missed`. |
+| **AI Service Unavailable** | Groq STT/LLM or Server TTS fails before call starts | Abort before ringing recipient; release lease & retry cleanly up to `maxAttempts` (`3`) or transition `failed` (`AI_PROVIDER_UNAVAILABLE`). |
+| **Mid-Call AI Failure** | STT/LLM/TTS fails during `active` call | Play safe fallback closing prompt if TTS/track works, emit `call:hangup` (`media_error`), and record partial `outcome.summary` + `failed`. |
+| **Worker Crashes Mid-Lease** | Node process dies while `status: queued` holds a `leaseOwner` | Lease expires (`leaseExpiresAt <= now`); restarted worker reclaims via `claimDueScheduledAiCall` or marks `failed` (`WORKER_LEASE_EXHAUSTED`) once `attemptCount >= maxAttempts`. |
+| **Network Interruption** | WebRTC `failed` or grace timeout expires | `CallSession -> ended` (`network`), `ScheduledAiCall -> failed` (`PEER_DISCONNECTED`). |
+| **Sender Cancels Mid-Flight** | Sender invokes `cancelScheduledAiCall` while `scheduled`/`queued`/`ringing` | Atomic filter cancels pending row; if `ringing`, emits `call:cancel` so recipient ring UI dismisses immediately. |
+| **Recipient Disables AI Late** | `AiCallPreferences` updated to `disabled` / quiet hours / sender blocked *after* scheduling | `revalidateConsentForExecution()` blocks execution right after lease claim and marks `failed` (`RECIPIENT_AI_DISABLED` / `RECIPIENT_BLOCKED_SENDER`). |
+| **Duplicate Scheduler Workers** | Two Node workers poll MongoDB at the exact same millisecond | Single atomic `findOneAndUpdate` ensures at most one worker transitions `scheduled -> queued` and wins `leaseOwner`. |
+
+---
+
+## 4. Proposed API & Socket Contracts (Tasks 4.2–4.3)
+
+| Interface | Contract (`PROPOSED`) | Authorization & Validation |
+| :--- | :--- | :--- |
+| `POST /api/ai-calls/scheduled` | Create scheduled AI call (`recipientTag`, `date`, `time`, `timezone`, `instructions`, `mode?`, `category?`, `voiceId?`, `idempotencyKey?`) | `authRequired`; derives `senderId` from JWT; checks rate limits, anti-spam caps, DST, and `AiCallPreferences`. |
+| `GET /api/ai-calls/scheduled` | Paginated list (`role=sent \| received \| all`, `limit<=50`) | Senders see full `instructions`; recipients only see non-sensitive delivery metadata (`viewerRole: "recipient"`). |
+| `DELETE /api/ai-calls/scheduled/:id` | Cancel pending scheduled call | Strictly `senderId === req.userId`. |
+| `GET / PUT /api/ai-calls/preferences` | Read/update `aiCallsEnabled`, `permissionMode`, `quietHours`, `blockedSenderIds`, `allowedCategories`, `maxCallsPerDay` | Strictly `userId === req.userId`. |
+| `call:incoming` extension | Adds `callerType: "human" \| "ai"` and `onBehalfOf: { userId, tag, name }` | Enforces distinct UI label: **`CallBuddy AI — Scheduled by @rishi`**. |
+
+---
+
+## 5. Multi-Platform Matrix & Background Wakeup Strategy
+
+All platforms (**Web**, **Windows Desktop**, **Android**) authenticate against one backend (`callbuddy.app` planned web portal / `api.callbuddy.app` planned API origin — neither currently DNS-configured) and share one `User._id`, `@tag`, `Device`, `PresenceRegistry`, `CallSession`, and `ScheduledAiCall` core.
+
+### Cross-Platform Calling Matrix (Future Target)
+`Web <-> Web`, `Web <-> Windows`, `Web <-> Android`, `Windows <-> Windows`, `Windows <-> Android`, `Android <-> Android` — plus `AI Media Agent <-> {Web, Windows, Android}` — all speaking the identical Socket.IO + WebRTC SDP/ICE + STUN/TURN contract.
+
+### Background Delivery Analysis
+1. **Android:** WebSockets die when Android Doze sleeps background apps. Production Android requires **Firebase Cloud Messaging (FCM)** high-priority data messages mapped to **`Device.pushToken`** (`POST /api/devices/register` extension), waking native **`ConnectionService` / `TelecomManager`** incoming-call UI and starting a **`ForegroundService(microphone)`** only on explicit accept.
+2. **Windows Desktop:** A desktop wrapper (e.g., Tauri vs Electron evaluated in Phase 7) can keep a lightweight tray connection or use **Windows Notification Service (WNS)** to restore the window and bind WebRTC audio when a scheduled or human call arrives.
+3. **Web Browser:** Closed browser tabs cannot accept direct WebSockets; **Web Push (`ServiceWorker` notification)** can alert the user to tap and open Call Studio (`call:incoming` / pending AI session), subject to browser notification permission and background throttling limits.

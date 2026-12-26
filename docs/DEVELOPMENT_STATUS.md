@@ -1,8 +1,8 @@
 # CallBuddy — Development Status
 
 **Last Updated:** 2026-12-26
-**Current Phase:** `PHASE 3 — 1-to-1 Calling UI Integrated in Call Studio (Task 3.3 Verified — Next: Task 3.4 / Phase 4 Connectivity QA)`
-**Active Branch / Baseline Commit:** `main` (Task 3.2 commit `0941448`)
+**Current Phase:** `PHASE 4 — Task 4.1 AI Calling Architecture & Scheduled Call Foundation Complete (Next: Task 4.2 Scheduling APIs, Worker Loop & Preferences UI)`
+**Active Branch / Baseline Commit:** `main` (prior LAN setup `5073ab9`, Task 4.1 in-progress commits `fb30ae8`, `f5761bf`, `180b8f4`)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -49,14 +49,22 @@
   - Added optional dev TLS support (`SSL_CERT_FILE` / `SSL_KEY_FILE`) and explicit `HOST` binding (`0.0.0.0` default) in `backend/server.js`, keeping HTTP localhost default untouched and MongoDB loopback-bound (`127.0.0.1:27017`).
   - Configured `frontend/vite.config.js` (`host: 0.0.0.0`, `strictPort: true`, optional `VITE_HTTPS_CERT` / `VITE_HTTPS_KEY`, preserved `.trycloudflare.com` host allowlist) and centralized URL resolution in `frontend/src/config/api.js` (preventing `localhost` leaks on LAN devices without modifying `VoiceRoom.jsx`).
   - Added `scripts/dev-lan.mjs` (`info`, `certs`, `start`, `doctor`), updated `.gitignore` (ignoring `.certs/`, `*.key`, `*.crt`, `*.pem`), updated `.env.example` templates, added [docs/ANDROID_LAN_TESTING.md](ANDROID_LAN_TESTING.md), and added `backend/tests/lan-config.test.js` + `frontend/tests/apiConfig.test.js`. *(Verified HTTPS/TLS/CORS/Socket.IO over detected LAN IPv4 `10.166.54.134`; physical-device Android audio still awaits manual user testing.)*
+- **Phase 4 — Task 4.1 AI Calling Architecture & Scheduled Call Foundation (Completed):**
+  - Audited existing Whisper/Groq/VoiceRoom browser-coupled AI vs. reusable P2P calling infrastructure and established architecture & decisions in [AI_CALLING_ARCHITECTURE.md](AI_CALLING_ARCHITECTURE.md), [AI_CALLING_DECISIONS.md](AI_CALLING_DECISIONS.md), and [AI_CALLING_FLOW.md](AI_CALLING_FLOW.md) (including AI caller identity, headless WebRTC media peer + server TTS evaluation, multi-platform Web/Windows/Android matrix, and FCM/WNS/Web Push background delivery requirements).
+  - Implemented `backend/models/ScheduledAiCall.js` (`scheduled | queued | initiating | ringing | active | completed | cancelled | missed | rejected | failed`, partial unique `idempotencyKey`, lease fields, NO TTL index) and `backend/models/AiCallPreferences.js` (recipient enable/disable, `permissionMode`, blocklist/allowlist, categories, daily limits, quiet hours).
+  - Implemented `backend/services/aiCallValidation.js` (pure JS `Intl.DateTimeFormat` IANA timezone & DST validation/UTC conversion, XML-sanitized untrusted instruction validation, FSM transition checks) and `backend/services/aiCallScheduler.js` (anti-spam caps, dual-phase consent enforcement, atomic MongoDB lease claimer, stale lease recovery/exhaustion handling, owner cancellation, instruction-redacted recipient serialization).
+  - Verified with `124/124` backend tests (including live MongoDB `ai-call-models.test.js` and `ai-call-scheduler.test.js`), `18/18` frontend tests, ESLint (`0` errors/warnings), and Vite production build.
 
 ## Current Blockers & Constraints
-- **TURN Infrastructure & Physical-Device Audio QA Required (Phase 4):** `GET /api/rtc/ice-servers` defaults to STUN-only (`stun.l.google.com:19302`, `stun1`) unless `RTC_TURN_*` env vars are provided (static env credentials are development-only; paid TURN cost implications must be documented per `AGENTS.md` Rule 11 before adoption). **Physical-device audio verification NOT PERFORMED** — symmetric NAT / mobile-data audio remains unverified until two-device real-network QA runs.
-- **In-Memory Rate Limits, Mutexes & Presence:** Rate limits, participant call mutexes, and the live multi-device `PresenceRegistry` reside in single-process Node memory. Server restarts clear all live connections (rebuilt cleanly on client reconnect), `"busy"` call status awaits full UI/call state sync, and multi-instance scaling will require a shared Redis adapter later.
+- **Server-Side TTS & Headless WebRTC AI Peer Required Before Live AI Audio (Task 4.3):** Existing `VoiceRoom.jsx` uses browser `window.speechSynthesis`, which cannot run headless or emit RTP audio tracks. Live AI voice execution requires selecting a server TTS engine and implementing the server-side WebRTC media worker (`Task 4.3`) plus scheduling REST/UI (`Task 4.2`).
+- **TURN Infrastructure & Cross-Network Audio QA Required:** `GET /api/rtc/ice-servers` defaults to STUN-only (`stun.l.google.com:19302`, `stun1`) unless `RTC_TURN_*` env vars are provided (paid TURN cost implications must be documented per `AGENTS.md` Rule 11 before adoption). **Physical-device cross-network / Android two-way audio verification awaits manual execution.**
+- **In-Memory Rate Limits, Mutexes & Presence:** Rate limits, participant call mutexes, and `PresenceRegistry` reside in single-process Node memory; multi-instance scaling will require a shared Redis adapter later, and closed-app background calling requires FCM/WNS/Web Push (`Phase 6–7`).
 
 ## Exact Next Small Implementation Task
-**Task 3.4 / Phase 4 — Reconnection / Mute Signaling & Real-Network Two-Device Connectivity QA**
+**Task 4.2 — Scheduled AI Call REST APIs, Recipient Preferences UI & Durable Worker Loop**
 - **Scope:**
-  - Add ICE restart / reconnection (`call:reconnect`), live mute indicator signaling (`call:mute` / `call:peer_muted`), and `"busy"` call presence state, plus execute two-device physical-network WebRTC audio + TURN relay verification.
+  - Expose authenticated REST routes (`POST/GET/DELETE /api/ai-calls/scheduled`, `GET/PUT /api/ai-calls/preferences`) backed by `aiCallScheduler.js` + per-user rate limiters.
+  - Wire a startup durable polling worker loop (`claimDueScheduledAiCalls` + `failExhaustedStaleScheduledCalls` + `revalidateConsentForExecution`) ready to dispatch into the Task 4.3 AI media peer.
+  - Add Call Studio UI controls for scheduling a `@tag` AI reminder (date, time, IANA timezone, instructions) and recipient AI call consent/quiet-hours settings without faking live AI voice calling before Task 4.3.
 - **Acceptance Criteria:**
-  - Real-device two-way audio passes across separate networks with clean mute/reconnect/hangup indicators and independent Gravitas review before commit.
+  - End-to-end REST schedule/cancel/preferences CRUD + consent enforcement + worker claim tests pass, existing tests/lint/build stay green, and Gravitas review passes before commit.
