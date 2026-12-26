@@ -10,7 +10,10 @@ dns.setServers([
 
 const express = require("express");
 const cors = require("cors");
+const fs = require("fs");
 const http = require("http");
+const https = require("https");
+const path = require("path");
 const crypto = require("crypto");
 const { Server } = require("socket.io");
 const OpenAI = require("openai");
@@ -103,18 +106,51 @@ function createRoomToken({
   );
 }
 
+function resolveServerTlsOptions(env = process.env) {
+  const certFile = typeof env.SSL_CERT_FILE === "string" ? env.SSL_CERT_FILE.trim() : "";
+  const keyFile = typeof env.SSL_KEY_FILE === "string" ? env.SSL_KEY_FILE.trim() : "";
+
+  if (!certFile && !keyFile) {
+    return null;
+  }
+
+  if (!certFile || !keyFile) {
+    throw new Error("Both SSL_CERT_FILE and SSL_KEY_FILE must be set together to enable HTTPS.");
+  }
+
+  const resolvedCert = path.resolve(certFile);
+  const resolvedKey = path.resolve(keyFile);
+
+  if (!fs.existsSync(resolvedCert) || !fs.existsSync(resolvedKey)) {
+    throw new Error("Configured SSL_CERT_FILE or SSL_KEY_FILE does not exist on disk.");
+  }
+
+  return {
+    cert: fs.readFileSync(resolvedCert),
+    key: fs.readFileSync(resolvedKey),
+  };
+}
+
 const app = express();
-const server = http.createServer(app);
+const tlsOptions = resolveServerTlsOptions();
+const isHttpsServer = Boolean(tlsOptions);
+const server = tlsOptions ? https.createServer(tlsOptions, app) : http.createServer(app);
 
+const HOST = (process.env.HOST || "").trim() || "0.0.0.0";
 const PORT = process.env.PORT || 5000;
-const allowedOrigins = (process.env.CORS_ORIGINS || "")
-  .split(",")
-  .map((origin) => origin.trim())
-  .filter(Boolean);
 
-function isOriginAllowed(origin) {
+function parseAllowedOrigins(rawOrigins = process.env.CORS_ORIGINS || "") {
+  return String(rawOrigins)
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+}
+
+const allowedOrigins = parseAllowedOrigins();
+
+function isOriginAllowed(origin, customAllowedOrigins = allowedOrigins) {
   if (!origin) return true;
-  if (allowedOrigins.includes(origin)) return true;
+  if (customAllowedOrigins.includes(origin)) return true;
 
   try {
     const { hostname, protocol } = new URL(origin);
@@ -2970,8 +3006,10 @@ if (require.main === module) {
       await CallSession.createIndexes();
       await sweepExpiredCallInvitations({ force: true });
       console.info("✅ MongoDB Connected!");
-      server.listen(PORT, () => {
-        console.info(`CallBuddy AI server running at http://localhost:${PORT}`);
+      server.listen(PORT, HOST, () => {
+        const protocol = isHttpsServer ? "https" : "http";
+        const displayHost = HOST === "0.0.0.0" ? "localhost" : HOST;
+        console.info(`CallBuddy AI server running at ${protocol}://${displayHost}:${PORT} (bound to ${HOST})`);
       });
     })
     .catch((err) => {
@@ -2999,4 +3037,7 @@ module.exports = {
   sweepExpiredCallInvitations,
   callInviteRateLimits,
   callSignalRateLimits,
+  parseAllowedOrigins,
+  isOriginAllowed,
+  resolveServerTlsOptions,
 };

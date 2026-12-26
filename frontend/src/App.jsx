@@ -28,10 +28,9 @@ import {
   X,
 } from "lucide-react";
 import "./App.css";
+import { API_URL, PUBLIC_APP_URL } from "./config/api";
 import { CALL_STATES, createCallStudioController } from "./services/callStudioController";
 import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
-
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
 function formatTime(dateString) {
   if (!dateString) return "NOW";
@@ -701,8 +700,7 @@ function App({ token, currentUser, initialSession, onLogout }) {
 
       const room = response.data.room;
 
-      const publicAppUrl =
-        import.meta.env.VITE_PUBLIC_APP_URL || window.location.origin;
+      const publicAppUrl = PUBLIC_APP_URL;
 
       const roomLink = `${publicAppUrl}/voice-room/${room.inviteCode || room.id}`;
 

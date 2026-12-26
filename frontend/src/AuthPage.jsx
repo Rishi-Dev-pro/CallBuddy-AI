@@ -3,7 +3,7 @@ import axios from "axios";
 import { ArrowLeft, LockKeyhole, Mail, Radio, UserRound, Waves } from "lucide-react";
 import "./AuthPage.css";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
+import { API_URL } from "./config/api";
 
 function AuthPage({ onAuthenticated }) {
   const [mode, setMode] = useState("login");

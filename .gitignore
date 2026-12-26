@@ -11,6 +11,15 @@
 .env.*
 !.env.example
 
+# Local development TLS certificates & private keys
+.certs/
+certs/
+*.pem
+*.key
+*.crt
+*.csr
+*.srl
+
 # Logs
 *.log
 logs/

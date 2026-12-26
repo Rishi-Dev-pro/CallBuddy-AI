@@ -4,7 +4,7 @@ import App from "./App.jsx";
 import VoiceRoom from "./VoiceRoom.jsx";
 import AuthPage from "./AuthPage.jsx";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
+import { API_URL } from "./config/api";
 
 function RootRouter() {
   const isVoiceRoomPage = window.location.pathname.startsWith("/voice-room/");

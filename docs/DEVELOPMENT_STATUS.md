@@ -1,6 +1,6 @@
 # CallBuddy — Development Status
 
-**Last Updated:** 2026-12-23
+**Last Updated:** 2026-12-26
 **Current Phase:** `PHASE 3 — 1-to-1 Calling UI Integrated in Call Studio (Task 3.3 Verified — Next: Task 3.4 / Phase 4 Connectivity QA)`
 **Active Branch / Baseline Commit:** `main` (Task 3.2 commit `0941448`)
 
@@ -45,6 +45,10 @@
   - Created `frontend/src/services/callStudioController.js` implementing debounced `@tag` discovery (`GET /api/users/search` with stale-response prevention & self-exclusion), live `presence:updated` tracking (defaulting to `unknown` without polling), per-user browser device registration, strict per-socket multi-device endpoint ownership (`activeEndpointCallId`), single-FSM call state machine, `connected`-gated call duration timer, and complete error/disconnect/logout teardown.
   - Created `frontend/src/components/CallStudioCallingPanel.jsx` (`CallStudioCallingPanel` + `GlobalCallBanner`) and wired authenticated Socket.IO + remote `<audio>` playback + `@tag` Settings display into `frontend/src/App.jsx` & `frontend/src/App.css` while keeping `VoiceRoom.jsx` untouched.
   - Verified with `116/116` backend tests, `16/16` frontend tests (`callStudioController.test.js` + `oneToOneCallRtc.test.js`), ESLint (`0` errors/warnings), Vite production build, and live MongoDB + real `socket.io-client` controller integration checks. *(PHYSICAL-DEVICE AUDIO VERIFICATION NOT PERFORMED.)*
+- **Local Network & Android HTTPS Dev Environment Setup (Completed):**
+  - Added optional dev TLS support (`SSL_CERT_FILE` / `SSL_KEY_FILE`) and explicit `HOST` binding (`0.0.0.0` default) in `backend/server.js`, keeping HTTP localhost default untouched and MongoDB loopback-bound (`127.0.0.1:27017`).
+  - Configured `frontend/vite.config.js` (`host: 0.0.0.0`, `strictPort: true`, optional `VITE_HTTPS_CERT` / `VITE_HTTPS_KEY`, preserved `.trycloudflare.com` host allowlist) and centralized URL resolution in `frontend/src/config/api.js` (preventing `localhost` leaks on LAN devices without modifying `VoiceRoom.jsx`).
+  - Added `scripts/dev-lan.mjs` (`info`, `certs`, `start`, `doctor`), updated `.gitignore` (ignoring `.certs/`, `*.key`, `*.crt`, `*.pem`), updated `.env.example` templates, added [docs/ANDROID_LAN_TESTING.md](ANDROID_LAN_TESTING.md), and added `backend/tests/lan-config.test.js` + `frontend/tests/apiConfig.test.js`. *(Verified HTTPS/TLS/CORS/Socket.IO over detected LAN IPv4 `10.166.54.134`; physical-device Android audio still awaits manual user testing.)*
 
 ## Current Blockers & Constraints
 - **TURN Infrastructure & Physical-Device Audio QA Required (Phase 4):** `GET /api/rtc/ice-servers` defaults to STUN-only (`stun.l.google.com:19302`, `stun1`) unless `RTC_TURN_*` env vars are provided (static env credentials are development-only; paid TURN cost implications must be documented per `AGENTS.md` Rule 11 before adoption). **Physical-device audio verification NOT PERFORMED** — symmetric NAT / mobile-data audio remains unverified until two-device real-network QA runs.
