@@ -330,6 +330,7 @@ async function processScheduledAiCall(scheduledCallId, workerContext = {}) {
         ok: true,
         outcome: execResult?.outcome || "prepared",
         scheduledCall: execResult?.scheduledCall || initTransition.scheduledCall,
+        ...(execResult?.callSession ? { callSession: execResult.callSession } : {}),
       };
     });
   } catch (error) {

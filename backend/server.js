@@ -75,6 +75,7 @@ const { migrateLegacyDefaultAiPreferences } = require("./services/aiCallSchedule
 const { createAiCallWorker } = require("./services/aiCallWorker");
 const { createAiCallsRouter } = require("./routes/aiCalls");
 const { createAiMediaBridge } = require("./services/aiMediaBridge");
+const { createAiMediaExecutor } = require("./services/aiMediaExecutor");
 
 require("dotenv").config();
 
@@ -3050,7 +3051,16 @@ if (require.main === module) {
     process.exit(1);
   }
 
-  const aiCallWorker = createAiCallWorker();
+  const aiMediaExecutor = createAiMediaExecutor({
+    io,
+    presenceRegistry,
+    aiMediaBridge,
+    groqClient: groq,
+    speechProvider,
+  });
+  const aiCallWorker = createAiCallWorker({
+    aiMediaExecutor,
+  });
   let isShuttingDown = false;
 
   async function shutdownGracefully(signal) {
@@ -3065,6 +3075,7 @@ if (require.main === module) {
     }
     try {
       await aiCallWorker.stop();
+      await aiMediaExecutor.shutdown();
     } catch (err) {
       console.error("Error stopping AI call worker:", err?.message || err);
     }

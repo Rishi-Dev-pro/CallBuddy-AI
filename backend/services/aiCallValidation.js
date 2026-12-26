@@ -50,7 +50,7 @@ const LEGAL_STATUS_TRANSITIONS = Object.freeze({
   scheduled: new Set(["queued", "cancelled"]),
   queued: new Set(["initiating", "waiting_for_media_agent", "scheduled", "failed", "cancelled"]),
   waiting_for_media_agent: new Set(["queued", "initiating", "cancelled", "failed"]),
-  initiating: new Set(["ringing", "missed", "failed", "cancelled"]),
+  initiating: new Set(["ringing", "scheduled", "missed", "failed", "cancelled"]),
   ringing: new Set(["active", "rejected", "missed", "cancelled", "failed"]),
   active: new Set(["completed", "failed"]),
   completed: new Set(),
