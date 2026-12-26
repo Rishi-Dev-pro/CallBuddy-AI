@@ -2,7 +2,7 @@
 
 **Last Updated:** 2026-12-26
 **Current Phase:** `PHASE 4 — Task 4.1 AI Calling Architecture & Scheduled Call Foundation Complete (Next: Task 4.2 Scheduling APIs, Worker Loop & Preferences UI)`
-**Active Branch / Baseline Commit:** `main` (prior LAN setup `5073ab9`, Task 4.1 in-progress commits `fb30ae8`, `f5761bf`, `180b8f4`)
+**Active Branch / Baseline Commit:** `main` (prior LAN setup `5073ab9`; Task 4.1 commits `fb30ae8`, `f5761bf`, `180b8f4`, `23a8e8a` + Gravitas hardening commit)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -53,7 +53,7 @@
   - Audited existing Whisper/Groq/VoiceRoom browser-coupled AI vs. reusable P2P calling infrastructure and established architecture & decisions in [AI_CALLING_ARCHITECTURE.md](AI_CALLING_ARCHITECTURE.md), [AI_CALLING_DECISIONS.md](AI_CALLING_DECISIONS.md), and [AI_CALLING_FLOW.md](AI_CALLING_FLOW.md) (including AI caller identity, headless WebRTC media peer + server TTS evaluation, multi-platform Web/Windows/Android matrix, and FCM/WNS/Web Push background delivery requirements).
   - Implemented `backend/models/ScheduledAiCall.js` (`scheduled | queued | initiating | ringing | active | completed | cancelled | missed | rejected | failed`, partial unique `idempotencyKey`, lease fields, NO TTL index) and `backend/models/AiCallPreferences.js` (recipient enable/disable, `permissionMode`, blocklist/allowlist, categories, daily limits, quiet hours).
   - Implemented `backend/services/aiCallValidation.js` (pure JS `Intl.DateTimeFormat` IANA timezone & DST validation/UTC conversion, XML-sanitized untrusted instruction validation, FSM transition checks) and `backend/services/aiCallScheduler.js` (anti-spam caps, dual-phase consent enforcement, atomic MongoDB lease claimer, stale lease recovery/exhaustion handling, owner cancellation, instruction-redacted recipient serialization).
-  - Verified with `124/124` backend tests (including live MongoDB `ai-call-models.test.js` and `ai-call-scheduler.test.js`), `18/18` frontend tests, ESLint (`0` errors/warnings), and Vite production build.
+  - Verified with `124/124` backend tests (including schema/validation checks in `ai-call-models.test.js` and live MongoDB concurrency/consent/scheduler tests in `ai-call-scheduler.test.js`), `18/18` frontend tests, ESLint (`0` errors/warnings), and Vite production build.
 
 ## Current Blockers & Constraints
 - **Server-Side TTS & Headless WebRTC AI Peer Required Before Live AI Audio (Task 4.3):** Existing `VoiceRoom.jsx` uses browser `window.speechSynthesis`, which cannot run headless or emit RTP audio tracks. Live AI voice execution requires selecting a server TTS engine and implementing the server-side WebRTC media worker (`Task 4.3`) plus scheduling REST/UI (`Task 4.2`).

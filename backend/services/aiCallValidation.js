@@ -60,7 +60,7 @@ const MAX_SCHEDULE_HORIZON_DAYS = 365;
 const INSTRUCTION_MIN_LENGTH = 5;
 const INSTRUCTION_MAX_LENGTH = 1000;
 // eslint-disable-next-line no-control-regex
-const CONTROL_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const CONTROL_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
 
 function isLegalScheduledTransition(fromStatus, toStatus) {
   const allowed = LEGAL_STATUS_TRANSITIONS[fromStatus];
@@ -171,17 +171,21 @@ function zonedLocalDateTimeToUtc({
     candidateMs += diffMs;
   }
 
-  // Handle DST fall-back overlap deterministically: prefer earlier instant if 1h prior also maps to identical wall clock
-  const oneHourEarlierMs = candidateMs - 3_600_000;
-  const earlierParts = getZonedWallClockParts(new Date(oneHourEarlierMs), canonicalTz);
-  if (
-    earlierParts.year === year &&
-    earlierParts.month === month &&
-    earlierParts.day === day &&
-    earlierParts.hour === hour &&
-    earlierParts.minute === minute
-  ) {
-    candidateMs = oneHourEarlierMs;
+  // Handle DST fall-back overlap deterministically (1h and 30m shifts like Australia/Lord_Howe):
+  // always prefer the earliest UTC instant whose wall clock matches input.
+  for (const shiftMs of [3_600_000, 1_800_000]) {
+    const earlierMs = candidateMs - shiftMs;
+    const earlierParts = getZonedWallClockParts(new Date(earlierMs), canonicalTz);
+    if (
+      earlierParts.year === year &&
+      earlierParts.month === month &&
+      earlierParts.day === day &&
+      earlierParts.hour === hour &&
+      earlierParts.minute === minute
+    ) {
+      candidateMs = earlierMs;
+      break;
+    }
   }
 
   const scheduledAtUtc = new Date(candidateMs);
@@ -244,8 +248,8 @@ function sanitizeAiInstructionText(rawText = "") {
   if (typeof rawText !== "string") return "";
   return rawText
     .replace(
-      /<\/?(system_instructions|caller_instructions|voice_room_context|recent_memory|current_speech|assistant|system|developer)>/gi,
-      ""
+      /<\/?\s*(system_instructions|caller_instructions|voice_room_context|recent_memory|current_speech|assistant|system|developer)(?:\s[^>]*)?>/gi,
+      " "
     )
     .replace(/\r\n/g, "\n")
     .replace(/[ \t]+/g, " ")

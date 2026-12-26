@@ -17,11 +17,57 @@ const DEFAULT_LEASE_DURATION_MS = 60_000;
 const MAX_PENDING_CALLS_PER_SENDER = 20;
 const MAX_PENDING_CALLS_PER_PAIR = 3;
 const DEFAULT_MAX_CALLS_PER_DAY = 3;
+const ALLOWED_TRANSITION_PATCH_KEYS = new Set([
+  "failureCode",
+  "failureReason",
+  "callSessionId",
+  "nextRetryAt",
+  "outcome",
+  "cancelledAt",
+  "cancelledBy",
+]);
+
+const scheduleMutexQueues = new Map();
 
 function validateObjectId(rawId) {
-  return typeof rawId === "string" && mongoose.Types.ObjectId.isValid(rawId.trim())
-    ? rawId.trim()
-    : null;
+  if (!rawId) return null;
+  const str = String(rawId).trim();
+  return /^[a-f0-9]{24}$/i.test(str) && mongoose.Types.ObjectId.isValid(str) ? str : null;
+}
+
+async function withScheduleLocks(keys, fn) {
+  const uniqueKeys = [...new Set(keys.filter(Boolean))].sort();
+  if (uniqueKeys.length === 0) {
+    return fn();
+  }
+
+  let releaseCurrent;
+  const currentGate = new Promise((resolve) => {
+    releaseCurrent = resolve;
+  });
+
+  const previousChains = [];
+  const tails = [];
+  for (const key of uniqueKeys) {
+    const prev = scheduleMutexQueues.get(key) || Promise.resolve();
+    previousChains.push(prev);
+    const tail = prev.then(() => currentGate);
+    tails.push(tail);
+    scheduleMutexQueues.set(key, tail);
+  }
+
+  await Promise.all(previousChains);
+  try {
+    return await fn();
+  } finally {
+    releaseCurrent();
+    for (let i = 0; i < uniqueKeys.length; i += 1) {
+      const key = uniqueKeys[i];
+      if (scheduleMutexQueues.get(key) === tails[i]) {
+        scheduleMutexQueues.delete(key);
+      }
+    }
+  }
 }
 
 function getSafeAiCallPreferences(prefDoc, fallbackUserId = null) {
@@ -55,7 +101,7 @@ function getSafeAiCallPreferences(prefDoc, fallbackUserId = null) {
   };
 }
 
-function getSafeScheduledAiCall(doc, { viewerRole = "sender" } = {}) {
+function getSafeScheduledAiCall(doc, { viewerRole = "recipient" } = {}) {
   const senderId = doc.senderId ? String(doc.senderId) : null;
   const recipientId = doc.recipientId ? String(doc.recipientId) : null;
   const senderTag = doc.senderTagSnapshot || null;
@@ -198,6 +244,23 @@ function checkRecipientConsent({
   return { allowed: true };
 }
 
+function resolveLocalMidnightUtc(dateKey, timezone, fallbackUtc) {
+  for (const time of ["00:00", "01:00", "00:30"]) {
+    const res = zonedLocalDateTimeToUtc({
+      date: dateKey,
+      time,
+      timezone,
+      now: new Date(0),
+      minLeadMs: -Number.MAX_SAFE_INTEGER,
+      maxHorizonDays: 99999,
+    });
+    if (res.valid) {
+      return res.value.scheduledAtUtc;
+    }
+  }
+  return fallbackUtc;
+}
+
 function getRecipientUtcDayBounds(utcDate, recipientTimezone = "UTC") {
   const { dayKey, timezone } = getLocalDayKeyAndMinute(utcDate, recipientTimezone);
   const [y, m, d] = dayKey.split("-").map(Number);
@@ -207,27 +270,18 @@ function getRecipientUtcDayBounds(utcDate, recipientTimezone = "UTC") {
     nextDateObj.getUTCDate()
   )}`;
 
-  const startRes = zonedLocalDateTimeToUtc({
-    date: dayKey,
-    time: "00:00",
+  const startUtc = resolveLocalMidnightUtc(
+    dayKey,
     timezone,
-    now: new Date(0),
-    minLeadMs: -Number.MAX_SAFE_INTEGER,
-    maxHorizonDays: 99999,
-  });
-  const endRes = zonedLocalDateTimeToUtc({
-    date: nextDayKey,
-    time: "00:00",
+    new Date(utcDate.getTime() - 43_200_000)
+  );
+  const endUtc = resolveLocalMidnightUtc(
+    nextDayKey,
     timezone,
-    now: new Date(0),
-    minLeadMs: -Number.MAX_SAFE_INTEGER,
-    maxHorizonDays: 99999,
-  });
+    new Date(utcDate.getTime() + 43_200_000)
+  );
 
-  return {
-    startUtc: startRes.valid ? startRes.value.scheduledAtUtc : new Date(utcDate.getTime() - 43_200_000),
-    endUtc: endRes.valid ? endRes.value.scheduledAtUtc : new Date(utcDate.getTime() + 43_200_000),
-  };
+  return { startUtc, endUtc };
 }
 
 async function createScheduledAiCall({
@@ -274,10 +328,17 @@ async function createScheduledAiCall({
     return { ok: false, code: agentCheck.code, error: agentCheck.error };
   }
 
-  const cleanIdemKey =
-    typeof idempotencyKey === "string" && idempotencyKey.trim()
-      ? idempotencyKey.trim().slice(0, 64)
-      : undefined;
+  let cleanIdemKey;
+  if (idempotencyKey !== undefined && idempotencyKey !== null && String(idempotencyKey).trim() !== "") {
+    if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length > 64) {
+      return {
+        ok: false,
+        code: "INVALID_IDEMPOTENCY_KEY",
+        error: "idempotencyKey must be a string of 64 characters or fewer.",
+      };
+    }
+    cleanIdemKey = idempotencyKey.trim();
+  }
 
   const [senderUser, recipientUser] = await Promise.all([
     User.findById(senderId).select("_id name tag").lean(),
@@ -294,108 +355,113 @@ async function createScheduledAiCall({
     return { ok: false, code: "SELF_CALL", error: "You cannot schedule an AI call to yourself." };
   }
 
-  if (cleanIdemKey) {
-    const existingIdem = await ScheduledAiCall.findOne({
-      senderId: senderUser._id,
-      idempotencyKey: cleanIdemKey,
-    });
-    if (existingIdem) {
-      return {
-        ok: true,
-        deduplicated: true,
-        scheduledCall: existingIdem,
-      };
-    }
-  }
+  return withScheduleLocks(
+    [`sender:${senderUser._id}`, `recipient:${recipientUser._id}`],
+    async () => {
+      if (cleanIdemKey) {
+        const existingIdem = await ScheduledAiCall.findOne({
+          senderId: senderUser._id,
+          idempotencyKey: cleanIdemKey,
+        });
+        if (existingIdem) {
+          return {
+            ok: true,
+            deduplicated: true,
+            scheduledCall: existingIdem,
+          };
+        }
+      }
 
-  const [senderPendingCount, pairPendingCount, recipientPrefs] = await Promise.all([
-    ScheduledAiCall.countDocuments({
-      senderId: senderUser._id,
-      status: { $in: PENDING_SCHEDULED_AI_STATUSES },
-    }),
-    ScheduledAiCall.countDocuments({
-      senderId: senderUser._id,
-      recipientId: recipientUser._id,
-      status: { $in: PENDING_SCHEDULED_AI_STATUSES },
-    }),
-    AiCallPreferences.findOne({ userId: recipientUser._id }).lean(),
-  ]);
+      const [senderPendingCount, pairPendingCount, recipientPrefs] = await Promise.all([
+        ScheduledAiCall.countDocuments({
+          senderId: senderUser._id,
+          status: { $in: PENDING_SCHEDULED_AI_STATUSES },
+        }),
+        ScheduledAiCall.countDocuments({
+          senderId: senderUser._id,
+          recipientId: recipientUser._id,
+          status: { $in: PENDING_SCHEDULED_AI_STATUSES },
+        }),
+        AiCallPreferences.findOne({ userId: recipientUser._id }).lean(),
+      ]);
 
-  if (senderPendingCount >= MAX_PENDING_CALLS_PER_SENDER) {
-    return {
-      ok: false,
-      code: "SENDER_SCHEDULE_LIMIT",
-      error: "You have reached the maximum number of pending scheduled AI calls.",
-    };
-  }
+      if (senderPendingCount >= MAX_PENDING_CALLS_PER_SENDER) {
+        return {
+          ok: false,
+          code: "SENDER_SCHEDULE_LIMIT",
+          error: "You have reached the maximum number of pending scheduled AI calls.",
+        };
+      }
 
-  if (pairPendingCount >= MAX_PENDING_CALLS_PER_PAIR) {
-    return {
-      ok: false,
-      code: "PAIR_SCHEDULE_LIMIT",
-      error: "You already have too many pending AI calls scheduled for this recipient.",
-    };
-  }
+      if (pairPendingCount >= MAX_PENDING_CALLS_PER_PAIR) {
+        return {
+          ok: false,
+          code: "PAIR_SCHEDULE_LIMIT",
+          error: "You already have too many pending AI calls scheduled for this recipient.",
+        };
+      }
 
-  const recipientTz = recipientPrefs?.quietHours?.timezone || timeCheck.value.timezone;
-  const { startUtc, endUtc } = getRecipientUtcDayBounds(timeCheck.value.scheduledAtUtc, recipientTz);
-  const recipientDailyCount = await ScheduledAiCall.countDocuments({
-    recipientId: recipientUser._id,
-    scheduledAtUtc: { $gte: startUtc, $lt: endUtc },
-    status: { $nin: ["cancelled", "failed"] },
-  });
-
-  const consentCheck = checkRecipientConsent({
-    preferences: recipientPrefs,
-    senderId: senderUser._id,
-    recipientId: recipientUser._id,
-    category: agentCheck.value.category,
-    scheduledAtUtc: timeCheck.value.scheduledAtUtc,
-    recipientDailyCount,
-  });
-
-  if (!consentCheck.allowed) {
-    return { ok: false, code: consentCheck.code, error: consentCheck.error };
-  }
-
-  try {
-    const created = await ScheduledAiCall.create({
-      senderId: senderUser._id,
-      recipientId: recipientUser._id,
-      senderTagSnapshot: senderUser.tag || "",
-      recipientTagSnapshot: recipientUser.tag || "",
-      aiAgent: {
-        agentKey: agentCheck.value.agentKey,
-        displayName: agentCheck.value.displayName,
-        mode: agentCheck.value.mode,
-        voiceId: agentCheck.value.voiceId,
-      },
-      category: agentCheck.value.category,
-      instructions: instructionCheck.instructions,
-      scheduledAtUtc: timeCheck.value.scheduledAtUtc,
-      timezone: timeCheck.value.timezone,
-      localDateTime: timeCheck.value.localDateTime,
-      status: "scheduled",
-      ...(cleanIdemKey ? { idempotencyKey: cleanIdemKey } : {}),
-    });
-
-    return {
-      ok: true,
-      deduplicated: false,
-      scheduledCall: created,
-    };
-  } catch (error) {
-    if (cleanIdemKey && isDuplicateKeyError(error)) {
-      const raced = await ScheduledAiCall.findOne({
-        senderId: senderUser._id,
-        idempotencyKey: cleanIdemKey,
+      const recipientTz = recipientPrefs?.quietHours?.timezone || timeCheck.value.timezone;
+      const { startUtc, endUtc } = getRecipientUtcDayBounds(timeCheck.value.scheduledAtUtc, recipientTz);
+      const recipientDailyCount = await ScheduledAiCall.countDocuments({
+        recipientId: recipientUser._id,
+        scheduledAtUtc: { $gte: startUtc, $lt: endUtc },
+        status: { $nin: ["cancelled", "failed"] },
       });
-      if (raced) {
-        return { ok: true, deduplicated: true, scheduledCall: raced };
+
+      const consentCheck = checkRecipientConsent({
+        preferences: recipientPrefs,
+        senderId: senderUser._id,
+        recipientId: recipientUser._id,
+        category: agentCheck.value.category,
+        scheduledAtUtc: timeCheck.value.scheduledAtUtc,
+        recipientDailyCount,
+      });
+
+      if (!consentCheck.allowed) {
+        return { ok: false, code: consentCheck.code, error: consentCheck.error };
+      }
+
+      try {
+        const created = await ScheduledAiCall.create({
+          senderId: senderUser._id,
+          recipientId: recipientUser._id,
+          senderTagSnapshot: senderUser.tag || "",
+          recipientTagSnapshot: recipientUser.tag || "",
+          aiAgent: {
+            agentKey: agentCheck.value.agentKey,
+            displayName: agentCheck.value.displayName,
+            mode: agentCheck.value.mode,
+            voiceId: agentCheck.value.voiceId,
+          },
+          category: agentCheck.value.category,
+          instructions: instructionCheck.instructions,
+          scheduledAtUtc: timeCheck.value.scheduledAtUtc,
+          timezone: timeCheck.value.timezone,
+          localDateTime: timeCheck.value.localDateTime,
+          status: "scheduled",
+          ...(cleanIdemKey ? { idempotencyKey: cleanIdemKey } : {}),
+        });
+
+        return {
+          ok: true,
+          deduplicated: false,
+          scheduledCall: created,
+        };
+      } catch (error) {
+        if (cleanIdemKey && isDuplicateKeyError(error)) {
+          const raced = await ScheduledAiCall.findOne({
+            senderId: senderUser._id,
+            idempotencyKey: cleanIdemKey,
+          });
+          if (raced) {
+            return { ok: true, deduplicated: true, scheduledCall: raced };
+          }
+        }
+        throw error;
       }
     }
-    throw error;
-  }
+  );
 }
 
 /**
@@ -405,9 +471,13 @@ async function claimDueScheduledAiCall({
   workerId,
   leaseDurationMs = DEFAULT_LEASE_DURATION_MS,
   now = new Date(),
+  filter: extraFilter = null,
 }) {
-  if (!workerId || typeof workerId !== "string") {
-    throw new Error("workerId is required to claim due scheduled AI calls.");
+  if (!workerId || typeof workerId !== "string" || !workerId.trim()) {
+    throw new Error("Non-empty workerId is required to claim due scheduled AI calls.");
+  }
+  if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) {
+    throw new Error("leaseDurationMs must be a positive number.");
   }
 
   const leaseUntil = new Date(now.getTime() + leaseDurationMs);
@@ -419,7 +489,11 @@ async function claimDueScheduledAiCall({
           {
             status: "scheduled",
             scheduledAtUtc: { $lte: now },
-            $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
+            $and: [
+              { $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }] },
+              { $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }] },
+            ],
+            $expr: { $lt: ["$attemptCount", "$maxAttempts"] },
           },
           {
             status: "queued",
@@ -429,6 +503,7 @@ async function claimDueScheduledAiCall({
           },
         ],
       },
+      ...(extraFilter && typeof extraFilter === "object" && !Array.isArray(extraFilter) ? [extraFilter] : []),
     ],
   };
 
@@ -456,10 +531,12 @@ async function claimDueScheduledAiCalls({
   limit = 10,
   leaseDurationMs = DEFAULT_LEASE_DURATION_MS,
   now = new Date(),
+  filter = null,
 }) {
+  const safeLimit = Math.min(Math.max(1, Number.isInteger(limit) ? limit : 10), 100);
   const claimed = [];
-  for (let i = 0; i < limit; i += 1) {
-    const doc = await claimDueScheduledAiCall({ workerId, leaseDurationMs, now });
+  for (let i = 0; i < safeLimit; i += 1) {
+    const doc = await claimDueScheduledAiCall({ workerId, leaseDurationMs, now, filter });
     if (!doc) break;
     claimed.push(doc);
   }
@@ -467,26 +544,72 @@ async function claimDueScheduledAiCalls({
 }
 
 /**
- * Fails queued calls whose lease expired and retries are exhausted so jobs never hang.
+ * Fails queued/scheduled retries whose max attempts are exhausted or initiating leases
+ * that expired due to worker crash before CallSession setup completed.
  */
-async function failExhaustedStaleScheduledCalls({ now = new Date() } = {}) {
-  return ScheduledAiCall.updateMany(
-    {
-      status: "queued",
-      leaseExpiresAt: { $lte: now },
-      $expr: { $gte: ["$attemptCount", "$maxAttempts"] },
-    },
-    {
-      $set: {
-        status: "failed",
-        leaseOwner: "",
-        leaseExpiresAt: null,
-        completedAt: now,
-        failureCode: "WORKER_LEASE_EXHAUSTED",
-        failureReason: "Scheduled AI call exceeded maximum worker retry attempts.",
+async function failExhaustedStaleScheduledCalls({ now = new Date(), filter: extraFilter = null } = {}) {
+  const scopeClause =
+    extraFilter && typeof extraFilter === "object" && !Array.isArray(extraFilter) ? [extraFilter] : [];
+
+  const [exhaustedRetriesRes, staleInitiatingRes] = await Promise.all([
+    ScheduledAiCall.updateMany(
+      {
+        $and: [
+          {
+            $or: [
+              {
+                status: "queued",
+                leaseExpiresAt: { $lte: now },
+              },
+              {
+                status: "scheduled",
+                scheduledAtUtc: { $lte: now },
+                $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }],
+              },
+            ],
+            $expr: { $gte: ["$attemptCount", "$maxAttempts"] },
+          },
+          ...scopeClause,
+        ],
       },
-    }
-  );
+      {
+        $set: {
+          status: "failed",
+          leaseOwner: "",
+          leaseExpiresAt: null,
+          completedAt: now,
+          failureCode: "WORKER_LEASE_EXHAUSTED",
+          failureReason: "Scheduled AI call exceeded maximum worker retry attempts.",
+        },
+      }
+    ),
+    ScheduledAiCall.updateMany(
+      {
+        $and: [
+          {
+            status: "initiating",
+            leaseExpiresAt: { $ne: null, $lte: now },
+          },
+          ...scopeClause,
+        ],
+      },
+      {
+        $set: {
+          status: "failed",
+          leaseOwner: "",
+          leaseExpiresAt: null,
+          completedAt: now,
+          failureCode: "INITIATION_LEASE_EXPIRED",
+          failureReason: "Scheduled AI call worker timed out during outbound initiation.",
+        },
+      }
+    ),
+  ]);
+
+  return {
+    matchedCount: (exhaustedRetriesRes.matchedCount || 0) + (staleInitiatingRes.matchedCount || 0),
+    modifiedCount: (exhaustedRetriesRes.modifiedCount || 0) + (staleInitiatingRes.modifiedCount || 0),
+  };
 }
 
 /**
@@ -538,22 +661,37 @@ async function transitionScheduledAiCall({
   const filter = {
     _id: callId,
     status: fromStatus,
-    ...(leaseOwner ? { leaseOwner } : {}),
+    ...(leaseOwner
+      ? {
+          leaseOwner,
+          $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $gt: now } }],
+        }
+      : {}),
   };
+
+  const safePatch = {};
+  if (patch && typeof patch === "object" && !Array.isArray(patch)) {
+    for (const [key, value] of Object.entries(patch)) {
+      if (ALLOWED_TRANSITION_PATCH_KEYS.has(key) && value !== undefined) {
+        safePatch[key] = value;
+      }
+    }
+  }
 
   const clearLease = ["completed", "cancelled", "missed", "rejected", "failed", "scheduled"].includes(toStatus);
   const updateSet = {
+    ...safePatch,
     status: toStatus,
     ...(clearLease ? { leaseOwner: "", leaseExpiresAt: null } : {}),
     ...(toStatus === "initiating" ? { executedAt: now } : {}),
+    ...(toStatus === "cancelled" && !safePatch.cancelledAt ? { cancelledAt: now } : {}),
     ...(["completed", "missed", "rejected", "failed"].includes(toStatus) ? { completedAt: now } : {}),
-    ...patch,
   };
 
   const updated = await ScheduledAiCall.findOneAndUpdate(
     filter,
     { $set: updateSet },
-    { returnDocument: "after" }
+    { returnDocument: "after", runValidators: true }
   );
 
   if (!updated) {
@@ -573,6 +711,9 @@ async function cancelScheduledAiCall({
   reason = "Sender cancelled scheduled AI call.",
   now = new Date(),
 }) {
+  if (!validateObjectId(actorUserId)) {
+    return { ok: false, code: "UNAUTHENTICATED", error: "Authenticated user required." };
+  }
   if (!validateObjectId(callId)) {
     return { ok: false, code: "SCHEDULE_NOT_FOUND", error: "Invalid scheduled call ID." };
   }
@@ -611,10 +752,12 @@ async function cancelScheduledAiCall({
         leaseExpiresAt: null,
         cancelledAt: now,
         cancelledBy: actorUserId,
+        failureCode: "CANCELLED_BY_SENDER",
         failureReason: String(reason || "Cancelled").slice(0, 200),
+        "outcome.resultStatus": "cancelled",
       },
     },
-    { returnDocument: "after" }
+    { returnDocument: "after", runValidators: true }
   );
 
   if (!cancelled) {
@@ -635,6 +778,7 @@ module.exports = {
   DEFAULT_MAX_CALLS_PER_DAY,
   getSafeAiCallPreferences,
   getSafeScheduledAiCall,
+  getRecipientUtcDayBounds,
   isWithinQuietHours,
   checkRecipientConsent,
   createScheduledAiCall,

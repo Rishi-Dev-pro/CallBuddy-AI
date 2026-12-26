@@ -46,6 +46,10 @@ const aiCallPreferencesSchema = new mongoose.Schema(
       min: 1,
       max: 20,
       default: 3,
+      validate: {
+        validator: Number.isInteger,
+        message: "maxCallsPerDay must be an integer.",
+      },
     },
 
     quietHours: {
@@ -58,12 +62,20 @@ const aiCallPreferencesSchema = new mongoose.Schema(
         min: 0,
         max: 1439,
         default: 1320, // 22:00
+        validate: {
+          validator: Number.isInteger,
+          message: "startMinute must be an integer.",
+        },
       },
       endMinute: {
         type: Number,
         min: 0,
         max: 1439,
         default: 420, // 07:00
+        validate: {
+          validator: Number.isInteger,
+          message: "endMinute must be an integer.",
+        },
       },
       timezone: {
         type: String,

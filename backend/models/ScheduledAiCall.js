@@ -64,6 +64,7 @@ const scheduledAiCallSchema = new mongoose.Schema(
         trim: true,
         lowercase: true,
         maxlength: 32,
+        match: /^[a-z0-9_-]{1,32}$/,
         default: "default",
       },
     },
@@ -129,6 +130,10 @@ const scheduledAiCallSchema = new mongoose.Schema(
       type: Number,
       min: 0,
       default: 0,
+      validate: {
+        validator: Number.isInteger,
+        message: "attemptCount must be an integer.",
+      },
     },
 
     maxAttempts: {
@@ -136,6 +141,10 @@ const scheduledAiCallSchema = new mongoose.Schema(
       min: 1,
       max: 5,
       default: 3,
+      validate: {
+        validator: Number.isInteger,
+        message: "maxAttempts must be an integer.",
+      },
     },
 
     nextRetryAt: {
@@ -206,6 +215,10 @@ const scheduledAiCallSchema = new mongoose.Schema(
         type: Number,
         min: 0,
         default: 0,
+        validate: {
+          validator: Number.isInteger,
+          message: "durationSeconds must be an integer.",
+        },
       },
     },
   },
@@ -230,7 +243,7 @@ scheduledAiCallSchema.pre("validate", function validateScheduledCall() {
 
 // Durable scheduler due scans & lease recovery (intentionally NO TTL index so history is never deleted)
 scheduledAiCallSchema.index({ status: 1, scheduledAtUtc: 1 });
-scheduledAiCallSchema.index({ status: 1, nextRetryAt: 1, leaseExpiresAt: 1 });
+scheduledAiCallSchema.index({ status: 1, leaseExpiresAt: 1, nextRetryAt: 1 });
 
 // Sender history and recipient daily frequency / incoming lookups
 scheduledAiCallSchema.index({ senderId: 1, scheduledAtUtc: -1 });

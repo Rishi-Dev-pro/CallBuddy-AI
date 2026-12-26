@@ -119,7 +119,7 @@ stateDiagram-v2
 
 **Transition Guard Rules:**
 - Terminal states (`completed`, `cancelled`, `missed`, `rejected`, `failed`) are immutable.
-- Only `senderId` can edit or cancel while `status === "scheduled"` (and cancel before active completion); `recipientId` can **never** read or modify sender's private `instructions` prior to call delivery, nor alter sender schedules — recipients control delivery via `AiCallPreferences` and incoming `accept`/`reject`.
+- Only `senderId` can cancel while `status` is in `PENDING_SCHEDULED_AI_STATUSES` (`scheduled | queued | initiating | ringing`, i.e., before `active` or terminal completion; edits are reserved for future `status === "scheduled"` APIs); `recipientId` can **never** read or modify sender's private `instructions` prior to call delivery, nor alter sender schedules — recipients control delivery via `AiCallPreferences` and incoming `accept`/`reject`.
 
 ---
 
@@ -132,7 +132,7 @@ stateDiagram-v2
   - **Spring-forward DST gap:** If a local wall time does not exist (e.g., `2026-03-08 02:30` in `America/New_York`), reject with a clear validation error asking the user to pick a valid local time.
   - **Fall-back DST overlap:** Resolves consistently to the first occurrence and stores both `scheduledAtUtc` and original `timezone` + `localDateTime`.
   - **Horizon Bounds:** Minimum lead time `>= 60 seconds` in the future (configurable constant for tests) and maximum horizon `<= 365 days`.
-- **Edit / Cancel Policy:** Senders may cancel anytime before `active`, and edit time/instructions only while `status === "scheduled"` (recomputing `scheduledAtUtc` cleanly).
+- **Cancel / Edit Policy:** Senders may cancel anytime before `active`; an optional future edit endpoint (`Task 4.2+`) would only permit modifications while `status === "scheduled"` (recomputing `scheduledAtUtc` cleanly).
 
 ### B. Durable MongoDB Scheduler vs. Client/Memory Timers
 - Client `setTimeout` fails whenever tabs close or mobile OS suspends the app (`ADR-005`).
@@ -208,6 +208,6 @@ All three platforms share one `User._id`, `@tag`, MongoDB, Express REST API, Soc
 
 ## 10. Phased Implementation Roadmap
 - **Task 4.1 (Current):** Architecture audit, decisions, `ScheduledAiCall` + `AiCallPreferences` models, strict IANA timezone/DST + instruction validators, durable MongoDB claim/lease + consent enforcement core (`aiCallScheduler.js`), and lifecycle/platform documentation.
-- **Task 4.2:** Authenticated Scheduling & Consent Preferences REST APIs (`POST/GET/PATCH/DELETE /api/ai-calls/scheduled`, `GET/PUT /api/ai-calls/preferences`), scheduler worker loop + Call Studio scheduling & recipient opt-out UI.
+- **Task 4.2:** Authenticated Scheduling & Consent Preferences REST APIs (`POST/GET/DELETE /api/ai-calls/scheduled`, `GET/PUT /api/ai-calls/preferences`), scheduler worker loop + Call Studio scheduling & recipient opt-out UI.
 - **Task 4.3:** Server-side AI WebRTC Media Peer + Server TTS integration + AI call audio turn engine (`STT -> LLM -> Server TTS -> Opus RTP`).
 - **Task 4.4 / Phase 4+:** End-to-end physical-device scheduled AI call QA, TURN relay verification across cellular NATs, and background push dispatch (`FCM` / Web Push).
