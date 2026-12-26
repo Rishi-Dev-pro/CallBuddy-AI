@@ -1,6 +1,6 @@
 # CallBuddy — AI Calling Architecture Decisions
 
-> Records key architectural choices, rejected alternatives, tradeoffs, and open questions across Tasks 4.1–4.2.
+> Records key architectural choices, rejected alternatives, tradeoffs, and open questions across Tasks 4.1–4.3.
 
 ## AI-ADR-001: Explicit `CallBuddy AI` Sponsorship Identity Instead of Synthetic Human `User` Rows
 - **Decision:** Identify AI calls via reserved system agent metadata (`agentKey: "callbuddy_ai"`, `displayName: "CallBuddy AI"`) linked to `senderId` / `senderTagSnapshot` (`"CallBuddy AI on behalf of @rishi"`), using `@callbuddy` (already reserved in `backend/services/identity.js`), rather than inserting fake `User` documents for AI callers.
@@ -46,7 +46,15 @@
 - **Decision:** Until Task 4.3 ships the headless server WebRTC AI peer and Server TTS engine, the Task 4.2 worker validates participant eligibility, revalidates recipient consent (`failed` on revocation), and transitions prepared due records to `waiting_for_media_agent` (`outcome.resultStatus: "waiting_for_media_agent"`, lease cleared) instead of creating fake `CallSession` records or marking calls `completed`.
 - **Multi-Instance Limitation Note:** Per-user API rate limiters, `aiCallLocks.js` (`withScheduleLocks` creation + worker execution mutexes), and `PresenceRegistry` remain in-memory to one Node process; cross-process execution claiming relies on atomic MongoDB `findOneAndUpdate` leases (`claimDueScheduledAiCall`), and Task 4.3 multi-instance deployments should upgrade per-day quota enforcement to a MongoDB atomic daily slot counter or replica-set transaction.
 
-## Open Questions Deferred to Tasks 4.3–4.4
-1. **Server TTS Engine Choice (`Task 4.3`):** Local CPU TTS (`piper` / `kokoro` ONNX, $0 API cost, ~300ms latency) vs hosted low-latency TTS API (Groq PlayAI / ElevenLabs / OpenAI TTS, requires cost review per Rule 11).
-2. **WebRTC Node Peer Runtime (`Task 4.3`):** Pure TypeScript `werift` (zero C++ native build issues on Windows/Linux containers) vs C++ `node-datachannel` / `livekit-rtc`. Needs a targeted RTP audio spike in Task 4.3.
-3. **`CallSession` AI Extension (`Task 4.3`):** Extend `CallSession.js` with `callerType: "human" | "ai"` and `onBehalfOfUserId` when Task 4.3 wires real AI media calling without altering human 1-to-1 schemas prematurely.
+## AI-ADR-009: Pure TypeScript WebRTC (`werift` + `opusscript`) & Pluggable Server TTS
+- **Decision:** Implement the headless server-side AI WebRTC peer using `werift` (`^0.29.4`) and Emscripten WASM `opusscript` (`^0.1.1`), paired with a pluggable `aiTextToSpeech` provider interface (`openai_compatible` for Groq/OpenAI WAV speech, optional `piper` local CLI, and `mock` for offline tests).
+- **Alternatives Considered:** `@roamhq/wrtc` (rejected: heavy native C++ binaries & Node ABI fragility on Windows/Docker), `mediasoup` (deferred: overkill SFU infrastructure for 1-to-1 AI calls), unofficial `msedge-tts` (rejected as primary production dependency due to unofficial protocol stability), `kokoro-js` in-process ONNX (deferred: high RAM/CPU footprint on small containers).
+- **Cost & Operational Note:** Usage-billed `openai_compatible` TTS (e.g., Groq Orpheus `$22/1M chars`, max 200-char sentence chunks) is gated behind opt-in consent, daily quotas (`maxCallsPerDay`), max conversation turns, and optional zero-API-cost `piper`/`mock` modes (`AGENTS.md` Rule 11).
+
+## AI-ADR-010: Non-Human `CallSession` Participant Model (`callerType: "ai"`, `callerId: null`)
+- **Decision:** Extend `CallSession` backward-compatibly with `callerType: "human" | "ai"` (default `"human"`), making `callerId` conditional (`required` only when `callerType === "human"`), adding optional `onBehalfOfUserId`, `scheduledAiCallId`, and `aiAgent` metadata (`agentKey: "callbuddy_ai"`, `displayName: "CallBuddy AI"`).
+- **Rationale:** Satisfies Task 4.1/4.3 anti-impersonation rules without inserting fake `User` accounts, scopes unique ringing index safely (`callerType: "human"` + separate unique partial index on `{ scheduledAiCallId }` for active/ringing AI calls), and lets Socket.IO route signals between the human recipient socket and the in-process `aiMediaPeer` without forging user JWTs.
+
+## Task 4.3 Open / Future Upgrade Notes
+1. **Cross-Network TURN Deployment:** `werift` supports configured `RTC_TURN_*` relays, but physical internet-wide NAT traversal remains deferred until dedicated TURN credentials are provisioned.
+2. **Multi-Instance Horizontal Media Scaling:** Current concurrency caps (`AI_MAX_CONCURRENT_MEDIA_SESSIONS`) and `werift` UDP sockets reside in one Node process; distributed scaling requires worker-assigned leases and/or dedicated media nodes.
