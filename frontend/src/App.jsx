@@ -29,6 +29,7 @@ import { API_URL, PUBLIC_APP_URL } from "./config/api";
 import { CALL_STATES, createCallStudioController } from "./services/callStudioController";
 import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
 import { ScheduledAiCallPanel } from "./components/ScheduledAiCallPanel.jsx";
+import { AiCallPreferencesPanel } from "./components/AiCallPreferencesPanel.jsx";
 
 function formatTime(dateString) {
   if (!dateString) return "NOW";
@@ -1603,6 +1604,8 @@ window.location.assign(roomLink);
                 <b>{sessions.length} SAVED</b>
               </div>
             </div>
+
+            <AiCallPreferencesPanel token={token} />
 
             <button
               className="logout-button"

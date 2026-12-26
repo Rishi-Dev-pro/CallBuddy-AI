@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   AI_SCHEDULE_STATUS_META,
+  buildPreferencesPatchPayload,
   canCancelScheduledCall,
   cancelScheduledAiCallRequest,
   createScheduledAiCallRequest,
@@ -11,6 +12,7 @@ import {
   getTimezoneOptions,
   listScheduledAiCallsRequest,
   minutesToTimeInput,
+  normalizePreferenceTagList,
   searchDiscoveryTags,
   timeInputToMinutes,
   translateAiCallApiError,
@@ -188,4 +190,29 @@ test("API adapters handle discovery search, schedule create/list/cancel, AI_CALL
   });
   assert.equal(prefPatch.preferences.aiCallsEnabled, true);
   assert.equal(prefPatch.preferences.maxCallsPerDay, 5);
+
+  // Preferences draft payload normalization & disabled/enabled state mapping
+  assert.deepEqual(normalizePreferenceTagList(["Rishi", "@rishi", "@alex", "invalid tag!"]), [
+    "@rishi",
+    "@alex",
+  ]);
+  const disabledPatch = buildPreferencesPatchPayload({
+    aiCallsEnabled: false,
+    permissionMode: "disabled",
+    timezone: "Asia/Kolkata",
+    maxCallsPerDay: 99,
+    allowedCategories: ["reminder"],
+    allowedSenderTags: ["@alex", "@alex"],
+    blockedSenderTags: ["spamer_1"],
+    quietHoursEnabled: true,
+    quietHoursStartTime: "22:30",
+    quietHoursEndTime: "07:15",
+  });
+  assert.equal(disabledPatch.aiCallsEnabled, false);
+  assert.equal(disabledPatch.permissionMode, "disabled");
+  assert.equal(disabledPatch.maxCallsPerDay, 20);
+  assert.equal(disabledPatch.quietHours.startMinute, 22 * 60 + 30);
+  assert.equal(disabledPatch.quietHours.endMinute, 7 * 60 + 15);
+  assert.deepEqual(disabledPatch.allowedSenderTags, ["@alex"]);
+  assert.deepEqual(disabledPatch.blockedSenderTags, ["@spamer_1"]);
 });

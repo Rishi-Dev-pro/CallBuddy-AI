@@ -122,6 +122,48 @@ export function timeInputToMinutes(hhmm) {
   return hh * 60 + mm;
 }
 
+export function normalizePreferenceTagList(list = []) {
+  const seen = new Set();
+  const clean = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const tag = normalizeTagInput(raw);
+    if (tag && validateTagFormat(tag) && !seen.has(tag)) {
+      seen.add(tag);
+      clean.push(tag);
+    }
+  }
+  return clean;
+}
+
+export function buildPreferencesPatchPayload(draft = {}) {
+  const maxDaily = Number(draft.maxCallsPerDay);
+  const clampedMax = Number.isInteger(maxDaily)
+    ? Math.max(1, Math.min(maxDaily, 20))
+    : 3;
+
+  const startMinute = timeInputToMinutes(draft.quietHoursStartTime) ?? 22 * 60;
+  const endMinute = timeInputToMinutes(draft.quietHoursEndTime) ?? 7 * 60;
+  const cleanTz = String(draft.timezone || "").trim() || detectLocalTimezone();
+
+  return {
+    aiCallsEnabled: Boolean(draft.aiCallsEnabled),
+    permissionMode: AI_PERMISSION_MODES.some((m) => m.value === draft.permissionMode)
+      ? draft.permissionMode
+      : "anyone",
+    timezone: cleanTz,
+    allowedCategories: Array.isArray(draft.allowedCategories) ? [...draft.allowedCategories] : [],
+    maxCallsPerDay: clampedMax,
+    allowedSenderTags: normalizePreferenceTagList(draft.allowedSenderTags),
+    blockedSenderTags: normalizePreferenceTagList(draft.blockedSenderTags),
+    quietHours: {
+      enabled: Boolean(draft.quietHoursEnabled),
+      startMinute,
+      endMinute,
+      timezone: cleanTz,
+    },
+  };
+}
+
 export function validateScheduleFormDraft({
   recipientTag = "",
   date = "",
