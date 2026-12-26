@@ -3048,3 +3048,341 @@ textarea:focus-visible {
     padding: 10px 12px;
   }
 }
+
+/* ================================
+   SCHEDULED AI CALLING & PRIVACY UI
+================================ */
+
+.scheduled-ai-wrapper {
+  display: grid;
+  gap: 18px;
+}
+
+.ai-privacy-shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid rgba(183, 255, 54, 0.38);
+  background: rgba(183, 255, 54, 0.08);
+  color: var(--lime);
+  font: 600 9px "DM Mono", monospace;
+  letter-spacing: 0.08em;
+}
+
+.ai-boundary-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(129, 199, 255, 0.32);
+  background: rgba(58, 157, 255, 0.08);
+  color: #cfe7ff;
+  font: 12px/1.45 "Manrope", sans-serif;
+}
+
+.ai-boundary-banner svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: #9bd3ff;
+}
+
+.selected-recipient-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid rgba(183, 255, 54, 0.42);
+  background: rgba(183, 255, 54, 0.08);
+  color: #edf4e6;
+}
+
+.selected-recipient-chip code {
+  color: var(--lime);
+  font: 11px "DM Mono", monospace;
+}
+
+.selected-recipient-chip button {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: #9aa791;
+}
+
+.ai-schedule-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.ai-schedule-fields label,
+.ai-instructions-field {
+  display: grid;
+  gap: 6px;
+}
+
+.ai-schedule-fields label span,
+.ai-instructions-field span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #b4c0ab;
+  font: 8px "DM Mono", monospace;
+  letter-spacing: 0.1em;
+}
+
+.ai-schedule-fields input,
+.ai-schedule-fields select,
+.ai-instructions-field textarea,
+.scheduled-list-controls select {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid rgba(222, 229, 211, 0.18);
+  background: rgba(0, 0, 0, 0.28);
+  color: #eef4e9;
+  font: 12px "DM Mono", monospace;
+}
+
+.ai-schedule-review {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px dashed rgba(183, 255, 54, 0.28);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.ai-schedule-review span {
+  color: #99a88d;
+  font: 8px "DM Mono", monospace;
+  letter-spacing: 0.12em;
+}
+
+.ai-schedule-review p {
+  margin: 0;
+  color: #dfe9d7;
+  font: 12px/1.4 "Manrope", sans-serif;
+}
+
+.scheduled-list-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scheduled-list-controls select {
+  width: auto;
+  padding: 6px 10px;
+  font-size: 11px;
+}
+
+.scheduled-calls-list {
+  display: grid;
+  gap: 10px;
+}
+
+.scheduled-call-item {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid rgba(222, 229, 211, 0.13);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.scheduled-call-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.scheduled-call-item-head strong {
+  display: block;
+  color: #eff6e8;
+  font: 700 13px "DM Mono", monospace;
+}
+
+.scheduled-call-item-head > div span {
+  color: #97a58d;
+  font: 10px "DM Mono", monospace;
+}
+
+.schedule-status-badge {
+  padding: 4px 8px;
+  font: 600 9px "DM Mono", monospace;
+  letter-spacing: 0.08em;
+  border: 1px solid rgba(222, 229, 211, 0.25);
+  color: #d6e1cd;
+}
+
+.schedule-status-badge.tone-waiting {
+  border-color: rgba(129, 199, 255, 0.5);
+  background: rgba(58, 157, 255, 0.12);
+  color: #bfe0ff;
+}
+
+.schedule-status-badge.tone-done {
+  border-color: rgba(183, 255, 54, 0.55);
+  background: rgba(183, 255, 54, 0.14);
+  color: var(--lime);
+}
+
+.schedule-status-badge.tone-error,
+.schedule-status-badge.tone-warn {
+  border-color: rgba(255, 110, 110, 0.5);
+  background: rgba(255, 100, 100, 0.12);
+  color: #ffb8b8;
+}
+
+.scheduled-call-instructions {
+  margin: 0;
+  color: #d8e2d1;
+  font: 12px/1.45 "Manrope", sans-serif;
+}
+
+.scheduled-call-reason {
+  margin: 0;
+  color: #b4c2ab;
+  font: 11px/1.4 "Manrope", sans-serif;
+}
+
+.scheduled-call-item-actions,
+.scheduled-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.scheduled-pagination span {
+  color: #9aa791;
+  font: 10px "DM Mono", monospace;
+}
+
+/* Settings Drawer AI Call Preferences */
+.ai-preferences-section {
+  display: grid;
+  gap: 12px;
+  margin-top: 20px;
+  padding: 14px;
+  border: 1px solid rgba(222, 229, 211, 0.14);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.ai-preferences-header {
+  display: grid;
+  gap: 3px;
+}
+
+.ai-preferences-header span {
+  color: var(--lime);
+  font: 8px "DM Mono", monospace;
+  letter-spacing: 0.12em;
+}
+
+.ai-preferences-header strong {
+  color: #eef4e9;
+  font-size: 14px;
+}
+
+.ai-preferences-explain {
+  margin: 0;
+  color: #a9b6a0;
+  font: 11px/1.45 "Manrope", sans-serif;
+}
+
+.ai-pref-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid rgba(222, 229, 211, 0.12);
+  background: rgba(0, 0, 0, 0.24);
+  color: #edf4e6;
+  font: 12px "Manrope", sans-serif;
+}
+
+.ai-pref-field {
+  display: grid;
+  gap: 5px;
+}
+
+.ai-pref-field span {
+  color: #a9b6a0;
+  font: 8px "DM Mono", monospace;
+  letter-spacing: 0.1em;
+}
+
+.ai-pref-field select,
+.ai-pref-field input {
+  width: 100%;
+  padding: 8px 9px;
+  border: 1px solid rgba(222, 229, 211, 0.18);
+  background: rgba(0, 0, 0, 0.3);
+  color: #eef4e9;
+  font: 12px "DM Mono", monospace;
+}
+
+.ai-pref-category-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ai-pref-category-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid rgba(222, 229, 211, 0.2);
+  background: rgba(0, 0, 0, 0.22);
+  color: #dce6d4;
+  font: 11px "Manrope", sans-serif;
+}
+
+.ai-pref-tag-row {
+  display: flex;
+  gap: 6px;
+}
+
+.ai-pref-tag-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-pref-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border: 1px solid rgba(183, 255, 54, 0.35);
+  background: rgba(183, 255, 54, 0.08);
+  color: #e6f5d5;
+  font: 10px "DM Mono", monospace;
+}
+
+.ai-pref-tag-chip.is-blocked {
+  border-color: rgba(255, 110, 110, 0.45);
+  background: rgba(255, 100, 100, 0.1);
+  color: #ffc2c2;
+}
+
+.ai-pref-tag-chip button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+}
+
+.ai-pref-save-btn {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(183, 255, 54, 0.6);
+  background: rgba(183, 255, 54, 0.16);
+  color: var(--lime);
+  font: 700 11px "DM Mono", monospace;
+  letter-spacing: 0.08em;
+}

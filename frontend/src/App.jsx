@@ -10,11 +10,9 @@ import {
   Clock3,
   Cpu,
   FileText,
-  Lock,
   LogOut,
   Mail,
   Mic,
-  Phone,
   PhoneCall,
   Plus,
   Radio,
@@ -23,7 +21,6 @@ import {
   Sparkles,
   Trash2,
   Pencil,
-  User,
   Waves,
   X,
 } from "lucide-react";
@@ -31,6 +28,7 @@ import "./App.css";
 import { API_URL, PUBLIC_APP_URL } from "./config/api";
 import { CALL_STATES, createCallStudioController } from "./services/callStudioController";
 import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
+import { ScheduledAiCallPanel } from "./components/ScheduledAiCallPanel.jsx";
 
 function formatTime(dateString) {
   if (!dateString) return "NOW";
@@ -110,16 +108,6 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const [createdVoiceRoom, setCreatedVoiceRoom] = useState(null);
   const [isCreatingVoiceRoom, setIsCreatingVoiceRoom] = useState(false);
   const [voiceRooms, setVoiceRooms] = useState([]);
-
-  const [callForm, setCallForm] = useState({
-    recipientName: "",
-    phoneNumber: "",
-    purpose: "Project demonstration",
-    script: `Hello, this is CallBuddy AI, a conversational voice-agent project created by ${
-      currentUser?.name || "Rishi"
-    }. This is a consent-based project demonstration call.`,
-    duration: "30 seconds",
-  });
 
   const chatEndRef = useRef(null);
   const chatRecorderRef = useRef(null);
@@ -669,13 +657,6 @@ function App({ token, currentUser, initialSession, onLogout }) {
     }
   };
 
-  const updateCallForm = (field, value) => {
-    setCallForm((current) => ({
-      ...current,
-      [field]: value,
-    }));
-  };
-
   const createVoiceRoom = async (event) => {
     event.preventDefault();
 
@@ -1151,125 +1132,11 @@ window.location.assign(roomLink);
                 )}
               </form>
 
-              <form className="call-form is-locked" onSubmit={(event) => event.preventDefault()}>
-                <div className="call-form-heading">
-                  <span>
-                    <Lock size={13} />
-                    FUTURE BUILD - AI CALLING
-                  </span>
-                  <b>LOCKED</b>
-                </div>
-
-                <div className="future-call-lock">
-                  <Lock size={20} />
-                  <strong>AI CALLING IS LOCKED FOR A FUTURE BUILD</strong>
-                  <p>
-                    Voice Rooms are live now. Direct phone calls will unlock after
-                    provider, consent, and safety systems are connected.
-                  </p>
-                </div>
-
-                <label>
-                  <span>
-                    <User size={14} />
-                    RECIPIENT NAME
-                  </span>
-
-                  <input
-                    value={callForm.recipientName}
-                    onChange={(event) =>
-                      updateCallForm("recipientName", event.target.value)
-                    }
-                    placeholder="e.g. Rahul"
-                    disabled
-                  />
-                </label>
-
-                <label>
-                  <span>
-                    <Phone size={14} />
-                    PHONE NUMBER
-                  </span>
-
-                  <input
-                    value={callForm.phoneNumber}
-                    onChange={(event) =>
-                      updateCallForm("phoneNumber", event.target.value)
-                    }
-                    placeholder="+91 98765 43210"
-                    disabled
-                  />
-                </label>
-
-                <label>
-                  <span>
-                    <Radio size={14} />
-                    CALL PURPOSE
-                  </span>
-
-                  <select
-                    value={callForm.purpose}
-                    onChange={(event) =>
-                      updateCallForm("purpose", event.target.value)
-                    }
-                    disabled
-                  >
-                    <option>Project demonstration</option>
-                    <option>Friendly greeting</option>
-                    <option>Reminder demonstration</option>
-                    <option>Custom conversation</option>
-                  </select>
-                </label>
-
-                <label>
-                  <span>
-                    <Clock3 size={14} />
-                    TARGET DURATION
-                  </span>
-
-                  <select
-                    value={callForm.duration}
-                    onChange={(event) =>
-                      updateCallForm("duration", event.target.value)
-                    }
-                    disabled
-                  >
-                    <option>20 seconds</option>
-                    <option>30 seconds</option>
-                    <option>1 minute</option>
-                    <option>2 minutes</option>
-                  </select>
-                </label>
-
-                <label className="script-field">
-                  <span>
-                    <FileText size={14} />
-                    OPENING SCRIPT
-                  </span>
-
-                  <textarea
-                    value={callForm.script}
-                    onChange={(event) =>
-                      updateCallForm("script", event.target.value)
-                    }
-                    disabled
-                  />
-                </label>
-
-                <button
-                  className="prepare-call-button"
-                  type="submit"
-                  disabled
-                >
-                  <PhoneCall size={17} />
-                  FUTURE BUILD - AI CALLING
-                  <ChevronRight size={16} />
-                </button>
-
-                <p className="call-form-footer">
-                  NO CALL WILL BE PLACED UNTIL VOICE INTEGRATION IS CONNECTED
-                </p>
-              </form>
+                <ScheduledAiCallPanel
+                  token={token}
+                  currentUser={currentUser}
+                  onOpenPreferences={() => setIsSettingsOpen(true)}
+                />
               </div>
             </div>
           </section>
