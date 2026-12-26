@@ -1,0 +1,91 @@
+const mongoose = require("mongoose");
+const {
+  AI_CALL_CATEGORIES,
+  AI_PERMISSION_MODES,
+  isValidIanaTimezone,
+} = require("../services/aiCallValidation");
+
+const aiCallPreferencesSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      unique: true,
+    },
+
+    aiCallsEnabled: {
+      type: Boolean,
+      default: true,
+    },
+
+    permissionMode: {
+      type: String,
+      required: true,
+      enum: AI_PERMISSION_MODES,
+      default: "anyone",
+    },
+
+    allowedSenderIds: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+    },
+
+    blockedSenderIds: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+    },
+
+    allowedCategories: {
+      type: [{ type: String, enum: AI_CALL_CATEGORIES }],
+      default: () => [...AI_CALL_CATEGORIES],
+    },
+
+    maxCallsPerDay: {
+      type: Number,
+      min: 1,
+      max: 20,
+      default: 3,
+    },
+
+    quietHours: {
+      enabled: {
+        type: Boolean,
+        default: false,
+      },
+      startMinute: {
+        type: Number,
+        min: 0,
+        max: 1439,
+        default: 1320, // 22:00
+      },
+      endMinute: {
+        type: Number,
+        min: 0,
+        max: 1439,
+        default: 420, // 07:00
+      },
+      timezone: {
+        type: String,
+        trim: true,
+        maxlength: 64,
+        default: "UTC",
+        validate: {
+          validator: isValidIanaTimezone,
+          message: "Invalid IANA timezone for quiet hours.",
+        },
+      },
+    },
+  },
+  {
+    timestamps: true,
+  }
+);
+
+aiCallPreferencesSchema.pre("validate", function validateQuietHoursTz() {
+  if (this.quietHours?.timezone && !isValidIanaTimezone(this.quietHours.timezone)) {
+    this.invalidate("quietHours.timezone", "Invalid IANA timezone for quiet hours.");
+  }
+});
+
+module.exports = mongoose.model("AiCallPreferences", aiCallPreferencesSchema);
