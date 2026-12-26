@@ -46,7 +46,7 @@ export function AiCallPreferencesPanel({ token }) {
     if (!prefs) return;
     setAiCallsEnabled(Boolean(prefs.aiCallsEnabled));
     setPermissionMode(prefs.permissionMode || "anyone");
-    setTimezone(prefs.timezone && prefs.timezone !== "UTC" ? prefs.timezone : prefs.timezone || "UTC");
+    setTimezone(prefs.timezone || "UTC");
     setMaxCallsPerDay(Number.isFinite(prefs.maxCallsPerDay) ? prefs.maxCallsPerDay : 3);
     setAllowedCategories(
       Array.isArray(prefs.allowedCategories) ? prefs.allowedCategories : ["reminder", "check_in", "custom"]

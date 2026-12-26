@@ -1,4 +1,5 @@
 const express = require("express");
+const { hasDangerousKeys, isPlainObject } = require("../services/aiCallLocks");
 const {
   cancelScheduledAiCall,
   createScheduledAiCall,
@@ -24,14 +25,6 @@ const ALLOWED_CREATE_KEYS = new Set([
 
 const ALLOWED_LIST_QUERY_KEYS = new Set(["status", "page", "limit"]);
 const ALLOWED_CANCEL_BODY_KEYS = new Set(["reason"]);
-
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function hasDangerousKeys(obj) {
-  return isPlainObject(obj) && Object.keys(obj).some((key) => key.startsWith("$") || key.includes("."));
-}
 
 function mapCreateErrorStatus(result) {
   switch (result.code) {

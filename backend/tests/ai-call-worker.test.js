@@ -240,7 +240,51 @@ test("Durable worker processes due calls truthfully, enforces consent/participan
     assert.equal(loggedErrors.some((line) => line.includes("TOP_SECRET_INSTRUCTION_MUST_NOT_LEAK")), false);
     assert.equal(errDoc.failureReason.includes("TOP_SECRET_INSTRUCTION_MUST_NOT_LEAK"), false);
 
-    // 5. Overlap guard, DB failure tolerance & graceful stop
+    // 5. Execution-time concurrent maxCallsPerDay serialization prevents overshooting quota
+    // Cancel earlier pending fixtures on this sender/recipient pair so pair cap (3) stays clear
+    await cancelScheduledAiCall({ callId: String(dueCallRes.scheduledCall._id), actorUserId: rishi._id });
+    await cancelScheduledAiCall({ callId: String(futureCallRes.scheduledCall._id), actorUserId: rishi._id });
+    await updateRecipientAiCallPreferences(alex._id, { aiCallsEnabled: true, maxCallsPerDay: 5 });
+    const raceCall1 = await createScheduledAiCall({
+      senderId: rishi._id,
+      recipientTag: `aw_${runId}`,
+      scheduledLocalDateTime: "2026-12-28T09:00:00",
+      timezone: "UTC",
+      instructions: "Concurrent worker race call 1.",
+      now: baseNow,
+    });
+    const raceCall2 = await createScheduledAiCall({
+      senderId: rishi._id,
+      recipientTag: `aw_${runId}`,
+      scheduledLocalDateTime: "2026-12-28T09:05:00",
+      timezone: "UTC",
+      instructions: "Concurrent worker race call 2.",
+      now: baseNow,
+    });
+    assert.equal(raceCall1.ok, true);
+    assert.equal(raceCall2.ok, true);
+    createdCallIds.push(raceCall1.scheduledCall._id, raceCall2.scheduledCall._id);
+
+    // Lower daily quota AFTER both calls were scheduled -> concurrent multi-lane worker must only prepare 1
+    await updateRecipientAiCallPreferences(alex._id, { maxCallsPerDay: 1 });
+    const multiLaneWorker = createAiCallWorker({
+      workerId: `worker_lanes_${runId}`,
+      pollIntervalMs: 5000,
+      maxConcurrent: 2,
+      filter: { _id: { $in: [raceCall1.scheduledCall._id, raceCall2.scheduledCall._id] } },
+      nowProvider: () => new Date("2026-12-28T09:10:00.000Z"),
+    });
+    const multiTick = await multiLaneWorker.runTick();
+    assert.equal(multiTick.processed, 2);
+
+    const [postRace1, postRace2] = await Promise.all([
+      ScheduledAiCall.findById(raceCall1.scheduledCall._id),
+      ScheduledAiCall.findById(raceCall2.scheduledCall._id),
+    ]);
+    const postRaceStatuses = [postRace1.status, postRace2.status].sort();
+    assert.deepEqual(postRaceStatuses, ["failed", "waiting_for_media_agent"]);
+
+    // 6. Overlap guard, DB failure tolerance & graceful stop
     const slowNow = new Date("2026-12-27T13:00:00.000Z");
     const dbFailureWorker = createAiCallWorker({
       workerId: `worker_dbfail_${runId}`,

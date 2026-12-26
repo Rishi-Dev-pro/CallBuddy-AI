@@ -1,6 +1,6 @@
 # CallBuddy — AI Calling Architecture Decisions
 
-> Records key architectural choices, rejected alternatives, tradeoffs, and open questions from Task 4.1.
+> Records key architectural choices, rejected alternatives, tradeoffs, and open questions across Tasks 4.1–4.2.
 
 ## AI-ADR-001: Explicit `CallBuddy AI` Sponsorship Identity Instead of Synthetic Human `User` Rows
 - **Decision:** Identify AI calls via reserved system agent metadata (`agentKey: "callbuddy_ai"`, `displayName: "CallBuddy AI"`) linked to `senderId` / `senderTagSnapshot` (`"CallBuddy AI on behalf of @rishi"`), using `@callbuddy` (already reserved in `backend/services/identity.js`), rather than inserting fake `User` documents for AI callers.
@@ -44,7 +44,7 @@
 
 ## AI-ADR-008: Truthful `waiting_for_media_agent` Worker Outcome Prior to Task 4.3
 - **Decision:** Until Task 4.3 ships the headless server WebRTC AI peer and Server TTS engine, the Task 4.2 worker validates participant eligibility, revalidates recipient consent (`failed` on revocation), and transitions prepared due records to `waiting_for_media_agent` (`outcome.resultStatus: "waiting_for_media_agent"`, lease cleared) instead of creating fake `CallSession` records or marking calls `completed`.
-- **Multi-Instance Limitation Note:** Per-user API rate limiters, `withScheduleLocks` creation mutexes, and `PresenceRegistry` remain in-memory to one Node process; cross-process execution safety relies on atomic MongoDB `findOneAndUpdate` leases (`claimDueScheduledAiCall`).
+- **Multi-Instance Limitation Note:** Per-user API rate limiters, `aiCallLocks.js` (`withScheduleLocks` creation + worker execution mutexes), and `PresenceRegistry` remain in-memory to one Node process; cross-process execution claiming relies on atomic MongoDB `findOneAndUpdate` leases (`claimDueScheduledAiCall`), and Task 4.3 multi-instance deployments should upgrade per-day quota enforcement to a MongoDB atomic daily slot counter or replica-set transaction.
 
 ## Open Questions Deferred to Tasks 4.3–4.4
 1. **Server TTS Engine Choice (`Task 4.3`):** Local CPU TTS (`piper` / `kokoro` ONNX, $0 API cost, ~300ms latency) vs hosted low-latency TTS API (Groq PlayAI / ElevenLabs / OpenAI TTS, requires cost review per Rule 11).

@@ -259,11 +259,20 @@ function getLocalDayKeyAndMinute(utcDate, timezone) {
 
 function sanitizeAiInstructionText(rawText = "") {
   if (typeof rawText !== "string") return "";
-  return rawText
-    .replace(
-      /<\/?\s*(system_instructions|caller_instructions|voice_room_context|recent_memory|current_speech|assistant|system|developer)(?:\s[^>]*)?>/gi,
-      " "
-    )
+  let stripped = rawText;
+  const tagPattern =
+    /<\/?\s*(system_instructions|caller_instructions|voice_room_context|recent_memory|current_speech|assistant|system|developer)(?:[\s/][^>]*)?>/gi;
+  for (let pass = 0; pass < 5; pass += 1) {
+    const next = stripped.replace(tagPattern, (match, _tag, offset, fullStr) => {
+      const lastOpen = fullStr.lastIndexOf("<", offset - 1);
+      const lastClose = fullStr.lastIndexOf(">", offset - 1);
+      // Inside a broken/nested tag like "<sys<system>tem>", collapse cleanly so the outer tag can strip on next pass
+      return lastOpen > lastClose ? "" : " ";
+    });
+    if (next === stripped) break;
+    stripped = next;
+  }
+  return stripped
     .replace(/\r\n/g, "\n")
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
@@ -328,18 +337,24 @@ function parseScheduledLocalDateTime({ date, time, scheduledLocalDateTime } = {}
   };
 }
 
-function validateAiAgentOptions({ mode = "scripted_reminder", category = "reminder", voiceId = "default" } = {}) {
-  const cleanMode = typeof mode === "string" ? mode.trim().toLowerCase() : "scripted_reminder";
+function validateAiAgentOptions({ mode, category, voiceId } = {}) {
+  const cleanMode = mode === undefined ? "scripted_reminder" : typeof mode === "string" ? mode.trim().toLowerCase() : "";
   if (!AI_CALL_MODES.includes(cleanMode)) {
     return { valid: false, code: "INVALID_AI_MODE", error: "Unsupported AI call mode." };
   }
 
-  const cleanCategory = typeof category === "string" ? category.trim().toLowerCase() : "reminder";
+  const cleanCategory =
+    category === undefined ? "reminder" : typeof category === "string" ? category.trim().toLowerCase() : "";
   if (!AI_CALL_CATEGORIES.includes(cleanCategory)) {
     return { valid: false, code: "INVALID_CATEGORY", error: "Unsupported AI call category." };
   }
 
-  const cleanVoiceId = typeof voiceId === "string" && voiceId.trim() ? voiceId.trim().toLowerCase() : "default";
+  const cleanVoiceId =
+    voiceId === undefined || voiceId === ""
+      ? "default"
+      : typeof voiceId === "string"
+        ? voiceId.trim().toLowerCase()
+        : "";
   if (!/^[a-z0-9_-]{1,32}$/.test(cleanVoiceId)) {
     return { valid: false, code: "INVALID_VOICE_ID", error: "Invalid AI voice identifier." };
   }
@@ -372,6 +387,7 @@ module.exports = {
   INSTRUCTION_MIN_LENGTH,
   INSTRUCTION_MAX_LENGTH,
   RAW_INSTRUCTION_MAX_LENGTH,
+  CONTROL_CHARS_REGEX,
   isLegalScheduledTransition,
   canonicalizeIanaTimezone,
   isValidIanaTimezone,

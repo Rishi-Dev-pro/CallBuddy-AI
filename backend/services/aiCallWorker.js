@@ -6,8 +6,8 @@ const {
   failExhaustedStaleScheduledCalls,
   revalidateConsentForExecution,
   transitionScheduledAiCall,
-  validateObjectId,
 } = require("./aiCallScheduler");
+const { validateObjectId, withScheduleLocks } = require("./aiCallLocks");
 
 const DEFAULT_WORKER_POLL_MS = 5_000;
 const MIN_WORKER_POLL_MS = 500;
@@ -35,12 +35,152 @@ async function runWithConcurrency(items, maxConcurrent, handler) {
     while (cursor < items.length) {
       const idx = cursor;
       cursor += 1;
-      results[idx] = await handler(items[idx], idx);
+      try {
+        results[idx] = await handler(items[idx], idx);
+      } catch (err) {
+        results[idx] = {
+          id: String(items[idx]?._id || ""),
+          outcome: "lane_error",
+          error: err?.message || "Unexpected lane error",
+        };
+      }
     }
   }
 
-  await Promise.all(Array.from({ length: workerCount }, () => runLane()));
+  await Promise.allSettled(Array.from({ length: workerCount }, () => runLane()));
   return results;
+}
+
+async function verifyParticipantsExist(doc, workerId, now) {
+  const users = await User.find({ _id: { $in: [doc.senderId, doc.recipientId] } })
+    .select("_id tag")
+    .lean();
+  const userIds = new Set(users.map((u) => String(u._id)));
+
+  if (userIds.has(String(doc.senderId)) && userIds.has(String(doc.recipientId))) {
+    return { valid: true };
+  }
+
+  const missingRes = await transitionScheduledAiCall({
+    callId: String(doc._id),
+    fromStatus: "queued",
+    toStatus: "failed",
+    leaseOwner: workerId,
+    patch: {
+      failureCode: "PARTICIPANT_NOT_FOUND",
+      failureReason: "Sender or recipient account no longer exists.",
+      outcome: {
+        summary: "Cancelled automatically because sender or recipient account was removed.",
+        resultStatus: "failed",
+        durationSeconds: 0,
+      },
+    },
+    now,
+  });
+
+  return {
+    valid: false,
+    result: {
+      ok: false,
+      outcome: missingRes.ok ? "failed" : "lease_lost",
+      code: "PARTICIPANT_NOT_FOUND",
+      scheduledCall: missingRes.scheduledCall || doc,
+    },
+  };
+}
+
+async function handleWorkerExecutionError({
+  docId,
+  workerId,
+  retryBackoffMs,
+  now,
+  error,
+  logger,
+}) {
+  logger?.error?.(
+    `AI call worker error on call ${String(docId)}:`,
+    error?.message || "Unexpected error"
+  );
+
+  try {
+    const fresh = await ScheduledAiCall.findById(docId).lean();
+    if (!fresh) {
+      return { ok: false, outcome: "failed", reason: "Call record missing after error." };
+    }
+
+    if (fresh.status === "queued") {
+      if ((fresh.attemptCount || 0) < (fresh.maxAttempts || 3)) {
+        const nextRetryAt = new Date(now.getTime() + retryBackoffMs);
+        const retryRes = await transitionScheduledAiCall({
+          callId: String(docId),
+          fromStatus: "queued",
+          toStatus: "scheduled",
+          leaseOwner: workerId,
+          patch: {
+            nextRetryAt,
+            failureCode: "WORKER_RETRY_SCHEDULED",
+            failureReason: "Transient worker error; retry scheduled.",
+          },
+          now,
+        });
+        return {
+          ok: false,
+          outcome: retryRes.ok ? "retry_scheduled" : "lease_lost",
+        };
+      }
+
+      const exhaustRes = await transitionScheduledAiCall({
+        callId: String(docId),
+        fromStatus: "queued",
+        toStatus: "failed",
+        leaseOwner: workerId,
+        patch: {
+          failureCode: "WORKER_EXECUTION_FAILED",
+          failureReason: "Scheduled AI call exceeded retry attempts after worker error.",
+          outcome: {
+            summary: "Worker execution failed after maximum retries.",
+            resultStatus: "failed",
+            durationSeconds: 0,
+          },
+        },
+        now,
+      });
+      return {
+        ok: false,
+        outcome: exhaustRes.ok ? "failed" : "lease_lost",
+      };
+    }
+
+    if (fresh.status === "initiating") {
+      const failInitRes = await transitionScheduledAiCall({
+        callId: String(docId),
+        fromStatus: "initiating",
+        toStatus: "failed",
+        leaseOwner: workerId,
+        patch: {
+          failureCode: "AI_INITIATION_FAILED",
+          failureReason: "AI media initiation encountered an error.",
+          outcome: {
+            summary: "Call initiation failed safely without completing.",
+            resultStatus: "failed",
+            durationSeconds: 0,
+          },
+        },
+        now,
+      });
+      return {
+        ok: false,
+        outcome: failInitRes.ok ? "failed" : "lease_lost",
+      };
+    }
+  } catch (recoveryError) {
+    logger?.error?.(
+      `AI call worker error recovery failed on call ${String(docId)}:`,
+      recoveryError?.message || "Unexpected recovery error"
+    );
+  }
+
+  return { ok: false, outcome: "failed" };
 }
 
 /**
@@ -59,7 +199,8 @@ async function processScheduledAiCall(scheduledCallId, workerContext = {}) {
   if (!cleanId) {
     return { ok: false, outcome: "not_found", reason: "Invalid scheduledCallId." };
   }
-  if (!workerId || typeof workerId !== "string" || !workerId.trim()) {
+  const cleanWorkerId = typeof workerId === "string" ? workerId.trim() : "";
+  if (!cleanWorkerId) {
     return { ok: false, outcome: "invalid_worker", reason: "workerId is required." };
   }
 
@@ -72,7 +213,7 @@ async function processScheduledAiCall(scheduledCallId, workerContext = {}) {
   }
   if (
     doc.status !== "queued" ||
-    doc.leaseOwner !== workerId.trim() ||
+    doc.leaseOwner !== cleanWorkerId ||
     !doc.leaseExpiresAt ||
     doc.leaseExpiresAt.getTime() <= now.getTime()
   ) {
@@ -80,195 +221,126 @@ async function processScheduledAiCall(scheduledCallId, workerContext = {}) {
   }
 
   try {
-    // Revalidate that both sender and recipient still exist and remain valid accounts
-    const users = await User.find({ _id: { $in: [doc.senderId, doc.recipientId] } })
-      .select("_id tag")
-      .lean();
-    const userIds = new Set(users.map((u) => String(u._id)));
-
-    if (!userIds.has(String(doc.senderId)) || !userIds.has(String(doc.recipientId))) {
-      const missingRes = await transitionScheduledAiCall({
-        callId: String(doc._id),
-        fromStatus: "queued",
-        toStatus: "failed",
-        leaseOwner: workerId.trim(),
-        patch: {
-          failureCode: "PARTICIPANT_NOT_FOUND",
-          failureReason: "Sender or recipient account no longer exists.",
-          outcome: {
-            summary: "Cancelled automatically because sender or recipient account was removed.",
-            resultStatus: "failed",
-            durationSeconds: 0,
-          },
-        },
-        now,
-      });
-      return {
-        ok: false,
-        outcome: "failed",
-        code: "PARTICIPANT_NOT_FOUND",
-        scheduledCall: missingRes.scheduledCall || doc,
-      };
+    const participants = await verifyParticipantsExist(doc, cleanWorkerId, now);
+    if (!participants.valid) {
+      return participants.result;
     }
 
-    // Revalidate recipient consent at execution time (opt-in, blocklist, allowlist, quiet hours, daily quota)
-    const consentCheck = await revalidateConsentForExecution(doc, { now });
-    if (!consentCheck.allowed) {
-      const deniedRes = await transitionScheduledAiCall({
-        callId: String(doc._id),
-        fromStatus: "queued",
-        toStatus: "failed",
-        leaseOwner: workerId.trim(),
-        patch: {
-          failureCode: consentCheck.code,
-          failureReason: consentCheck.error,
-          outcome: {
-            summary: `Skipped execution: ${consentCheck.error}`,
-            resultStatus: "skipped_due_to_consent",
-            durationSeconds: 0,
-          },
-        },
-        now,
-      });
-      return {
-        ok: false,
-        outcome: "skipped_due_to_consent",
-        code: consentCheck.code,
-        scheduledCall: deniedRes.scheduledCall || doc,
-      };
-    }
-
-    // Task 4.2 honest boundary: no headless AI media peer exists until Task 4.3
-    const mediaReady = Boolean(
-      aiMediaExecutor &&
-        typeof aiMediaExecutor.isAvailable === "function" &&
-        aiMediaExecutor.isAvailable()
-    );
-
-    if (!mediaReady) {
-      const waitRes = await transitionScheduledAiCall({
-        callId: String(doc._id),
-        fromStatus: "queued",
-        toStatus: "waiting_for_media_agent",
-        leaseOwner: workerId.trim(),
-        patch: {
-          failureCode: "AI_MEDIA_AGENT_UNAVAILABLE",
-          failureReason:
-            "Consent verified and scheduled call prepared; awaiting Task 4.3 AI media worker.",
-          outcome: {
-            summary: "Prepared and consent-verified; waiting for Task 4.3 AI media worker.",
-            resultStatus: "waiting_for_media_agent",
-            durationSeconds: 0,
-          },
-        },
-        now,
-      });
-      return {
-        ok: Boolean(waitRes.ok),
-        outcome: "waiting_for_media_agent",
-        scheduledCall: waitRes.scheduledCall || doc,
-      };
-    }
-
-    // Prevent duplicate CallSession initiation if one already exists on this doc
-    if (doc.callSessionId) {
-      return {
-        ok: false,
-        outcome: "already_initiated",
-        scheduledCall: doc,
-      };
-    }
-
-    const initTransition = await transitionScheduledAiCall({
-      callId: String(doc._id),
-      fromStatus: "queued",
-      toStatus: "initiating",
-      leaseOwner: workerId.trim(),
-      now,
-    });
-    if (!initTransition.ok) {
-      return { ok: false, outcome: "lease_lost", scheduledCall: doc };
-    }
-
-    const execResult = await aiMediaExecutor.initiateScheduledCall(initTransition.scheduledCall, {
-      workerId: workerId.trim(),
-      now,
-    });
-
-    return {
-      ok: true,
-      outcome: execResult?.outcome || "prepared",
-      scheduledCall: execResult?.scheduledCall || initTransition.scheduledCall,
-    };
-  } catch (error) {
-    logger?.error?.(
-      `AI call worker error on call ${String(doc._id)}:`,
-      error?.message || "Unexpected error"
-    );
-
-    // Inspect fresh status to see whether failure happened before initiating or during initiating
-    const fresh = await ScheduledAiCall.findById(doc._id).lean();
-    if (!fresh) {
-      return { ok: false, outcome: "failed", reason: "Call record missing after error." };
-    }
-
-    if (fresh.status === "queued") {
-      if ((fresh.attemptCount || 0) < (fresh.maxAttempts || 3)) {
-        const nextRetryAt = new Date(now.getTime() + retryBackoffMs);
-        await transitionScheduledAiCall({
+    // Serialize execution-time daily quota checks & status transitions per recipient
+    return await withScheduleLocks([`recipient:${doc.recipientId}`], async () => {
+      const consentCheck = await revalidateConsentForExecution(doc, { now });
+      if (!consentCheck.allowed) {
+        const deniedRes = await transitionScheduledAiCall({
           callId: String(doc._id),
           fromStatus: "queued",
-          toStatus: "scheduled",
-          leaseOwner: workerId.trim(),
+          toStatus: "failed",
+          leaseOwner: cleanWorkerId,
           patch: {
-            nextRetryAt,
-            failureCode: "WORKER_RETRY_SCHEDULED",
-            failureReason: "Transient worker error; retry scheduled.",
+            failureCode: consentCheck.code,
+            failureReason: consentCheck.error,
+            outcome: {
+              summary: `Skipped execution: ${consentCheck.error}`,
+              resultStatus: "skipped_due_to_consent",
+              durationSeconds: 0,
+            },
           },
           now,
         });
-        return { ok: false, outcome: "retry_scheduled" };
+        return {
+          ok: false,
+          outcome: deniedRes.ok ? "skipped_due_to_consent" : "lease_lost",
+          code: consentCheck.code,
+          scheduledCall: deniedRes.scheduledCall || doc,
+        };
       }
 
-      await transitionScheduledAiCall({
+      // Task 4.2 honest boundary: no headless AI media peer exists until Task 4.3
+      const mediaReady = Boolean(
+        aiMediaExecutor &&
+          typeof aiMediaExecutor.isAvailable === "function" &&
+          aiMediaExecutor.isAvailable()
+      );
+
+      if (!mediaReady) {
+        const waitRes = await transitionScheduledAiCall({
+          callId: String(doc._id),
+          fromStatus: "queued",
+          toStatus: "waiting_for_media_agent",
+          leaseOwner: cleanWorkerId,
+          patch: {
+            failureCode: "AI_MEDIA_AGENT_UNAVAILABLE",
+            failureReason:
+              "Consent verified and scheduled call prepared; awaiting Task 4.3 AI media worker.",
+            outcome: {
+              summary: "Prepared and consent-verified; waiting for Task 4.3 AI media worker.",
+              resultStatus: "waiting_for_media_agent",
+              durationSeconds: 0,
+            },
+          },
+          now,
+        });
+        return {
+          ok: Boolean(waitRes.ok),
+          outcome: waitRes.ok ? "waiting_for_media_agent" : "lease_lost",
+          scheduledCall: waitRes.scheduledCall || doc,
+        };
+      }
+
+      if (doc.callSessionId) {
+        const dupRes = await transitionScheduledAiCall({
+          callId: String(doc._id),
+          fromStatus: "queued",
+          toStatus: "failed",
+          leaseOwner: cleanWorkerId,
+          patch: {
+            failureCode: "DUPLICATE_SESSION_GUARD",
+            failureReason: "CallSession already attached to this scheduled record.",
+            outcome: {
+              summary: "Aborted duplicate initiation.",
+              resultStatus: "failed",
+              durationSeconds: 0,
+            },
+          },
+          now,
+        });
+        return {
+          ok: false,
+          outcome: dupRes.ok ? "already_initiated" : "lease_lost",
+          scheduledCall: doc,
+        };
+      }
+
+      const initTransition = await transitionScheduledAiCall({
         callId: String(doc._id),
         fromStatus: "queued",
-        toStatus: "failed",
-        leaseOwner: workerId.trim(),
-        patch: {
-          failureCode: "WORKER_EXECUTION_FAILED",
-          failureReason: "Scheduled AI call exceeded retry attempts after worker error.",
-          outcome: {
-            summary: "Worker execution failed after maximum retries.",
-            resultStatus: "failed",
-            durationSeconds: 0,
-          },
-        },
+        toStatus: "initiating",
+        leaseOwner: cleanWorkerId,
         now,
       });
-      return { ok: false, outcome: "failed" };
-    }
+      if (!initTransition.ok) {
+        return { ok: false, outcome: "lease_lost", scheduledCall: doc };
+      }
 
-    if (fresh.status === "initiating") {
-      await transitionScheduledAiCall({
-        callId: String(doc._id),
-        fromStatus: "initiating",
-        toStatus: "failed",
-        leaseOwner: workerId.trim(),
-        patch: {
-          failureCode: "AI_INITIATION_FAILED",
-          failureReason: "AI media initiation encountered an error.",
-          outcome: {
-            summary: "Call initiation failed safely without completing.",
-            resultStatus: "failed",
-            durationSeconds: 0,
-          },
-        },
-        now,
-      });
-    }
+      const execResult = await aiMediaExecutor.initiateScheduledCall(
+        initTransition.scheduledCall,
+        { workerId: cleanWorkerId, now }
+      );
 
-    return { ok: false, outcome: "failed" };
+      return {
+        ok: true,
+        outcome: execResult?.outcome || "prepared",
+        scheduledCall: execResult?.scheduledCall || initTransition.scheduledCall,
+      };
+    });
+  } catch (error) {
+    return handleWorkerExecutionError({
+      docId: doc._id,
+      workerId: cleanWorkerId,
+      retryBackoffMs,
+      now,
+      error,
+      logger,
+    });
   }
 }
 
@@ -285,7 +357,10 @@ function createAiCallWorker({
   logger = console,
 } = {}) {
   const effectivePollMs = resolveWorkerPollIntervalMs(pollIntervalMs);
-  const safeBatchLimit = Math.min(Math.max(1, Number.isInteger(batchLimit) ? batchLimit : DEFAULT_BATCH_LIMIT), 50);
+  const safeBatchLimit = Math.min(
+    Math.max(1, Number.isInteger(batchLimit) ? batchLimit : DEFAULT_BATCH_LIMIT),
+    50
+  );
   const safeConcurrency = Math.min(
     Math.max(1, Number.isInteger(maxConcurrent) ? maxConcurrent : DEFAULT_MAX_CONCURRENT),
     10
@@ -296,6 +371,30 @@ function createAiCallWorker({
   let started = false;
   let isTickRunning = false;
   let activeTickPromise = null;
+
+  async function releaseUnstartedLease(doc) {
+    try {
+      await ScheduledAiCall.findOneAndUpdate(
+        {
+          _id: doc._id,
+          status: "queued",
+          leaseOwner: workerId,
+        },
+        {
+          $set: {
+            status: "scheduled",
+            leaseOwner: "",
+            leaseExpiresAt: null,
+          },
+          $inc: {
+            attemptCount: -1,
+          },
+        }
+      );
+    } catch {
+      // Lease expires naturally if release fails during shutdown
+    }
+  }
 
   async function runTick() {
     if (stopped || isTickRunning) {
@@ -326,6 +425,7 @@ function createAiCallWorker({
 
         const outcomes = await runWithConcurrency(claimed, safeConcurrency, async (doc) => {
           if (stopped) {
+            await releaseUnstartedLease(doc);
             return { ok: false, outcome: "stopped_before_processing", id: String(doc._id) };
           }
           const result = await processScheduledAiCall(doc._id, {
@@ -341,7 +441,12 @@ function createAiCallWorker({
         return { skipped: false, processed: outcomes.length, outcomes };
       } catch (error) {
         logger?.error?.("Scheduled AI worker tick failed:", error?.message || "Database error");
-        return { skipped: false, processed: 0, outcomes: [], error: error?.message || "Tick failed" };
+        return {
+          skipped: false,
+          processed: 0,
+          outcomes: [],
+          error: error?.message || "Tick failed",
+        };
       } finally {
         isTickRunning = false;
         activeTickPromise = null;
@@ -377,7 +482,7 @@ function createAiCallWorker({
       try {
         await activeTickPromise;
       } catch {
-        // Already caught in runTick
+        // Already handled in runTick
       }
     }
     started = false;

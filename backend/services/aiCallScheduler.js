@@ -1,27 +1,40 @@
-const mongoose = require("mongoose");
 const User = require("../models/User");
 const ScheduledAiCall = require("../models/ScheduledAiCall");
 const AiCallPreferences = require("../models/AiCallPreferences");
 const { formatPublicTag, isDuplicateKeyError, validateTag } = require("./identity");
 const {
-  AI_CALL_CATEGORIES,
-  AI_PERMISSION_MODES,
+  CONTROL_CHARS_REGEX,
   PENDING_SCHEDULED_AI_STATUSES,
   SCHEDULED_AI_CALL_STATUSES,
-  canonicalizeIanaTimezone,
-  getLocalDayKeyAndMinute,
   isLegalScheduledTransition,
   parseScheduledLocalDateTime,
   validateAiAgentOptions,
   validateScheduledAiInstructions,
   zonedLocalDateTimeToUtc,
 } = require("./aiCallValidation");
+const {
+  isWithinQuietHours,
+  checkRecipientConsent,
+  getRecipientUtcDayBounds,
+} = require("./aiCallConsent");
+const {
+  isPlainObject,
+  hasDangerousKeys,
+  validateObjectId,
+  withScheduleLocks,
+} = require("./aiCallLocks");
+const {
+  DEFAULT_MAX_CALLS_PER_DAY,
+  MAX_PREFERENCE_LIST_LENGTH,
+  getSafeAiCallPreferences,
+  migrateLegacyDefaultAiPreferences,
+  getRecipientAiCallPreferences,
+  updateRecipientAiCallPreferences,
+} = require("./aiCallPreferences");
 
 const DEFAULT_LEASE_DURATION_MS = 60_000;
 const MAX_PENDING_CALLS_PER_SENDER = 20;
 const MAX_PENDING_CALLS_PER_PAIR = 3;
-const DEFAULT_MAX_CALLS_PER_DAY = 3;
-const MAX_PREFERENCE_LIST_LENGTH = 100;
 const RECIPIENT_VISIBLE_STATUSES = new Set([
   "waiting_for_media_agent",
   "initiating",
@@ -30,18 +43,6 @@ const RECIPIENT_VISIBLE_STATUSES = new Set([
   "completed",
   "missed",
   "rejected",
-]);
-const ALLOWED_PREFERENCE_PATCH_KEYS = new Set([
-  "aiCallsEnabled",
-  "permissionMode",
-  "timezone",
-  "allowedSenderIds",
-  "allowedSenderTags",
-  "blockedSenderIds",
-  "blockedSenderTags",
-  "allowedCategories",
-  "maxCallsPerDay",
-  "quietHours",
 ]);
 const ALLOWED_TRANSITION_PATCH_KEYS = new Set([
   "failureCode",
@@ -52,116 +53,6 @@ const ALLOWED_TRANSITION_PATCH_KEYS = new Set([
   "cancelledAt",
   "cancelledBy",
 ]);
-
-const scheduleMutexQueues = new Map();
-
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function hasDangerousKeys(obj) {
-  if (!isPlainObject(obj)) return false;
-  return Object.keys(obj).some((k) => k.startsWith("$") || k.includes("."));
-}
-
-function validateObjectId(rawId) {
-  if (rawId instanceof mongoose.Types.ObjectId) {
-    return rawId.toString();
-  }
-  if (typeof rawId !== "string") return null;
-  const str = rawId.trim();
-  return /^[a-f0-9]{24}$/i.test(str) && mongoose.Types.ObjectId.isValid(str) ? str : null;
-}
-
-async function withScheduleLocks(keys, fn) {
-  const uniqueKeys = [...new Set(keys.filter(Boolean))].sort();
-  if (uniqueKeys.length === 0) {
-    return fn();
-  }
-
-  let releaseCurrent;
-  const currentGate = new Promise((resolve) => {
-    releaseCurrent = resolve;
-  });
-
-  const previousChains = [];
-  const tails = [];
-  for (const key of uniqueKeys) {
-    const prev = scheduleMutexQueues.get(key) || Promise.resolve();
-    previousChains.push(prev);
-    const tail = prev.then(() => currentGate);
-    tails.push(tail);
-    scheduleMutexQueues.set(key, tail);
-  }
-
-  await Promise.all(previousChains);
-  try {
-    return await fn();
-  } finally {
-    releaseCurrent();
-    for (let i = 0; i < uniqueKeys.length; i += 1) {
-      const key = uniqueKeys[i];
-      if (scheduleMutexQueues.get(key) === tails[i]) {
-        scheduleMutexQueues.delete(key);
-      }
-    }
-  }
-}
-
-function getSafeAiCallPreferences(prefDoc, fallbackUserId = null, hydratedUsersById = null) {
-  const userId = prefDoc?.userId ? String(prefDoc.userId) : fallbackUserId ? String(fallbackUserId) : null;
-  const allowedIds = Array.isArray(prefDoc?.allowedSenderIds)
-    ? prefDoc.allowedSenderIds.map((id) => String(id))
-    : [];
-  const blockedIds = Array.isArray(prefDoc?.blockedSenderIds)
-    ? prefDoc.blockedSenderIds.map((id) => String(id))
-    : [];
-  const canonicalTz = prefDoc?.timezone || prefDoc?.quietHours?.timezone || "UTC";
-
-  const mapUserProfile = (id) => {
-    const profile = hydratedUsersById?.get(id);
-    return {
-      id,
-      tag: profile?.tag || null,
-      displayTag: profile?.tag ? formatPublicTag(profile.tag) : null,
-      name: profile?.name || null,
-    };
-  };
-
-  return {
-    userId,
-    // Explicit opt-in required: unconfigured users and legacy docs default to false
-    aiCallsEnabled: Boolean(prefDoc && prefDoc.aiCallsEnabled === true),
-    policyVersion: Number.isInteger(prefDoc?.policyVersion) ? prefDoc.policyVersion : 2,
-    optInConfirmedAt: prefDoc?.optInConfirmedAt ? new Date(prefDoc.optInConfirmedAt).toISOString() : null,
-    timezone: canonicalTz,
-    permissionMode: prefDoc?.permissionMode || "anyone",
-    allowedSenderIds: allowedIds,
-    blockedSenderIds: blockedIds,
-    ...(hydratedUsersById
-      ? {
-          allowedSenders: allowedIds.map(mapUserProfile),
-          blockedSenders: blockedIds.map(mapUserProfile),
-        }
-      : {}),
-    allowedCategories: Array.isArray(prefDoc?.allowedCategories)
-      ? [...prefDoc.allowedCategories]
-      : [...AI_CALL_CATEGORIES],
-    maxCallsPerDay: Number.isFinite(prefDoc?.maxCallsPerDay)
-      ? prefDoc.maxCallsPerDay
-      : DEFAULT_MAX_CALLS_PER_DAY,
-    quietHours: {
-      enabled: Boolean(prefDoc?.quietHours?.enabled),
-      startMinute: Number.isFinite(prefDoc?.quietHours?.startMinute)
-        ? prefDoc.quietHours.startMinute
-        : 1320,
-      endMinute: Number.isFinite(prefDoc?.quietHours?.endMinute)
-        ? prefDoc.quietHours.endMinute
-        : 420,
-      timezone: prefDoc?.quietHours?.timezone || canonicalTz,
-    },
-  };
-}
 
 function getSafeScheduledAiCall(doc, { viewerRole = "recipient" } = {}) {
   const senderId = doc.senderId ? String(doc.senderId) : null;
@@ -211,139 +102,12 @@ function getSafeScheduledAiCall(doc, { viewerRole = "recipient" } = {}) {
     updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null,
   };
 
-  // Preserve sender instruction privacy from unauthorized recipients prior to delivery
+  // Preserve sender instruction privacy from recipients and callers by default (fail-closed)
   if (viewerRole === "sender" || viewerRole === "worker") {
     base.instructions = doc.instructions;
   }
 
   return base;
-}
-
-function isWithinQuietHours(utcDate, quietHours) {
-  if (!quietHours?.enabled) return false;
-  const start = Number(quietHours.startMinute);
-  const end = Number(quietHours.endMinute);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start === end) {
-    return false;
-  }
-  const { minuteOfDay } = getLocalDayKeyAndMinute(utcDate, quietHours.timezone || "UTC");
-  if (start < end) {
-    return minuteOfDay >= start && minuteOfDay < end;
-  }
-  // Overnight quiet window (e.g. 22:00 -> 07:00)
-  return minuteOfDay >= start || minuteOfDay < end;
-}
-
-function checkRecipientConsent({
-  preferences,
-  senderId,
-  recipientId,
-  category = "reminder",
-  scheduledAtUtc = new Date(),
-  recipientDailyCount = 0,
-}) {
-  if (String(senderId) === String(recipientId)) {
-    return { allowed: false, code: "SELF_CALL", error: "You cannot schedule an AI call to yourself." };
-  }
-
-  const normalizedPrefs = getSafeAiCallPreferences(preferences, recipientId);
-  const senderStr = String(senderId);
-
-  if (!normalizedPrefs.aiCallsEnabled || normalizedPrefs.permissionMode === "disabled") {
-    return {
-      allowed: false,
-      code: "AI_CALLS_DISABLED",
-      error: "This recipient has not enabled scheduled AI calls.",
-    };
-  }
-
-  if (normalizedPrefs.blockedSenderIds.includes(senderStr)) {
-    return {
-      allowed: false,
-      code: "RECIPIENT_BLOCKED_SENDER",
-      error: "This recipient is not accepting AI calls from your account.",
-    };
-  }
-
-  if (
-    normalizedPrefs.permissionMode === "allowlist" &&
-    !normalizedPrefs.allowedSenderIds.includes(senderStr)
-  ) {
-    return {
-      allowed: false,
-      code: "RECIPIENT_NOT_ALLOWLISTED",
-      error: "This recipient accepts scheduled AI calls only from approved accounts.",
-    };
-  }
-
-  if (
-    Array.isArray(normalizedPrefs.allowedCategories) &&
-    !normalizedPrefs.allowedCategories.includes(category)
-  ) {
-    return {
-      allowed: false,
-      code: "CATEGORY_NOT_ALLOWED",
-      error: `This recipient does not accept '${category}' AI calls.`,
-    };
-  }
-
-  if (isWithinQuietHours(scheduledAtUtc, normalizedPrefs.quietHours)) {
-    return {
-      allowed: false,
-      code: "RECIPIENT_QUIET_HOURS",
-      error: "The requested time falls within the recipient's AI call quiet hours.",
-    };
-  }
-
-  if (recipientDailyCount >= normalizedPrefs.maxCallsPerDay) {
-    return {
-      allowed: false,
-      code: "RECIPIENT_DAILY_LIMIT",
-      error: "This recipient has reached their daily AI call limit for that date.",
-    };
-  }
-
-  return { allowed: true };
-}
-
-function resolveLocalMidnightUtc(dateKey, timezone, fallbackUtc) {
-  for (const time of ["00:00", "01:00", "00:30"]) {
-    const res = zonedLocalDateTimeToUtc({
-      date: dateKey,
-      time,
-      timezone,
-      now: new Date(0),
-      minLeadMs: -Number.MAX_SAFE_INTEGER,
-      maxHorizonDays: 99999,
-    });
-    if (res.valid) {
-      return res.value.scheduledAtUtc;
-    }
-  }
-  return fallbackUtc;
-}
-
-function getRecipientUtcDayBounds(utcDate, recipientTimezone = "UTC") {
-  const { dayKey, timezone } = getLocalDayKeyAndMinute(utcDate, recipientTimezone);
-  const [y, m, d] = dayKey.split("-").map(Number);
-  const nextDateObj = new Date(Date.UTC(y, m - 1, d + 1));
-  const pad = (n) => String(n).padStart(2, "0");
-  const nextDayKey = `${nextDateObj.getUTCFullYear()}-${pad(nextDateObj.getUTCMonth() + 1)}-${pad(
-    nextDateObj.getUTCDate()
-  )}`;
-
-  const startUtc = resolveLocalMidnightUtc(
-    dayKey,
-    timezone,
-    new Date(utcDate.getTime() - 43_200_000)
-  );
-  const endUtc = resolveLocalMidnightUtc(
-    nextDayKey,
-    timezone,
-    new Date(utcDate.getTime() + 43_200_000)
-  );
-
-  return { startUtc, endUtc };
 }
 
 async function createScheduledAiCall({
@@ -354,9 +118,9 @@ async function createScheduledAiCall({
   scheduledLocalDateTime,
   timezone,
   instructions,
-  mode = "scripted_reminder",
-  category = "reminder",
-  voiceId = "default",
+  mode,
+  category,
+  voiceId,
   idempotencyKey,
   now = new Date(),
   minLeadMs,
@@ -550,6 +314,8 @@ async function claimDueScheduledAiCall({
   }
 
   const leaseUntil = new Date(now.getTime() + leaseDurationMs);
+  const scopeClause =
+    isPlainObject(extraFilter) && !hasDangerousKeys(extraFilter) ? [extraFilter] : [];
 
   const filter = {
     $and: [
@@ -572,7 +338,7 @@ async function claimDueScheduledAiCall({
           },
         ],
       },
-      ...(extraFilter && typeof extraFilter === "object" && !Array.isArray(extraFilter) ? [extraFilter] : []),
+      ...scopeClause,
     ],
   };
 
@@ -618,7 +384,7 @@ async function claimDueScheduledAiCalls({
  */
 async function failExhaustedStaleScheduledCalls({ now = new Date(), filter: extraFilter = null } = {}) {
   const scopeClause =
-    extraFilter && typeof extraFilter === "object" && !Array.isArray(extraFilter) ? [extraFilter] : [];
+    isPlainObject(extraFilter) && !hasDangerousKeys(extraFilter) ? [extraFilter] : [];
 
   const [exhaustedRetriesRes, staleInitiatingRes] = await Promise.all([
     ScheduledAiCall.updateMany(
@@ -626,10 +392,7 @@ async function failExhaustedStaleScheduledCalls({ now = new Date(), filter: extr
         $and: [
           {
             $or: [
-              {
-                status: "queued",
-                leaseExpiresAt: { $lte: now },
-              },
+              { status: "queued", leaseExpiresAt: { $lte: now } },
               {
                 status: "scheduled",
                 scheduledAtUtc: { $lte: now },
@@ -753,7 +516,7 @@ async function transitionScheduledAiCall({
   };
 
   const safePatch = {};
-  if (patch && typeof patch === "object" && !Array.isArray(patch)) {
+  if (isPlainObject(patch)) {
     for (const [key, value] of Object.entries(patch)) {
       if (ALLOWED_TRANSITION_PATCH_KEYS.has(key) && value !== undefined) {
         safePatch[key] = value;
@@ -832,6 +595,12 @@ async function cancelScheduledAiCall({
     };
   }
 
+  const sanitizeReason = String(reason || "Cancelled")
+    .replace(new RegExp(CONTROL_CHARS_REGEX.source, "g"), " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+
   const cancelled = await ScheduledAiCall.findOneAndUpdate(
     {
       _id: callId,
@@ -846,7 +615,7 @@ async function cancelScheduledAiCall({
         cancelledAt: now,
         cancelledBy: actorUserId,
         failureCode: "CANCELLED_BY_SENDER",
-        failureReason: String(reason || "Cancelled").slice(0, 200),
+        failureReason: sanitizeReason || "Cancelled",
         "outcome.resultStatus": "cancelled",
       },
     },
@@ -862,332 +631,6 @@ async function cancelScheduledAiCall({
   }
 
   return { ok: true, scheduledCall: cancelled };
-}
-
-async function migrateLegacyDefaultAiPreferences() {
-  return AiCallPreferences.updateMany(
-    { policyVersion: { $exists: false } },
-    {
-      $set: {
-        aiCallsEnabled: false,
-        policyVersion: 2,
-        optInConfirmedAt: null,
-      },
-    }
-  );
-}
-
-async function hydratePreferenceProfiles(prefDoc) {
-  const ids = [
-    ...(Array.isArray(prefDoc?.allowedSenderIds) ? prefDoc.allowedSenderIds : []),
-    ...(Array.isArray(prefDoc?.blockedSenderIds) ? prefDoc.blockedSenderIds : []),
-  ]
-    .map((id) => String(id))
-    .filter((id) => /^[a-f0-9]{24}$/i.test(id));
-
-  const uniqueIds = [...new Set(ids)];
-  const usersById = new Map();
-  if (uniqueIds.length > 0) {
-    const users = await User.find({ _id: { $in: uniqueIds } })
-      .select("_id name tag")
-      .lean();
-    for (const u of users) {
-      usersById.set(String(u._id), u);
-    }
-  }
-  return usersById;
-}
-
-async function getRecipientAiCallPreferences(userId) {
-  const cleanUserId = validateObjectId(userId);
-  if (!cleanUserId) {
-    return { ok: false, statusCode: 401, code: "UNAUTHENTICATED", error: "Authenticated user required." };
-  }
-
-  const prefDoc = await AiCallPreferences.findOne({ userId: cleanUserId }).lean();
-  const usersById = await hydratePreferenceProfiles(prefDoc);
-  return {
-    ok: true,
-    preferences: getSafeAiCallPreferences(prefDoc, cleanUserId, usersById),
-  };
-}
-
-function parseMinuteOrTimeString(val) {
-  if (Number.isInteger(val) && val >= 0 && val <= 1439) {
-    return val;
-  }
-  if (typeof val === "string") {
-    const match = val.trim().match(/^(\d{2}):(\d{2})$/);
-    if (match) {
-      const hh = Number(match[1]);
-      const mm = Number(match[2]);
-      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-        return hh * 60 + mm;
-      }
-    }
-  }
-  return null;
-}
-
-async function resolveTargetUserList({ ownerUserId, rawIds, rawTags, fieldLabel }) {
-  const targetIdSet = new Set();
-
-  if (rawIds !== undefined) {
-    if (!Array.isArray(rawIds)) {
-      return { ok: false, error: `${fieldLabel} must be an array.` };
-    }
-    if (rawIds.length > MAX_PREFERENCE_LIST_LENGTH) {
-      return { ok: false, error: `${fieldLabel} cannot exceed ${MAX_PREFERENCE_LIST_LENGTH} entries.` };
-    }
-    const validatedIds = [];
-    for (const item of rawIds) {
-      const cleanId = validateObjectId(item);
-      if (!cleanId) {
-        return { ok: false, error: `${fieldLabel} contains an invalid user ID.` };
-      }
-      if (cleanId === String(ownerUserId)) {
-        return { ok: false, error: `You cannot add your own account to ${fieldLabel}.` };
-      }
-      validatedIds.push(cleanId);
-    }
-    if (validatedIds.length > 0) {
-      const found = await User.find({ _id: { $in: validatedIds } }).select("_id").lean();
-      if (found.length !== new Set(validatedIds).size) {
-        return { ok: false, error: `One or more accounts in ${fieldLabel} could not be found.` };
-      }
-      for (const id of validatedIds) targetIdSet.add(id);
-    }
-  }
-
-  if (rawTags !== undefined) {
-    if (!Array.isArray(rawTags)) {
-      return { ok: false, error: `${fieldLabel} tags must be an array.` };
-    }
-    if (rawTags.length > MAX_PREFERENCE_LIST_LENGTH) {
-      return { ok: false, error: `${fieldLabel} cannot exceed ${MAX_PREFERENCE_LIST_LENGTH} entries.` };
-    }
-    const normalizedTags = [];
-    for (const rawTag of rawTags) {
-      const tagRes = validateTag(rawTag);
-      if (!tagRes.valid) {
-        return { ok: false, error: `Invalid @tag in ${fieldLabel}: ${tagRes.error}` };
-      }
-      normalizedTags.push(tagRes.tag);
-    }
-    if (normalizedTags.length > 0) {
-      const uniqueTags = [...new Set(normalizedTags)];
-      const users = await User.find({ tag: { $in: uniqueTags } }).select("_id tag").lean();
-      if (users.length !== uniqueTags.length) {
-        return { ok: false, error: `One or more @tags in ${fieldLabel} were not found.` };
-      }
-      for (const u of users) {
-        const uid = String(u._id);
-        if (uid === String(ownerUserId)) {
-          return { ok: false, error: `You cannot add your own @tag to ${fieldLabel}.` };
-        }
-        targetIdSet.add(uid);
-      }
-    }
-  }
-
-  const finalList = [...targetIdSet];
-  if (finalList.length > MAX_PREFERENCE_LIST_LENGTH) {
-    return { ok: false, error: `${fieldLabel} cannot exceed ${MAX_PREFERENCE_LIST_LENGTH} entries.` };
-  }
-  return { ok: true, ids: finalList };
-}
-
-async function updateRecipientAiCallPreferences(userId, rawBody) {
-  const cleanUserId = validateObjectId(userId);
-  if (!cleanUserId) {
-    return { ok: false, statusCode: 401, code: "UNAUTHENTICATED", error: "Authenticated user required." };
-  }
-
-  if (!isPlainObject(rawBody) || hasDangerousKeys(rawBody)) {
-    return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: "Invalid preferences payload." };
-  }
-
-  const unknownKeys = Object.keys(rawBody).filter((key) => !ALLOWED_PREFERENCE_PATCH_KEYS.has(key));
-  if (unknownKeys.length > 0) {
-    return {
-      ok: false,
-      statusCode: 400,
-      code: "INVALID_PREFERENCES",
-      error: `Unsupported preference field(s): ${unknownKeys.join(", ")}.`,
-    };
-  }
-
-  const existing = await AiCallPreferences.findOne({ userId: cleanUserId }).lean();
-  const currentSafe = getSafeAiCallPreferences(existing, cleanUserId);
-  const updateSet = {
-    policyVersion: 2,
-  };
-
-  if (rawBody.aiCallsEnabled !== undefined) {
-    if (typeof rawBody.aiCallsEnabled !== "boolean") {
-      return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: "aiCallsEnabled must be boolean." };
-    }
-    updateSet.aiCallsEnabled = rawBody.aiCallsEnabled;
-    updateSet.optInConfirmedAt = rawBody.aiCallsEnabled ? new Date() : null;
-  }
-
-  if (rawBody.permissionMode !== undefined) {
-    if (typeof rawBody.permissionMode !== "string" || !AI_PERMISSION_MODES.includes(rawBody.permissionMode)) {
-      return {
-        ok: false,
-        statusCode: 400,
-        code: "INVALID_PREFERENCES",
-        error: "permissionMode must be 'anyone', 'allowlist', or 'disabled'.",
-      };
-    }
-    updateSet.permissionMode = rawBody.permissionMode;
-  }
-
-  let effectiveTimezone = currentSafe.timezone;
-  if (rawBody.timezone !== undefined) {
-    const canonicalTz = canonicalizeIanaTimezone(rawBody.timezone);
-    if (!canonicalTz) {
-      return {
-        ok: false,
-        statusCode: 400,
-        code: "INVALID_TIMEZONE",
-        error: "timezone must be a valid IANA timezone (e.g. Asia/Kolkata).",
-      };
-    }
-    effectiveTimezone = canonicalTz;
-    updateSet.timezone = canonicalTz;
-  }
-
-  if (rawBody.allowedCategories !== undefined) {
-    if (!Array.isArray(rawBody.allowedCategories)) {
-      return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: "allowedCategories must be an array." };
-    }
-    const cleanCategories = [];
-    for (const cat of rawBody.allowedCategories) {
-      if (typeof cat !== "string" || !AI_CALL_CATEGORIES.includes(cat)) {
-        return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: `Unsupported category: ${String(cat)}.` };
-      }
-      if (!cleanCategories.includes(cat)) cleanCategories.push(cat);
-    }
-    updateSet.allowedCategories = cleanCategories;
-  }
-
-  if (rawBody.maxCallsPerDay !== undefined) {
-    if (!Number.isInteger(rawBody.maxCallsPerDay) || rawBody.maxCallsPerDay < 1 || rawBody.maxCallsPerDay > 20) {
-      return {
-        ok: false,
-        statusCode: 400,
-        code: "INVALID_PREFERENCES",
-        error: "maxCallsPerDay must be an integer between 1 and 20.",
-      };
-    }
-    updateSet.maxCallsPerDay = rawBody.maxCallsPerDay;
-  }
-
-  if (rawBody.allowedSenderIds !== undefined || rawBody.allowedSenderTags !== undefined) {
-    const allowRes = await resolveTargetUserList({
-      ownerUserId: cleanUserId,
-      rawIds: rawBody.allowedSenderIds,
-      rawTags: rawBody.allowedSenderTags,
-      fieldLabel: "allowedSenders",
-    });
-    if (!allowRes.ok) {
-      return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: allowRes.error };
-    }
-    updateSet.allowedSenderIds = allowRes.ids;
-  }
-
-  if (rawBody.blockedSenderIds !== undefined || rawBody.blockedSenderTags !== undefined) {
-    const blockRes = await resolveTargetUserList({
-      ownerUserId: cleanUserId,
-      rawIds: rawBody.blockedSenderIds,
-      rawTags: rawBody.blockedSenderTags,
-      fieldLabel: "blockedSenders",
-    });
-    if (!blockRes.ok) {
-      return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: blockRes.error };
-    }
-    updateSet.blockedSenderIds = blockRes.ids;
-  }
-
-  if (rawBody.quietHours !== undefined) {
-    if (!isPlainObject(rawBody.quietHours) || hasDangerousKeys(rawBody.quietHours)) {
-      return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: "quietHours must be an object." };
-    }
-    const allowedQhKeys = new Set(["enabled", "startMinute", "endMinute", "startTime", "endTime", "timezone"]);
-    const badQh = Object.keys(rawBody.quietHours).filter((k) => !allowedQhKeys.has(k));
-    if (badQh.length > 0) {
-      return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: `Unsupported quietHours field(s): ${badQh.join(", ")}.` };
-    }
-
-    const qh = {
-      enabled:
-        rawBody.quietHours.enabled !== undefined
-          ? rawBody.quietHours.enabled
-          : currentSafe.quietHours.enabled,
-      startMinute: currentSafe.quietHours.startMinute,
-      endMinute: currentSafe.quietHours.endMinute,
-      timezone: currentSafe.quietHours.timezone || effectiveTimezone,
-    };
-
-    if (typeof qh.enabled !== "boolean") {
-      return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: "quietHours.enabled must be boolean." };
-    }
-
-    if (rawBody.quietHours.startMinute !== undefined || rawBody.quietHours.startTime !== undefined) {
-      const parsed = parseMinuteOrTimeString(
-        rawBody.quietHours.startMinute !== undefined ? rawBody.quietHours.startMinute : rawBody.quietHours.startTime
-      );
-      if (parsed === null) {
-        return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: "Invalid quietHours start time." };
-      }
-      qh.startMinute = parsed;
-    }
-
-    if (rawBody.quietHours.endMinute !== undefined || rawBody.quietHours.endTime !== undefined) {
-      const parsed = parseMinuteOrTimeString(
-        rawBody.quietHours.endMinute !== undefined ? rawBody.quietHours.endMinute : rawBody.quietHours.endTime
-      );
-      if (parsed === null) {
-        return { ok: false, statusCode: 400, code: "INVALID_PREFERENCES", error: "Invalid quietHours end time." };
-      }
-      qh.endMinute = parsed;
-    }
-
-    if (rawBody.quietHours.timezone !== undefined) {
-      const qhTz = canonicalizeIanaTimezone(rawBody.quietHours.timezone);
-      if (!qhTz) {
-        return { ok: false, statusCode: 400, code: "INVALID_TIMEZONE", error: "Invalid quietHours timezone." };
-      }
-      qh.timezone = qhTz;
-    } else if (rawBody.timezone !== undefined) {
-      qh.timezone = effectiveTimezone;
-    }
-
-    updateSet.quietHours = qh;
-  } else if (rawBody.timezone !== undefined && existing?.quietHours) {
-    updateSet.quietHours = {
-      enabled: Boolean(existing.quietHours.enabled),
-      startMinute: Number.isFinite(existing.quietHours.startMinute) ? existing.quietHours.startMinute : 1320,
-      endMinute: Number.isFinite(existing.quietHours.endMinute) ? existing.quietHours.endMinute : 420,
-      timezone: effectiveTimezone,
-    };
-  }
-
-  const updated = await AiCallPreferences.findOneAndUpdate(
-    { userId: cleanUserId },
-    {
-      $set: updateSet,
-      $setOnInsert: { userId: cleanUserId },
-    },
-    { upsert: true, returnDocument: "after", runValidators: true }
-  ).lean();
-
-  const usersById = await hydratePreferenceProfiles(updated);
-  return {
-    ok: true,
-    preferences: getSafeAiCallPreferences(updated, cleanUserId, usersById),
-  };
 }
 
 async function listSenderScheduledAiCalls({
@@ -1210,7 +653,12 @@ async function listSenderScheduledAiCalls({
   const query = { senderId: cleanSenderId };
   if (status !== undefined && status !== "") {
     if (typeof status !== "string" || !SCHEDULED_AI_CALL_STATUSES.includes(status.trim())) {
-      return { ok: false, statusCode: 400, code: "INVALID_STATUS_FILTER", error: "Invalid scheduled call status filter." };
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "INVALID_STATUS_FILTER",
+        error: "Invalid scheduled call status filter.",
+      };
     }
     query.status = status.trim();
   }
@@ -1276,6 +724,7 @@ module.exports = {
   DEFAULT_MAX_CALLS_PER_DAY,
   MAX_PREFERENCE_LIST_LENGTH,
   validateObjectId,
+  withScheduleLocks,
   getSafeAiCallPreferences,
   getSafeScheduledAiCall,
   getRecipientUtcDayBounds,

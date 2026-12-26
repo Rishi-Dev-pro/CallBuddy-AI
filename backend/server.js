@@ -3012,6 +3012,12 @@ if (require.main === module) {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.info(`Received ${signal}. Stopping scheduled AI call worker and closing server...`);
+    const forceExitTimer = setTimeout(() => {
+      process.exit(0);
+    }, 5000);
+    if (typeof forceExitTimer.unref === "function") {
+      forceExitTimer.unref();
+    }
     try {
       await aiCallWorker.stop();
     } catch (err) {
@@ -3026,6 +3032,7 @@ if (require.main === module) {
     } catch (err) {
       console.error("Error during server shutdown:", err?.message || err);
     }
+    clearTimeout(forceExitTimer);
     process.exit(0);
   }
 

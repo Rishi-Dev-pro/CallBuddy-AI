@@ -375,6 +375,64 @@ test("Scheduled AI Call REST APIs enforce auth, opt-in consent, validation, idem
       token: rishiToken,
     });
     assert.equal(repeatCancel.status, 409);
+
+    // Reject injection/unknown fields on DELETE body
+    const badDeleteBody = await jsonRequest(baseUrl, `/api/ai-calls/${created.data.scheduledCall.id}`, {
+      method: "DELETE",
+      token: rishiToken,
+      body: { $set: { status: "completed" } },
+    });
+    assert.equal(badDeleteBody.status, 400);
+
+    // Header x-idempotency-key deduplication & recipient-visible redacted detail once waiting_for_media_agent
+    const headerKey = `hdr_${runId}_1`;
+    const nextDate = futureDateStr(6);
+    const hdrRes1 = await fetch(`${baseUrl}/api/ai-calls`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${rishiToken}`,
+        "Content-Type": "application/json",
+        "x-idempotency-key": headerKey,
+      },
+      body: JSON.stringify({
+        recipientTag: `@alex_a_${runId}`,
+        scheduledLocalDateTime: `${nextDate}T10:30:00`,
+        timezone: "Asia/Kolkata",
+        instructions: "Secret instructions that Alex must NOT read via GET detail.",
+      }),
+    });
+    const hdrJson1 = await hdrRes1.json();
+    assert.equal(hdrRes1.status, 201);
+    createdCallIds.push(hdrJson1.scheduledCall.id);
+
+    const hdrRes2 = await fetch(`${baseUrl}/api/ai-calls`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${rishiToken}`,
+        "Content-Type": "application/json",
+        "x-idempotency-key": headerKey,
+      },
+      body: JSON.stringify({
+        recipientTag: `@alex_a_${runId}`,
+        scheduledLocalDateTime: `${nextDate}T10:30:00`,
+        timezone: "Asia/Kolkata",
+        instructions: "Secret instructions that Alex must NOT read via GET detail.",
+      }),
+    });
+    const hdrJson2 = await hdrRes2.json();
+    assert.equal(hdrRes2.status, 200);
+    assert.equal(hdrJson2.deduplicated, true);
+
+    await ScheduledAiCall.updateOne(
+      { _id: hdrJson1.scheduledCall.id },
+      { $set: { status: "waiting_for_media_agent" } }
+    );
+    const recipView = await jsonRequest(baseUrl, `/api/ai-calls/${hdrJson1.scheduledCall.id}`, {
+      token: alexToken,
+    });
+    assert.equal(recipView.status, 200);
+    assert.equal(recipView.data.viewerRole, "recipient");
+    assert.equal("instructions" in recipView.data.scheduledCall, false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     if (createdCallIds.length) {

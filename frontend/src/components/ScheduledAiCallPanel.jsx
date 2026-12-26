@@ -301,8 +301,12 @@ export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) 
                 type="button"
                 aria-label="Clear selected recipient"
                 onClick={() => {
+                  searchSeqRef.current += 1;
                   setSelectedRecipient(null);
                   setRecipientQuery("");
+                  setSearchResults([]);
+                  setSearchError("");
+                  setSearchLoading(false);
                   resetIdempotency();
                 }}
               >
@@ -338,8 +342,12 @@ export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) 
                   className="tag-search-clear"
                   aria-label="Clear recipient query"
                   onClick={() => {
+                    searchSeqRef.current += 1;
                     setRecipientQuery("");
                     setSearchResults([]);
+                    setSearchError("");
+                    setSearchLoading(false);
+                    resetIdempotency();
                   }}
                 >
                   <X size={13} />
@@ -376,8 +384,11 @@ export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) 
                     type="button"
                     className="tag-call-button"
                     onClick={() => {
+                      searchSeqRef.current += 1;
                       setSelectedRecipient(user);
                       setSearchResults([]);
+                      setSearchError("");
+                      setSearchLoading(false);
                       resetIdempotency();
                     }}
                   >

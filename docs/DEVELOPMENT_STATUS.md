@@ -1,8 +1,8 @@
 # CallBuddy — Development Status
 
 **Last Updated:** 2026-12-26
-**Current Phase:** `PHASE 4 — Task 4.1 AI Calling Architecture & Scheduled Call Foundation Complete (Next: Task 4.2 Scheduling APIs, Worker Loop & Preferences UI)`
-**Active Branch / Baseline Commit:** `main` (prior LAN setup `5073ab9`; Task 4.1 commits `fb30ae8`, `f5761bf`, `180b8f4`, `23a8e8a` + Gravitas hardening commit)
+**Current Phase:** `PHASE 4 — Task 4.2 Scheduled AI Call REST APIs, Recipient Preferences & Durable Worker Complete (Next: Task 4.3 Server AI Media Peer & TTS)`
+**Active Branch / Baseline Commit:** `main` (Task 4.1 complete at `a5b4b19`; Task 4.2 commits `32f6002`, `f61957c`, `c6df827`, `fe69ce9`, `f29778f`, `89fcdb7` + hardening fix)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -55,16 +55,22 @@
   - Implemented `backend/services/aiCallValidation.js` (pure JS `Intl.DateTimeFormat` IANA timezone & DST validation/UTC conversion, XML-sanitized untrusted instruction validation, FSM transition checks) and `backend/services/aiCallScheduler.js` (anti-spam caps, dual-phase consent enforcement, atomic MongoDB lease claimer, stale lease recovery/exhaustion handling, owner cancellation, instruction-redacted recipient serialization).
   - Verified with `124/124` backend tests (including schema/validation checks in `ai-call-models.test.js` and live MongoDB concurrency/consent/scheduler tests in `ai-call-scheduler.test.js`), `18/18` frontend tests, ESLint (`0` errors/warnings), and Vite production build.
 
+- **Phase 4 — Task 4.2 Scheduled AI Call APIs, Preferences & Durable Worker (Completed):**
+  - Switched `AiCallPreferences.aiCallsEnabled` to strict explicit opt-in default (`false`, `policyVersion: 2`, `AI_CALLS_DISABLED`), added `migrateLegacyDefaultAiPreferences()` startup check (`aiCallPreferences.js`), and added per-recipient `timezone` + allowlist/blocklist `@tag` resolution (with blocklist precedence).
+  - Mounted [backend/routes/aiCalls.js](../backend/routes/aiCalls.js) (`POST /api/ai-calls`, `GET /api/ai-calls`, `GET /api/ai-calls/:id`, `DELETE /api/ai-calls/:id`, `GET / PATCH /api/ai-calls/preferences`) with strict allowlists, raw 2,000-char instruction cap, per-user rate limiters, and 404/redacted cross-user isolation (`backend/tests/ai-call-preferences-api.test.js`, `backend/tests/ai-call-api.test.js`).
+  - Implemented [backend/services/aiCallWorker.js](../backend/services/aiCallWorker.js) polling worker (`AI_CALL_WORKER_POLL_MS=5000`, `maxConcurrent=3`, per-recipient execution lock `aiCallLocks.js`, participant + consent revalidation, truthful `waiting_for_media_agent` state before Task 4.3, no fake `CallSession`/`completed` records, graceful `SIGINT`/`SIGTERM` shutdown).
+  - Built Call Studio scheduling + queue management UI ([ScheduledAiCallPanel.jsx](../frontend/src/components/ScheduledAiCallPanel.jsx)) and recipient opt-in privacy UI ([AiCallPreferencesPanel.jsx](../frontend/src/components/AiCallPreferencesPanel.jsx)) backed by [aiCallsApi.js](../frontend/src/services/aiCallsApi.js) and tested in `frontend/tests/aiCallsUi.test.js`.
+
 ## Current Blockers & Constraints
-- **Server-Side TTS & Headless WebRTC AI Peer Required Before Live AI Audio (Task 4.3):** Existing `VoiceRoom.jsx` uses browser `window.speechSynthesis`, which cannot run headless or emit RTP audio tracks. Live AI voice execution requires selecting a server TTS engine and implementing the server-side WebRTC media worker (`Task 4.3`) plus scheduling REST/UI (`Task 4.2`).
+- **Server-Side TTS & Headless WebRTC AI Peer Required Before Live AI Audio (Task 4.3):** Existing `VoiceRoom.jsx` uses browser `window.speechSynthesis`, which cannot run headless or emit RTP audio tracks. Live AI voice execution requires selecting a server TTS engine and implementing the server-side WebRTC media worker (`Task 4.3`), at which point calls in `waiting_for_media_agent` / newly due schedules can initiate real AI WebRTC sessions.
 - **TURN Infrastructure & Cross-Network Audio QA Required:** `GET /api/rtc/ice-servers` defaults to STUN-only (`stun.l.google.com:19302`, `stun1`) unless `RTC_TURN_*` env vars are provided (paid TURN cost implications must be documented per `AGENTS.md` Rule 11 before adoption). **Physical-device cross-network / Android two-way audio verification awaits manual execution.**
-- **In-Memory Rate Limits, Mutexes & Presence:** Rate limits, participant call mutexes, and `PresenceRegistry` reside in single-process Node memory; multi-instance scaling will require a shared Redis adapter later, and closed-app background calling requires FCM/WNS/Web Push (`Phase 6–7`).
+- **In-Memory Rate Limits, Mutexes & Presence:** Rate limits, `aiCallLocks.js` mutexes, and `PresenceRegistry` reside in single-process Node memory; multi-instance scaling in Task 4.3+ will require Redis + a MongoDB atomic daily quota slot counter, and closed-app background calling requires FCM/WNS/Web Push (`Phase 6–7`).
 
 ## Exact Next Small Implementation Task
-**Task 4.2 — Scheduled AI Call REST APIs, Recipient Preferences UI & Durable Worker Loop**
+**Task 4.3 — Server-Side AI WebRTC Media Peer, Server TTS & Live Scheduled AI Call Execution**
 - **Scope:**
-  - Expose authenticated REST routes (`POST/GET/DELETE /api/ai-calls`, `GET /api/ai-calls/:id`, `GET/PATCH /api/ai-calls/preferences`) backed by `aiCallScheduler.js`, explicit opt-in (`aiCallsEnabled: false`), and per-user rate limiters.
-  - Wire a startup durable polling worker loop (`aiCallWorker.js` using `claimDueScheduledAiCalls` + `failExhaustedStaleScheduledCalls` + `revalidateConsentForExecution`) with truthful `waiting_for_media_agent` outcomes until Task 4.3 AI media execution.
-  - Add Call Studio UI controls for scheduling a `@tag` AI reminder + managing scheduled calls, and an AI Call Privacy Settings panel in Account Settings.
+  - Evaluate & select a headless Node WebRTC peer runtime and server-side TTS provider (with documented cost review per `AGENTS.md` Rule 11).
+  - Extend `CallSession.js` cleanly with `callerType: "human" | "ai"` + `onBehalfOfUserId` sponsorship metadata without altering 1-to-1 human calling contracts.
+  - Implement `aiMediaExecutor` bridging `aiCallWorker.js` to an outbound `CallBuddy AI` `CallSession` (`STT -> LLM -> Server TTS -> Opus RTP`), XML-escaping `<caller_instructions>` inside prompt construction.
 - **Acceptance Criteria:**
-  - End-to-end REST schedule/cancel/preferences CRUD + consent enforcement + worker claim tests pass, existing tests/lint/build stay green, and Gravitas review passes before commit.
+  - Headless AI audio pipeline + outgoing AI `call:incoming` signaling + Task 4.3 integration tests pass, existing human calling/Voice Room tests stay green, and Gravitas review passes.
