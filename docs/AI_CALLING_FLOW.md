@@ -69,20 +69,23 @@ flowchart LR
 | **Worker Crashes Mid-Lease** | Node process dies while `status: queued` holds a `leaseOwner` | Lease expires (`leaseExpiresAt <= now`); restarted worker reclaims via `claimDueScheduledAiCall` or marks `failed` (`WORKER_LEASE_EXHAUSTED`) once `attemptCount >= maxAttempts`. |
 | **Network Interruption** | WebRTC `failed` or grace timeout expires | `CallSession -> ended` (`network`), `ScheduledAiCall -> failed` (`PEER_DISCONNECTED`). |
 | **Sender Cancels Mid-Flight** | Sender invokes `cancelScheduledAiCall` while `scheduled`/`queued`/`ringing` | Atomic filter cancels pending row; if `ringing`, emits `call:cancel` so recipient ring UI dismisses immediately. |
-| **Recipient Disables AI Late** | `AiCallPreferences` updated to `disabled` / quiet hours / sender blocked *after* scheduling | `revalidateConsentForExecution()` blocks execution right after lease claim and marks `failed` (`RECIPIENT_AI_DISABLED` / `RECIPIENT_BLOCKED_SENDER`). |
+| **Recipient Disables AI Late** | `AiCallPreferences` updated to `disabled` / quiet hours / sender blocked *after* scheduling | `revalidateConsentForExecution()` blocks execution right after lease claim and marks `failed` (`AI_CALLS_DISABLED` / `RECIPIENT_BLOCKED_SENDER`, `outcome.resultStatus: "skipped_due_to_consent"`). |
+| **Worker Runs Before Task 4.3 Media Peer** | `processScheduledAiCall()` claims a valid consented due job when `aiMediaExecutor` is not yet configured | Transitions cleanly to `waiting_for_media_agent` (`AI_MEDIA_AGENT_UNAVAILABLE`); never creates fake `CallSession` or `completed` status. |
 | **Duplicate Scheduler Workers** | Two Node workers poll MongoDB at the exact same millisecond | Single atomic `findOneAndUpdate` ensures at most one worker transitions `scheduled -> queued` and wins `leaseOwner`. |
 
 ---
 
-## 4. Proposed API & Socket Contracts (Tasks 4.2–4.3)
+## 4. Scheduled AI Call REST Contracts (Task 4.2) & Future Audio Extensions (Task 4.3)
 
-| Interface | Contract (`PROPOSED`) | Authorization & Validation |
+| Interface | Contract | Authorization & Validation |
 | :--- | :--- | :--- |
-| `POST /api/ai-calls/scheduled` | Create scheduled AI call (`recipientTag`, `date`, `time`, `timezone`, `instructions`, `mode?`, `category?`, `voiceId?`, `idempotencyKey?`) | `authRequired`; derives `senderId` from JWT; checks rate limits, anti-spam caps, DST, and `AiCallPreferences`. |
-| `GET /api/ai-calls/scheduled` | Paginated list (`role=sent \| received \| all`, `limit<=50`) | Senders see full `instructions`; recipients only see non-sensitive delivery metadata (`viewerRole: "recipient"`). |
-| `DELETE /api/ai-calls/scheduled/:id` | Cancel pending scheduled call | Strictly `senderId === req.userId`. |
-| `GET / PUT /api/ai-calls/preferences` | Read/update `aiCallsEnabled`, `permissionMode`, `quietHours`, `blockedSenderIds`, `allowedCategories`, `maxCallsPerDay` | Strictly `userId === req.userId`. |
-| `call:incoming` extension | Adds `callerType: "human" \| "ai"` and `onBehalfOf: { userId, tag, name }` | Enforces distinct UI label: **`CallBuddy AI — Scheduled by @rishi`**. |
+| `POST /api/ai-calls` | Create scheduled AI call (`recipientTag`, `date` + `time` or `scheduledLocalDateTime`, `timezone`, `instructions`, `mode?`, `category?`, `voiceId?`, `idempotencyKey?`) | `authRequired` + per-user rate limit; sender derived from JWT; `instructions` raw `<=2000` chars (`5..1000` trimmed sanitized); enforces explicit opt-in (`AI_CALLS_DISABLED`), caps, DST, and `AiCallPreferences`. |
+| `GET /api/ai-calls` | Paginated sender list (`status?`, `page?`, `limit<=50`) | `authRequired`; strictly `senderId === req.userId`, sorted `{ createdAt: -1, _id: -1 }`, strips leases/`idempotencyKey`. |
+| `GET /api/ai-calls/:id` | Retrieve single scheduled AI call | Validates ObjectId (`400` if invalid); owner sees full safe payload (`viewerRole: "sender"`); recipient sees redacted delivery view (`viewerRole: "recipient"`, NO `instructions`) only once past private `scheduled`/`queued`/`cancelled` prep stages; unauthorized users get `404`. |
+| `DELETE /api/ai-calls/:id` | Cancel pending scheduled call (`status in PENDING_SCHEDULED_AI_STATUSES`) | Strictly `senderId === req.userId` via atomic `cancelScheduledAiCall`; rejects terminal/`active` states cleanly. |
+| `GET /api/ai-calls/preferences` | Read caller's `AiCallPreferences` (fail-closed `aiCallsEnabled: false` default) | Strictly `userId === req.userId`; returns resolved allowlist/blocklist safe `@tag` profiles alongside IDs. |
+| `PATCH /api/ai-calls/preferences` | Update caller's `aiCallsEnabled`, `permissionMode`, `timezone`, `allowedSenderIds`/`Tags`, `blockedSenderIds`/`Tags`, `allowedCategories`, `maxCallsPerDay`, `quietHours` | Strictly `userId === req.userId`; strict field allowlist & ObjectId/`@tag`/TZ validation; no self allow/block; blocklist overrides allowlist. |
+| `call:incoming` extension (`PROPOSED Task 4.3`) | Adds `callerType: "human" \| "ai"` and `onBehalfOf: { userId, tag, name }` | Enforces distinct UI label: **`CallBuddy AI — Scheduled by @rishi`**. |
 
 ---
 

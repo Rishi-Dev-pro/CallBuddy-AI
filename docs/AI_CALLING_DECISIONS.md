@@ -31,10 +31,22 @@
 - **Tradeoffs:** Requires selecting and benchmarking a lightweight WebRTC peer transport (`werift` vs `node-datachannel` vs native companion binary) and an explicit cost-reviewed server-side TTS provider in `Task 4.3` before live AI voice works end-to-end.
 
 ## AI-ADR-005: Dual-Phase Server-Side Consent Enforcement & Anti-Spam Caps
-- **Decision:** Enforce recipient `AiCallPreferences` (`aiCallsEnabled`, `permissionMode`, `quietHours` in recipient's IANA timezone, `blockedSenderIds`, `allowedCategories`, `maxCallsPerDay`) at **both** scheduling creation (`POST`) **and** worker execution claim (`claim` -> `initiating`), alongside per-sender pending call caps.
-- **Rationale:** Prevents TOCTOU bypasses when a recipient disables AI calls, enables quiet hours, or blocks a sender *after* a call was scheduled days earlier.
+- **Decision:** Enforce recipient `AiCallPreferences` (`aiCallsEnabled`, `permissionMode`, `quietHours` in recipient's IANA timezone, `blockedSenderIds`, `allowedCategories`, `maxCallsPerDay`) at **both** scheduling creation (`POST /api/ai-calls`) **and** worker execution claim (`claim` -> execution), alongside sorted per-sender/recipient mutex serialization and per-sender pending call caps.
+- **Rationale:** Prevents TOCTOU bypasses when a recipient disables AI calls, enables quiet hours, or blocks a sender *after* a call was scheduled days earlier, and prevents concurrent scheduling races from exceeding `maxCallsPerDay`.
 
-## Open Questions Deferred to Tasks 4.2–4.4
-1. **Default Opt-In vs. Explicit Opt-In:** For initial testing/beta accounts, should `aiCallsEnabled` default to `true` (with instant one-click opt-out + quiet hours + per-day limit) or strict explicit opt-in (`false` until user enables in Settings)? Default `true` for registered `@tag` beta accounts with `permissionMode: "anyone"` & `maxCallsPerDay: 3` reduces friction, whereas `false` maximizes privacy — **decide and expose UI toggle in Task 4.2**.
-2. **Server TTS Engine Choice (`Task 4.3`):** Local CPU TTS (`piper` / `kokoro` ONNX, $0 API cost, ~300ms latency) vs hosted low-latency TTS API (Groq PlayAI / ElevenLabs / OpenAI TTS, requires cost review per Rule 11).
-3. **WebRTC Node Peer Runtime (`Task 4.3`):** Pure TypeScript `werift` (zero C++ native build issues on Windows/Linux containers) vs C++ `node-datachannel` / `livekit-rtc`. Needs a targeted RTP audio spike in Task 4.3.
+## AI-ADR-006: Explicit Opt-In Default (`aiCallsEnabled: false`) & `policyVersion` Compatibility
+- **Decision:** Default `AiCallPreferences.aiCallsEnabled` to `false` both in the Mongoose schema (`policyVersion: 2`) and fail-closed whenever a user has no preferences document (`AI_CALLS_DISABLED`), plus provide an idempotent `migrateLegacyDefaultAiPreferences()` startup check resetting any hypothetical pre-v2 document without `policyVersion`.
+- **Rationale:** Automated AI calls are intrusive if unsolicited; users must explicitly enable AI calling and review categories, quiet hours, and daily caps before receiving scheduled AI calls.
+
+## AI-ADR-007: Cancel + Re-Schedule Workflow Instead of `PATCH /api/ai-calls/:id`
+- **Decision:** Support atomic cancellation (`DELETE /api/ai-calls/:id` via `cancelScheduledAiCall`) and creating a new schedule (`POST /api/ai-calls`) rather than implementing in-place `PATCH` edits of scheduled time/instructions.
+- **Alternatives Considered:** Mutating `scheduledAtUtc` and `instructions` on `scheduled` rows in place. *Rejected for Task 4.2:* Adds race complexity with worker polling leases and invalidates client `idempotencyKey` semantics unless a separate optimistic-versioning field is introduced.
+
+## AI-ADR-008: Truthful `waiting_for_media_agent` Worker Outcome Prior to Task 4.3
+- **Decision:** Until Task 4.3 ships the headless server WebRTC AI peer and Server TTS engine, the Task 4.2 worker validates participant eligibility, revalidates recipient consent (`failed` on revocation), and transitions prepared due records to `waiting_for_media_agent` (`outcome.resultStatus: "waiting_for_media_agent"`, lease cleared) instead of creating fake `CallSession` records or marking calls `completed`.
+- **Multi-Instance Limitation Note:** Per-user API rate limiters, `withScheduleLocks` creation mutexes, and `PresenceRegistry` remain in-memory to one Node process; cross-process execution safety relies on atomic MongoDB `findOneAndUpdate` leases (`claimDueScheduledAiCall`).
+
+## Open Questions Deferred to Tasks 4.3–4.4
+1. **Server TTS Engine Choice (`Task 4.3`):** Local CPU TTS (`piper` / `kokoro` ONNX, $0 API cost, ~300ms latency) vs hosted low-latency TTS API (Groq PlayAI / ElevenLabs / OpenAI TTS, requires cost review per Rule 11).
+2. **WebRTC Node Peer Runtime (`Task 4.3`):** Pure TypeScript `werift` (zero C++ native build issues on Windows/Linux containers) vs C++ `node-datachannel` / `livekit-rtc`. Needs a targeted RTP audio spike in Task 4.3.
+3. **`CallSession` AI Extension (`Task 4.3`):** Extend `CallSession.js` with `callerType: "human" | "ai"` and `onBehalfOfUserId` when Task 4.3 wires real AI media calling without altering human 1-to-1 schemas prematurely.

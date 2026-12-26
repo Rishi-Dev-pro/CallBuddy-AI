@@ -63,8 +63,8 @@
 ## Exact Next Small Implementation Task
 **Task 4.2 — Scheduled AI Call REST APIs, Recipient Preferences UI & Durable Worker Loop**
 - **Scope:**
-  - Expose authenticated REST routes (`POST/GET/DELETE /api/ai-calls/scheduled`, `GET/PUT /api/ai-calls/preferences`) backed by `aiCallScheduler.js` + per-user rate limiters.
-  - Wire a startup durable polling worker loop (`claimDueScheduledAiCalls` + `failExhaustedStaleScheduledCalls` + `revalidateConsentForExecution`) ready to dispatch into the Task 4.3 AI media peer.
-  - Add Call Studio UI controls for scheduling a `@tag` AI reminder (date, time, IANA timezone, instructions) and recipient AI call consent/quiet-hours settings without faking live AI voice calling before Task 4.3.
+  - Expose authenticated REST routes (`POST/GET/DELETE /api/ai-calls`, `GET /api/ai-calls/:id`, `GET/PATCH /api/ai-calls/preferences`) backed by `aiCallScheduler.js`, explicit opt-in (`aiCallsEnabled: false`), and per-user rate limiters.
+  - Wire a startup durable polling worker loop (`aiCallWorker.js` using `claimDueScheduledAiCalls` + `failExhaustedStaleScheduledCalls` + `revalidateConsentForExecution`) with truthful `waiting_for_media_agent` outcomes until Task 4.3 AI media execution.
+  - Add Call Studio UI controls for scheduling a `@tag` AI reminder + managing scheduled calls, and an AI Call Privacy Settings panel in Account Settings.
 - **Acceptance Criteria:**
   - End-to-end REST schedule/cancel/preferences CRUD + consent enforcement + worker claim tests pass, existing tests/lint/build stay green, and Gravitas review passes before commit.
