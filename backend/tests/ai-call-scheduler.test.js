@@ -15,11 +15,14 @@ const {
   createScheduledAiCall,
   cancelScheduledAiCall,
   failExhaustedStaleScheduledCalls,
+  getRecipientAiCallPreferences,
   getRecipientUtcDayBounds,
   getSafeScheduledAiCall,
   isWithinQuietHours,
+  migrateLegacyDefaultAiPreferences,
   revalidateConsentForExecution,
   transitionScheduledAiCall,
+  updateRecipientAiCallPreferences,
 } = require("../services/aiCallScheduler");
 
 test("Consent engine enforces enable toggle, blocklist, allowlist, categories, quiet hours & daily caps", () => {
@@ -86,6 +89,16 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
   const havanaBounds = getRecipientUtcDayBounds(new Date("2027-03-14T15:00:00.000Z"), "America/Havana");
   assert.equal(havanaBounds.startUtc.toISOString(), "2027-03-14T05:00:00.000Z");
 
+  // Unconfigured / null preferences fail closed with AI_CALLS_DISABLED
+  assert.equal(
+    checkRecipientConsent({ preferences: null, senderId, recipientId }).code,
+    "AI_CALLS_DISABLED"
+  );
+  assert.equal(
+    checkRecipientConsent({ preferences: { userId: recipientId }, senderId, recipientId }).code,
+    "AI_CALLS_DISABLED"
+  );
+
   // Disabled AI calls
   const disabledRes = checkRecipientConsent({
     preferences: { userId: recipientId, aiCallsEnabled: false },
@@ -93,7 +106,7 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
     recipientId,
   });
   assert.equal(disabledRes.allowed, false);
-  assert.equal(disabledRes.code, "RECIPIENT_AI_DISABLED");
+  assert.equal(disabledRes.code, "AI_CALLS_DISABLED");
 
   // Blocked sender takes precedence over allowlist membership
   const blockedRes = checkRecipientConsent({
@@ -112,14 +125,14 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
 
   // Allowlist positive match and non-member rejection
   const allowlistPass = checkRecipientConsent({
-    preferences: { userId: recipientId, permissionMode: "allowlist", allowedSenderIds: [senderId] },
+    preferences: { userId: recipientId, aiCallsEnabled: true, permissionMode: "allowlist", allowedSenderIds: [senderId] },
     senderId,
     recipientId,
   });
   assert.equal(allowlistPass.allowed, true);
 
   const allowlistFail = checkRecipientConsent({
-    preferences: { userId: recipientId, permissionMode: "allowlist", allowedSenderIds: [] },
+    preferences: { userId: recipientId, aiCallsEnabled: true, permissionMode: "allowlist", allowedSenderIds: [] },
     senderId,
     recipientId,
   });
@@ -128,7 +141,7 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
 
   // Category restriction
   const catFail = checkRecipientConsent({
-    preferences: { userId: recipientId, allowedCategories: ["reminder"] },
+    preferences: { userId: recipientId, aiCallsEnabled: true, allowedCategories: ["reminder"] },
     senderId,
     recipientId,
     category: "custom",
@@ -138,7 +151,7 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
 
   // Daily frequency limit
   const capFail = checkRecipientConsent({
-    preferences: { userId: recipientId, maxCallsPerDay: 2 },
+    preferences: { userId: recipientId, aiCallsEnabled: true, maxCallsPerDay: 2 },
     senderId,
     recipientId,
     recipientDailyCount: 2,
@@ -218,6 +231,42 @@ test("Durable MongoDB scheduler enforces atomic claims, stale lease recovery, co
     const testScopeFilter = { senderId: rishi._id };
 
     const baseNow = new Date("2026-12-26T12:00:00.000Z");
+
+    // 0. Unconfigured recipient rejects with AI_CALLS_DISABLED until explicit opt-in
+    const unoptedDefaults = await getRecipientAiCallPreferences(alex._id);
+    assert.equal(unoptedDefaults.preferences.aiCallsEnabled, false);
+
+    const blockedBeforeOptIn = await createScheduledAiCall({
+      senderId: String(rishi._id),
+      recipientTag: `@alex_${runId}`,
+      date: "2026-12-27",
+      time: "10:30",
+      timezone: "Asia/Kolkata",
+      instructions: "Remind Alex about tomorrow's presentation.",
+      now: baseNow,
+    });
+    assert.equal(blockedBeforeOptIn.ok, false);
+    assert.equal(blockedBeforeOptIn.code, "AI_CALLS_DISABLED");
+
+    // Simulate legacy pre-v2 doc migration safety (never silently keeps legacy docs opted in)
+    await AiCallPreferences.collection.insertOne({
+      userId: alex._id,
+      aiCallsEnabled: true,
+      permissionMode: "anyone",
+    });
+    await migrateLegacyDefaultAiPreferences();
+    const migratedCheck = await getRecipientAiCallPreferences(alex._id);
+    assert.equal(migratedCheck.preferences.aiCallsEnabled, false);
+    assert.equal(migratedCheck.preferences.policyVersion, 2);
+
+    // Explicit recipient opt-in
+    const optInRes = await updateRecipientAiCallPreferences(alex._id, {
+      aiCallsEnabled: true,
+      timezone: "Asia/Kolkata",
+      maxCallsPerDay: 2,
+    });
+    assert.equal(optInRes.ok, true);
+    assert.equal(optInRes.preferences.aiCallsEnabled, true);
 
     // 1. Create scheduled AI call + verify idempotency deduplication
     const create1 = await createScheduledAiCall({
@@ -317,14 +366,13 @@ test("Durable MongoDB scheduler enforces atomic claims, stale lease recovery, co
     assert.equal(retryClaim.leaseOwner, "worker_D");
 
     // 4. Consent revalidation blocks execution if recipient disabled AI calls AFTER scheduling
-    await AiCallPreferences.create({
-      userId: alex._id,
-      aiCallsEnabled: false,
-      maxCallsPerDay: 2,
-    });
+    await AiCallPreferences.updateOne(
+      { userId: alex._id },
+      { $set: { aiCallsEnabled: false, optInConfirmedAt: null } }
+    );
     const recheck = await revalidateConsentForExecution(retryClaim, { now: backoffUntil });
     assert.equal(recheck.allowed, false);
-    assert.equal(recheck.code, "RECIPIENT_AI_DISABLED");
+    assert.equal(recheck.code, "AI_CALLS_DISABLED");
 
     const failTransition = await transitionScheduledAiCall({
       callId: String(retryClaim._id),

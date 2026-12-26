@@ -71,6 +71,8 @@ const {
   validateSdpSignalPayload,
   validateIceCandidatePayload,
 } = require("./services/webrtcSignaling");
+const { migrateLegacyDefaultAiPreferences } = require("./services/aiCallScheduler");
+const { createAiCallsRouter } = require("./routes/aiCalls");
 
 require("dotenv").config();
 
@@ -2928,6 +2930,8 @@ Opening script: ${script || "No custom opening script provided."}
   }
 });
 
+app.use("/api/ai-calls", createAiCallsRouter({ authRequired, createOperationRateLimit }));
+
 /* =========================
    VOICE ARCHIVE
 ========================= */
@@ -3008,6 +3012,7 @@ if (require.main === module) {
       await CallSession.createIndexes();
       await ScheduledAiCall.createIndexes();
       await AiCallPreferences.createIndexes();
+      await migrateLegacyDefaultAiPreferences();
       await sweepExpiredCallInvitations({ force: true });
       console.info("✅ MongoDB Connected!");
       server.listen(PORT, HOST, () => {

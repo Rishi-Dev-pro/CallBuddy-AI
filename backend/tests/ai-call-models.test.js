@@ -7,8 +7,10 @@ const AiCallPreferences = require("../models/AiCallPreferences");
 const {
   AI_AGENT_DISPLAY_NAME,
   AI_AGENT_KEY,
+  RAW_INSTRUCTION_MAX_LENGTH,
   isLegalScheduledTransition,
   isValidIanaTimezone,
+  parseScheduledLocalDateTime,
   sanitizeAiInstructionText,
   validateAiAgentOptions,
   validateScheduledAiInstructions,
@@ -106,8 +108,19 @@ test("AI instruction validation strips injection delimiters and rejects oversize
 
   assert.equal(validateScheduledAiInstructions("hi").valid, false);
   assert.equal(validateScheduledAiInstructions("a".repeat(1001)).valid, false);
+  assert.equal(RAW_INSTRUCTION_MAX_LENGTH, 2000);
+  assert.equal(validateScheduledAiInstructions("a".repeat(2001)).valid, false);
   assert.equal(validateScheduledAiInstructions("bad\u0000text").valid, false);
   assert.equal(validateScheduledAiInstructions("bidi\u202Eoverride").valid, false);
+
+  const isoLocalParsed = parseScheduledLocalDateTime({
+    scheduledLocalDateTime: "2026-12-27T10:30:00",
+  });
+  assert.deepEqual(isoLocalParsed, { valid: true, date: "2026-12-27", time: "10:30" });
+  assert.equal(
+    parseScheduledLocalDateTime({ scheduledLocalDateTime: "2026-12-27T10:30:00Z" }).valid,
+    false
+  );
 
   const ok = validateScheduledAiInstructions(
     "Remind Alex about tomorrow's project presentation and ask if slides are ready."
@@ -177,17 +190,23 @@ test("ScheduledAiCall & AiCallPreferences schemas enforce participant bounds, st
     true
   );
 
-  // Legal transitions
+  // Legal transitions (including waiting_for_media_agent)
   assert.equal(isLegalScheduledTransition("scheduled", "queued"), true);
+  assert.equal(isLegalScheduledTransition("queued", "waiting_for_media_agent"), true);
+  assert.equal(isLegalScheduledTransition("waiting_for_media_agent", "cancelled"), true);
+  assert.equal(isLegalScheduledTransition("waiting_for_media_agent", "completed"), false);
   assert.equal(isLegalScheduledTransition("scheduled", "completed"), false);
   assert.equal(isLegalScheduledTransition("completed", "scheduled"), false);
 
-  // Preferences schema validation
+  // Preferences schema enforces explicit opt-in default (false) and bounds
   const prefDoc = new AiCallPreferences({
     userId: recipientId,
     quietHours: { enabled: true, startMinute: 1320, endMinute: 420, timezone: "Asia/Kolkata" },
   });
   await prefDoc.validate();
+  assert.equal(prefDoc.aiCallsEnabled, false);
+  assert.equal(prefDoc.policyVersion, 2);
+  assert.equal(prefDoc.timezone, "UTC");
 
   const badPrefDoc = new AiCallPreferences({
     userId: recipientId,

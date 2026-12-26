@@ -4,6 +4,7 @@ const AI_AGENT_DISPLAY_NAME = "CallBuddy AI";
 const SCHEDULED_AI_CALL_STATUSES = [
   "scheduled",
   "queued",
+  "waiting_for_media_agent",
   "initiating",
   "ringing",
   "active",
@@ -25,6 +26,7 @@ const TERMINAL_SCHEDULED_AI_STATUSES = new Set([
 const PENDING_SCHEDULED_AI_STATUSES = [
   "scheduled",
   "queued",
+  "waiting_for_media_agent",
   "initiating",
   "ringing",
 ];
@@ -34,6 +36,8 @@ const AI_CALL_CATEGORIES = ["reminder", "check_in", "custom"];
 const AI_PERMISSION_MODES = ["anyone", "allowlist", "disabled"];
 const AI_OUTCOME_STATUSES = [
   "",
+  "waiting_for_media_agent",
+  "skipped_due_to_consent",
   "acknowledged",
   "declined",
   "follow_up_needed",
@@ -44,7 +48,8 @@ const AI_OUTCOME_STATUSES = [
 
 const LEGAL_STATUS_TRANSITIONS = Object.freeze({
   scheduled: new Set(["queued", "cancelled"]),
-  queued: new Set(["initiating", "scheduled", "failed", "cancelled"]),
+  queued: new Set(["initiating", "waiting_for_media_agent", "scheduled", "failed", "cancelled"]),
+  waiting_for_media_agent: new Set(["queued", "initiating", "cancelled", "failed"]),
   initiating: new Set(["ringing", "missed", "failed", "cancelled"]),
   ringing: new Set(["active", "rejected", "missed", "cancelled", "failed"]),
   active: new Set(["completed", "failed"]),
@@ -59,6 +64,7 @@ const DEFAULT_MIN_LEAD_TIME_MS = 60_000;
 const MAX_SCHEDULE_HORIZON_DAYS = 365;
 const INSTRUCTION_MIN_LENGTH = 5;
 const INSTRUCTION_MAX_LENGTH = 1000;
+const RAW_INSTRUCTION_MAX_LENGTH = 2000;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
 
@@ -66,6 +72,12 @@ function isLegalScheduledTransition(fromStatus, toStatus) {
   const allowed = LEGAL_STATUS_TRANSITIONS[fromStatus];
   return Boolean(allowed && allowed.has(toStatus));
 }
+
+const ICU_MODERN_TZ_ALIASES = Object.freeze({
+  "Asia/Calcutta": "Asia/Kolkata",
+  "Asia/Saigon": "Asia/Ho_Chi_Minh",
+  "Europe/Kiev": "Europe/Kyiv",
+});
 
 function canonicalizeIanaTimezone(rawTimezone) {
   if (typeof rawTimezone !== "string") return null;
@@ -79,7 +91,8 @@ function canonicalizeIanaTimezone(rawTimezone) {
   }
   try {
     const resolved = new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).resolvedOptions().timeZone;
-    return resolved || null;
+    if (!resolved) return null;
+    return ICU_MODERN_TZ_ALIASES[resolved] || resolved;
   } catch {
     return null;
   }
@@ -261,6 +274,13 @@ function validateScheduledAiInstructions(rawInstructions) {
   if (typeof rawInstructions !== "string") {
     return { valid: false, code: "INVALID_INSTRUCTIONS", error: "AI call instructions must be text." };
   }
+  if (rawInstructions.length > RAW_INSTRUCTION_MAX_LENGTH) {
+    return {
+      valid: false,
+      code: "INVALID_INSTRUCTIONS",
+      error: `Raw instructions must be ${RAW_INSTRUCTION_MAX_LENGTH} characters or fewer.`,
+    };
+  }
   if (CONTROL_CHARS_REGEX.test(rawInstructions)) {
     return { valid: false, code: "INVALID_INSTRUCTIONS", error: "Instructions contain invalid control characters." };
   }
@@ -282,6 +302,30 @@ function validateScheduledAiInstructions(rawInstructions) {
   }
 
   return { valid: true, instructions: sanitized };
+}
+
+function parseScheduledLocalDateTime({ date, time, scheduledLocalDateTime } = {}) {
+  if (date !== undefined && time !== undefined) {
+    return { valid: true, date, time };
+  }
+  if (typeof scheduledLocalDateTime === "string") {
+    const trimmed = scheduledLocalDateTime.trim();
+    // Require local YYYY-MM-DDTHH:mm(:00)? or YYYY-MM-DD HH:mm without UTC Z or numeric offset
+    const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::00)?$/);
+    if (!match) {
+      return {
+        valid: false,
+        code: "INVALID_DATE",
+        error: "scheduledLocalDateTime must use local YYYY-MM-DDTHH:mm format alongside an IANA timezone.",
+      };
+    }
+    return { valid: true, date: match[1], time: match[2] };
+  }
+  return {
+    valid: false,
+    code: "INVALID_DATE",
+    error: "Provide either date + time or scheduledLocalDateTime.",
+  };
 }
 
 function validateAiAgentOptions({ mode = "scripted_reminder", category = "reminder", voiceId = "default" } = {}) {
@@ -327,10 +371,12 @@ module.exports = {
   MAX_SCHEDULE_HORIZON_DAYS,
   INSTRUCTION_MIN_LENGTH,
   INSTRUCTION_MAX_LENGTH,
+  RAW_INSTRUCTION_MAX_LENGTH,
   isLegalScheduledTransition,
   canonicalizeIanaTimezone,
   isValidIanaTimezone,
   zonedLocalDateTimeToUtc,
+  parseScheduledLocalDateTime,
   getLocalDayKeyAndMinute,
   sanitizeAiInstructionText,
   validateScheduledAiInstructions,

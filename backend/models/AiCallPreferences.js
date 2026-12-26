@@ -16,7 +16,29 @@ const aiCallPreferencesSchema = new mongoose.Schema(
 
     aiCallsEnabled: {
       type: Boolean,
-      default: true,
+      default: false,
+    },
+
+    policyVersion: {
+      type: Number,
+      min: 1,
+      default: 2,
+    },
+
+    optInConfirmedAt: {
+      type: Date,
+      default: null,
+    },
+
+    timezone: {
+      type: String,
+      trim: true,
+      maxlength: 64,
+      default: "UTC",
+      validate: {
+        validator: isValidIanaTimezone,
+        message: "Invalid IANA timezone identifier.",
+      },
     },
 
     permissionMode: {
@@ -95,6 +117,9 @@ const aiCallPreferencesSchema = new mongoose.Schema(
 );
 
 aiCallPreferencesSchema.pre("validate", function validateQuietHoursTz() {
+  if (this.timezone && !isValidIanaTimezone(this.timezone)) {
+    this.invalidate("timezone", "Invalid IANA timezone identifier.");
+  }
   if (this.quietHours?.timezone && !isValidIanaTimezone(this.quietHours.timezone)) {
     this.invalidate("quietHours.timezone", "Invalid IANA timezone for quiet hours.");
   }
