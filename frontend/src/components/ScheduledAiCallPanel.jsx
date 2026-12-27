@@ -43,7 +43,12 @@ function generateIdempotencyKey() {
   return `sched_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) {
+export function ScheduledAiCallPanel({
+  token,
+  currentUser,
+  onOpenPreferences,
+  refreshSignal = 0,
+}) {
   const detectedTimezone = useMemo(() => detectLocalTimezone(), []);
   const timezoneOptions = useMemo(() => getTimezoneOptions(), []);
 
@@ -135,7 +140,7 @@ export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) 
     return () => {
       cancelled = true;
     };
-  }, [token, statusFilter]);
+  }, [token, statusFilter, refreshSignal]);
 
   // Debounced recipient discovery search using GET /api/users/search with stale-response prevention
   useEffect(() => {
@@ -212,7 +217,7 @@ export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) 
       setSubmitNotice(
         res.deduplicated
           ? `Already scheduled for ${res.scheduledCall?.recipient?.displayTag || effectiveRecipientTag} at ${res.scheduledCall?.localDateTime} (${res.scheduledCall?.timezone}).`
-          : `Scheduled CallBuddy AI reminder for ${res.scheduledCall?.recipient?.displayTag || effectiveRecipientTag} at ${res.scheduledCall?.localDateTime} (${res.scheduledCall?.timezone}). Note: Server AI voice execution activates in Task 4.3.`
+          : `Scheduled CallBuddy AI call for ${res.scheduledCall?.recipient?.displayTag || effectiveRecipientTag} at ${res.scheduledCall?.localDateTime} (${res.scheduledCall?.timezone}).`
       );
       idempotencyKeyRef.current = generateIdempotencyKey();
       await loadScheduledCalls({ targetPage: 1, targetStatus: statusFilter });
@@ -260,9 +265,8 @@ export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) 
           <Bot size={15} />
           <span>
             Schedules persist in MongoDB and require the recipient to opt in under{" "}
-            <b>AI Call Privacy</b>. Live AI voice participation launches in Task 4.3—until then,
-            due jobs pause truthfully as <code>AWAITING AI MEDIA WORKER</code> and never fake a
-            completed call.
+            <b>AI Call Privacy</b>. When due, the backend initiates a live{" "}
+            <code>CallBuddy AI</code> WebRTC voice call and records the truthful call outcome.
           </span>
         </div>
 
@@ -543,6 +547,11 @@ export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) 
             >
               <option value="">All statuses</option>
               <option value="scheduled">Scheduled</option>
+              <option value="ringing">Ringing</option>
+              <option value="active">In Progress</option>
+              <option value="completed">Completed</option>
+              <option value="missed">Missed</option>
+              <option value="rejected">Declined</option>
               <option value="waiting_for_media_agent">Awaiting Media Worker</option>
               <option value="cancelled">Cancelled</option>
               <option value="failed">Skipped / Failed</option>
@@ -590,11 +599,13 @@ export function ScheduledAiCallPanel({ token, currentUser, onOpenPreferences }) 
                     <p className="scheduled-call-instructions">{item.instructions}</p>
                   )}
 
-                  {(item.failureReason || item.outcome?.summary) && item.status !== "scheduled" && (
-                    <p className="scheduled-call-reason">
-                      {item.failureReason || item.outcome?.summary}
-                    </p>
-                  )}
+                  {(item.failureReason || item.outcome?.summary || item.outcome?.durationSeconds > 0) &&
+                    item.status !== "scheduled" && (
+                      <p className="scheduled-call-reason">
+                        {item.outcome?.durationSeconds > 0 ? `[${item.outcome.durationSeconds}s] ` : ""}
+                        {item.failureReason || item.outcome?.summary}
+                      </p>
+                    )}
 
                   {cancellable && (
                     <div className="scheduled-call-item-actions">

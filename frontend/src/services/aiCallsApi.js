@@ -44,7 +44,7 @@ export const AI_SCHEDULE_STATUS_META = Object.freeze({
   scheduled: { label: "SCHEDULED · PENDING DUE TIME", tone: "pending" },
   queued: { label: "PROCESSING LEASE", tone: "pending" },
   waiting_for_media_agent: {
-    label: "PREPARED · AWAITING AI MEDIA WORKER (TASK 4.3)",
+    label: "PREPARED · AWAITING AI MEDIA WORKER",
     tone: "waiting",
   },
   initiating: { label: "INITIATING", tone: "pending" },
@@ -153,6 +153,7 @@ export function buildPreferencesPatchPayload(draft = {}) {
     timezone: cleanTz,
     allowedCategories: Array.isArray(draft.allowedCategories) ? [...draft.allowedCategories] : [],
     maxCallsPerDay: clampedMax,
+    recordSummary: Boolean(draft.recordSummary),
     allowedSenderTags: normalizePreferenceTagList(draft.allowedSenderTags),
     blockedSenderTags: normalizePreferenceTagList(draft.blockedSenderTags),
     quietHours: {

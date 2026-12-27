@@ -32,6 +32,7 @@ export function AiCallPreferencesPanel({ token }) {
   const [permissionMode, setPermissionMode] = useState("anyone");
   const [timezone, setTimezone] = useState(detectedTimezone);
   const [maxCallsPerDay, setMaxCallsPerDay] = useState(3);
+  const [recordSummary, setRecordSummary] = useState(false);
   const [allowedCategories, setAllowedCategories] = useState(["reminder", "check_in", "custom"]);
   const [quietHoursEnabled, setQuietHoursEnabled] = useState(false);
   const [quietHoursStartTime, setQuietHoursStartTime] = useState("22:00");
@@ -48,6 +49,7 @@ export function AiCallPreferencesPanel({ token }) {
     setPermissionMode(prefs.permissionMode || "anyone");
     setTimezone(prefs.timezone || "UTC");
     setMaxCallsPerDay(Number.isFinite(prefs.maxCallsPerDay) ? prefs.maxCallsPerDay : 3);
+    setRecordSummary(Boolean(prefs.recordSummary));
     setAllowedCategories(
       Array.isArray(prefs.allowedCategories) ? prefs.allowedCategories : ["reminder", "check_in", "custom"]
     );
@@ -121,6 +123,7 @@ export function AiCallPreferencesPanel({ token }) {
         timezone,
         allowedCategories,
         maxCallsPerDay: Number(maxCallsPerDay),
+        recordSummary,
         allowedSenderTags,
         blockedSenderTags,
         quietHoursEnabled,
@@ -255,6 +258,18 @@ export function AiCallPreferencesPanel({ token }) {
               ))}
             </div>
           </div>
+
+          <label className="ai-pref-toggle-row">
+            <span>ALLOW AI CALL OUTCOME SUMMARIES FOR CALLER</span>
+            <input
+              type="checkbox"
+              checked={recordSummary}
+              onChange={(e) => {
+                setRecordSummary(e.target.checked);
+                setNotice("");
+              }}
+            />
+          </label>
 
           <label className="ai-pref-toggle-row">
             <span>QUIET HOURS ({timezone})</span>

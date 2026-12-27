@@ -151,6 +151,9 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const isCreatingSessionRef = useRef(false);
   const isThinkingRef = useRef(false);
   const currentUserNameRef = useRef(currentUser?.name);
+  const prevSocketConnectedRef = useRef(false);
+  const hasConnectedOnceRef = useRef(false);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
 
   useEffect(() => {
     isThinkingRef.current = isThinking;
@@ -251,6 +254,20 @@ function App({ token, currentUser, initialSession, onLogout }) {
       console.error("Could not load Voice Archive:", error);
     }
   }, [authHeaders]);
+
+  useEffect(() => {
+    const wasConnected = prevSocketConnectedRef.current;
+    prevSocketConnectedRef.current = callStateData.socketConnected;
+    if (!wasConnected && callStateData.socketConnected) {
+      if (!hasConnectedOnceRef.current) {
+        hasConnectedOnceRef.current = true;
+        return;
+      }
+      setReconnectSeq((n) => n + 1);
+      void loadSessions();
+      void loadVoiceRooms();
+    }
+  }, [callStateData.socketConnected, loadSessions, loadVoiceRooms]);
 
   const openVoiceArchiveRoom = async (roomId) => {
     setIsLoadingVoiceTranscript(true);
@@ -1137,6 +1154,7 @@ window.location.assign(roomLink);
                   token={token}
                   currentUser={currentUser}
                   onOpenPreferences={() => setIsSettingsOpen(true)}
+                  refreshSignal={reconnectSeq}
                 />
               </div>
             </div>

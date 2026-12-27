@@ -55,6 +55,7 @@ export function createCallStudioController({
     callError: "",
     notice: "",
     remoteStream: null,
+    aiCallState: null,
   };
 
   let activeEndpointCallId = null;
@@ -67,6 +68,7 @@ export function createCallStudioController({
 
   let pendingPresenceDeviceId = null;
   let registeredSocketDeviceId = null;
+  let hasDisconnectedBefore = false;
   let durationTimer = null;
   let destroyed = false;
   let listenersBound = false;
@@ -158,6 +160,7 @@ export function createCallStudioController({
       durationSeconds: 0,
       isMuted: false,
       remoteStream: null,
+      aiCallState: null,
       ...extraPatch,
     });
     flushPendingPresenceRegister();
@@ -224,6 +227,7 @@ export function createCallStudioController({
           durationSeconds: 0,
           isMuted: false,
           remoteStream: null,
+          aiCallState: null,
           callError: message,
         });
         return;
@@ -289,7 +293,7 @@ export function createCallStudioController({
     const call = payload?.call;
     if (destroyed || !call?.id) return;
     const currentUserId = String(getCurrentUser?.()?.id || "");
-    if (String(call.callerId) !== currentUserId) return;
+    if (!call.callerId || String(call.callerId) !== currentUserId) return;
 
     if (
       pendingCancelRequested ||
@@ -312,6 +316,7 @@ export function createCallStudioController({
         remoteParticipant: getRemoteParticipantFromCall(call, currentUserId),
         isCaller: true,
         connectionStatus: "ringing",
+        aiCallState: null,
         callError: "",
         notice: "",
       });
@@ -347,6 +352,7 @@ export function createCallStudioController({
       connectionStatus: "ringing",
       durationSeconds: 0,
       isMuted: false,
+      aiCallState: null,
       callError: "",
       notice: "",
     });
@@ -356,7 +362,7 @@ export function createCallStudioController({
     const call = payload?.call;
     if (destroyed || !call?.id) return;
     const currentUserId = String(getCurrentUser?.()?.id || "");
-    const isCallerSide = String(call.callerId) === currentUserId;
+    const isCallerSide = Boolean(call.callerId) && String(call.callerId) === currentUserId;
     const isCalleeSide = String(call.calleeId) === currentUserId;
 
     if (isCallerSide) {
@@ -435,15 +441,35 @@ export function createCallStudioController({
     updateState({ callError: translated });
   }
 
+  const REALTIME_DISCONNECT_ERROR = "Realtime connection lost. The call was disconnected.";
+
   function handleSocketConnect() {
     if (destroyed) return;
     registeredSocketDeviceId = null;
-    updateState({ socketConnected: true });
+    const wasReconnecting = hasDisconnectedBefore;
+    hasDisconnectedBefore = false;
+    const hadDisconnectBanner =
+      state.callState === CALL_STATES.ERROR &&
+      state.callError === REALTIME_DISCONNECT_ERROR;
+    updateState({
+      socketConnected: true,
+      ...(hadDisconnectBanner
+        ? {
+            callState: CALL_STATES.IDLE,
+            connectionStatus: "idle",
+            callError: "",
+            notice: "Realtime connection restored.",
+          }
+        : wasReconnecting
+        ? { notice: "Realtime connection restored." }
+        : {}),
+    });
     syncDeviceRegistration();
   }
 
   function handleSocketDisconnect() {
     if (destroyed) return;
+    hasDisconnectedBefore = true;
     registeredSocketDeviceId = null;
     const hadActive = state.callState !== CALL_STATES.IDLE && state.callState !== CALL_STATES.ERROR;
     rtcClient.cleanup();
@@ -463,7 +489,8 @@ export function createCallStudioController({
             durationSeconds: 0,
             isMuted: false,
             remoteStream: null,
-            callError: "Realtime connection lost. The call was disconnected.",
+            aiCallState: null,
+            callError: REALTIME_DISCONNECT_ERROR,
           }
         : {}),
     });
@@ -473,10 +500,31 @@ export function createCallStudioController({
   const onCancelled = (p) => handleCallTerminated(p, "cancelled");
   const onEnded = (p) => handleCallTerminated(p, "ended");
 
+  function handleAiCallState(payload) {
+    if (
+      destroyed ||
+      !payload?.callId ||
+      state.activeCall?.callerType !== "ai" ||
+      state.activeCall?.id !== payload.callId
+    ) {
+      return;
+    }
+    updateState({ aiCallState: payload.state || null });
+  }
+
+  function handleSocketConnectError() {
+    if (destroyed) return;
+    hasDisconnectedBefore = true;
+    if (state.socketConnected) {
+      updateState({ socketConnected: false });
+    }
+  }
+
   function bindSocketListeners() {
     if (!socket || listenersBound) return;
     socket.on("connect", handleSocketConnect);
     socket.on("disconnect", handleSocketDisconnect);
+    socket.on("connect_error", handleSocketConnectError);
     socket.on("presence:updated", handlePresenceUpdated);
     socket.on("call:outgoing", handleCallOutgoing);
     socket.on("call:incoming", handleCallIncoming);
@@ -485,6 +533,7 @@ export function createCallStudioController({
     socket.on("call:cancelled", onCancelled);
     socket.on("call:ended", onEnded);
     socket.on("call:error", handleSocketCallError);
+    socket.on("call:ai-state", handleAiCallState);
     listenersBound = true;
   }
 
@@ -492,6 +541,7 @@ export function createCallStudioController({
     if (!socket || !listenersBound) return;
     socket.off("connect", handleSocketConnect);
     socket.off("disconnect", handleSocketDisconnect);
+    socket.off("connect_error", handleSocketConnectError);
     socket.off("presence:updated", handlePresenceUpdated);
     socket.off("call:outgoing", handleCallOutgoing);
     socket.off("call:incoming", handleCallIncoming);
@@ -500,6 +550,7 @@ export function createCallStudioController({
     socket.off("call:cancelled", onCancelled);
     socket.off("call:ended", onEnded);
     socket.off("call:error", handleSocketCallError);
+    socket.off("call:ai-state", handleAiCallState);
     listenersBound = false;
   }
 

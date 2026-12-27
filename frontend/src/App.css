@@ -2972,6 +2972,29 @@ textarea:focus-visible {
   border-color: rgba(58, 157, 255, 0.72);
 }
 
+.global-call-banner.is-ai-call,
+.call-stage-card.is-ai-call {
+  border-color: rgba(183, 255, 54, 0.52);
+}
+
+.ai-call-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(183, 255, 54, 0.36);
+  background: rgba(183, 255, 54, 0.08);
+  color: var(--lime);
+  font: 9px "DM Mono", monospace;
+  letter-spacing: 0.06em;
+}
+
+.ai-call-pill.is-live {
+  border-color: rgba(58, 157, 255, 0.55);
+  background: rgba(58, 157, 255, 0.14);
+  color: #9dd4ff;
+}
+
 .global-call-banner-info {
   display: flex;
   align-items: center;

@@ -140,6 +140,16 @@ export function getOrCreateWebDeviceId(userId, storage) {
 
 export function getRemoteParticipantFromCall(call, currentUserId) {
   if (!call) return null;
+  if (call.callerType === "ai") {
+    return {
+      id: null,
+      tag: call.caller?.tag || "callbuddy",
+      displayTag: call.caller?.displayTag || "@callbuddy",
+      name: call.caller?.name || "CallBuddy AI",
+      type: "ai",
+      onBehalfOf: call.onBehalfOf || null,
+    };
+  }
   const me = String(currentUserId || "");
   if (call.callerId && String(call.callerId) === me) {
     return call.callee || { id: call.calleeId, name: null, displayTag: null };
@@ -148,4 +158,12 @@ export function getRemoteParticipantFromCall(call, currentUserId) {
     return call.caller || { id: call.callerId, name: null, displayTag: null };
   }
   return call.callee || call.caller || null;
+}
+
+export function getAiStateLabel(aiCallState) {
+  if (aiCallState === "speaking") return "AI SPEAKING";
+  if (aiCallState === "thinking") return "AI THINKING...";
+  if (aiCallState === "listening") return "AI LISTENING";
+  if (aiCallState === "ended") return "AI ENDED";
+  return "";
 }

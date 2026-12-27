@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  Bot,
   Check,
   Mic,
   MicOff,
@@ -16,14 +17,25 @@ import {
   formatCallDuration,
   getAvailabilityStatus,
 } from "../services/callStudioController";
+import { getAiStateLabel } from "../services/callStudioHelpers";
 
-function getDisplayIdentity(participant) {
+function getDisplayIdentity(participant, activeCall) {
+  if (activeCall?.callerType === "ai" || participant?.type === "ai") {
+    const sponsorTag =
+      activeCall?.onBehalfOf?.displayTag || participant?.onBehalfOf?.displayTag || null;
+    return {
+      isAi: true,
+      name: activeCall?.aiAgent?.displayName || participant?.name || "CallBuddy AI",
+      tag: participant?.displayTag || "@callbuddy",
+      sponsorTag,
+    };
+  }
   if (!participant) {
-    return { name: "CallBuddy User", tag: "@unknown" };
+    return { isAi: false, name: "CallBuddy User", tag: "@unknown", sponsorTag: null };
   }
   const tag = participant.displayTag || (participant.tag ? `@${participant.tag}` : "@callbuddy");
   const name = participant.name || tag;
-  return { name, tag };
+  return { isAi: false, name, tag, sponsorTag: null };
 }
 
 function getAvailabilityMeta(status) {
@@ -48,11 +60,13 @@ export function GlobalCallBanner({
 }) {
   const {
     callState,
+    activeCall,
     remoteParticipant,
     connectionStatus,
     durationSeconds,
     isMuted,
     callError,
+    aiCallState,
   } = callStateData || {};
 
   const showBanner =
@@ -65,13 +79,20 @@ export function GlobalCallBanner({
 
   if (!showBanner) return null;
 
-  const peer = getDisplayIdentity(remoteParticipant);
+  const peer = getDisplayIdentity(remoteParticipant, activeCall);
+  const aiLabel = peer.isAi ? getAiStateLabel(aiCallState) : "";
 
   return (
-    <div className={`global-call-banner state-${callState}`} role="region" aria-label="Active call controls">
+    <div
+      className={`global-call-banner state-${callState} ${peer.isAi ? "is-ai-call" : ""}`}
+      role="region"
+      aria-label="Active call controls"
+    >
       <div className="global-call-banner-info">
         <div className="global-call-banner-badge">
-          {callState === CALL_STATES.INCOMING ? (
+          {peer.isAi ? (
+            <Bot size={15} />
+          ) : callState === CALL_STATES.INCOMING ? (
             <PhoneIncoming size={15} />
           ) : callError ? (
             <AlertCircle size={15} />
@@ -82,14 +103,15 @@ export function GlobalCallBanner({
 
         <div>
           <span className="global-call-banner-kicker">
-            {callState === CALL_STATES.INCOMING && "INCOMING 1-TO-1 AUDIO CALL"}
+            {callState === CALL_STATES.INCOMING &&
+              (peer.isAi ? "INCOMING CALLBUDDY AI CALL" : "INCOMING 1-TO-1 AUDIO CALL")}
             {callState === CALL_STATES.OUTGOING && "OUTGOING CALL · RINGING"}
             {callState === CALL_STATES.CONNECTING &&
               (connectionStatus === "reconnecting" ? "AUDIO RECONNECTING..." : "CONNECTING AUDIO...")}
             {callState === CALL_STATES.CONNECTED &&
               (connectionStatus === "reconnecting"
                 ? "AUDIO RECONNECTING..."
-                : `CONNECTED · ${formatCallDuration(durationSeconds)}`)}
+                : `CONNECTED · ${formatCallDuration(durationSeconds)}${aiLabel ? ` · ${aiLabel}` : ""}`)}
             {callState === CALL_STATES.ENDING && "ENDING CALL..."}
             {callState !== CALL_STATES.INCOMING &&
               callState !== CALL_STATES.OUTGOING &&
@@ -102,6 +124,8 @@ export function GlobalCallBanner({
           <strong>
             {callError
               ? callError
+              : peer.isAi && peer.sponsorTag
+              ? `${peer.name} (on behalf of ${peer.sponsorTag})`
               : `${peer.name} (${peer.tag})`}
           </strong>
         </div>
@@ -206,6 +230,7 @@ export function CallStudioCallingPanel({
 }) {
   const {
     callState,
+    activeCall,
     socketConnected,
     searchQuery,
     searchStatus,
@@ -219,6 +244,7 @@ export function CallStudioCallingPanel({
     isMuted,
     callError,
     notice,
+    aiCallState,
   } = callStateData;
 
   const isBusy =
@@ -228,7 +254,8 @@ export function CallStudioCallingPanel({
     callState === CALL_STATES.CONNECTED ||
     callState === CALL_STATES.ENDING;
 
-  const peer = getDisplayIdentity(remoteParticipant);
+  const peer = getDisplayIdentity(remoteParticipant, activeCall);
+  const aiLabel = peer.isAi ? getAiStateLabel(aiCallState) : "";
 
   return (
     <section className="direct-call-card" aria-label="One-to-one CallBuddy audio calling">
@@ -272,14 +299,23 @@ export function CallStudioCallingPanel({
       )}
 
       {callState === CALL_STATES.INCOMING && (
-        <div className="call-stage-card is-incoming" role="status" aria-live="polite">
+        <div
+          className={`call-stage-card is-incoming ${peer.isAi ? "is-ai-call" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
           <div className="call-stage-identity">
             <span className="call-stage-label">
-              <PhoneIncoming size={14} />
-              INCOMING AUDIO CALL
+              {peer.isAi ? <Bot size={14} /> : <PhoneIncoming size={14} />}
+              {peer.isAi ? "INCOMING AI AGENT CALL" : "INCOMING AUDIO CALL"}
             </span>
             <strong>{peer.name}</strong>
-            <code>{peer.tag}</code>
+            <div className="call-stage-subrow">
+              <code>{peer.tag}</code>
+              {peer.isAi && peer.sponsorTag && (
+                <span className="ai-call-pill">ON BEHALF OF {peer.sponsorTag}</span>
+              )}
+            </div>
           </div>
 
           <div className="call-stage-actions">
@@ -333,21 +369,31 @@ export function CallStudioCallingPanel({
       {(callState === CALL_STATES.CONNECTING ||
         callState === CALL_STATES.CONNECTED ||
         callState === CALL_STATES.ENDING) && (
-        <div className="call-stage-card is-active" role="status" aria-live="polite">
+        <div
+          className={`call-stage-card is-active ${peer.isAi ? "is-ai-call" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
           <div className="call-stage-identity">
             <span className="call-stage-label">
-              <Phone size={14} />
+              {peer.isAi ? <Bot size={14} /> : <Phone size={14} />}
               {callState === CALL_STATES.ENDING
                 ? "ENDING CALL..."
                 : callState === CALL_STATES.CONNECTED
                 ? connectionStatus === "reconnecting"
                   ? "RECONNECTING AUDIO..."
+                  : peer.isAi
+                  ? "CALLBUDDY AI CONNECTED"
                   : "AUDIO CONNECTED"
                 : "ESTABLISHING WEBRTC AUDIO..."}
             </span>
             <strong>{peer.name}</strong>
             <div className="call-stage-subrow">
               <code>{peer.tag}</code>
+              {peer.isAi && peer.sponsorTag && (
+                <span className="ai-call-pill">SPONSOR {peer.sponsorTag}</span>
+              )}
+              {aiLabel && <span className="ai-call-pill is-live">{aiLabel}</span>}
               <span className="call-duration-readout" aria-label="Call duration">
                 {formatCallDuration(durationSeconds)}
               </span>
