@@ -58,8 +58,8 @@ Whenever `aiAudioInput.js` detects sustained user speech frames (`consecutiveSpe
 ## 4. Audio Format, Codec & Timing Specifications
 - **RTP Codec:** `Opus` (`48000 Hz`, `2` channels negotiated in SDP `opus/48000/2`; mono encoding/decoding handled cleanly by `opusscript(48000, 1, VOIP)`).
 - **RTP Frame Pacing:** Standard `20 ms` frames (`960` samples @ `48kHz`, `1920` bytes Int16 LE PCM per frame), incrementing RTP `timestamp` by `960` and monotonic `sequenceNumber` (`uint16` wrap).
-- **Upstream Resampling:** Simple bounded linear-interpolation resampler converting incoming `48kHz` PCM -> `16kHz` mono `16-bit` RIFF WAV for low-bandwidth Whisper upload; converting TTS WAV (`22.05kHz` / `24kHz` / `48kHz`, mono or stereo) -> `48kHz` mono Int16 PCM for Opus RTP emission.
-- **Buffer Bounds:** Max utterance capture `<= 15 seconds` (`480 KB` @ `16kHz`); max TTS output payload `<= 2 MB`; jitter/frame ring queue bounded so slow consumers cannot accumulate unbounded RAM.
+- **Upstream & Output Resampling:** `48kHz` -> `16kHz` mono `16-bit` RIFF WAV uses a 3-sample averaging decimation filter (`downsample48kTo16k`); TTS WAV (`8kHz–192kHz`, mono or stereo) is downmixed to mono and resampled via linear interpolation (`resampleTo48k`) into `48kHz` mono Int16 PCM for Opus RTP emission.
+- **Buffer Bounds:** Max utterance capture `<= 15 seconds` (`480 KB` @ `16kHz`); max TTS output payload `<= 4 MB` (`MAX_TTS_OUTPUT_BYTES` / `MAX_WAV_BYTES`); jitter/frame ring queue bounded so slow consumers cannot accumulate unbounded RAM.
 
 ---
 
@@ -77,10 +77,11 @@ Whenever `aiAudioInput.js` detects sustained user speech frames (`consecutiveSpe
 
 ## 6. Concurrency, Resource Limits & Security
 - **Resource Bounds (Process-Local Config):**
-  - `AI_MAX_CONCURRENT_MEDIA_SESSIONS` (default `5`) — graceful rejection / retry scheduling when exhausted
-  - `MAX_CALL_DURATION_MS` (`300_000` / 5 min) and `MAX_CONVERSATION_TURNS` (`10`)
+  - `AI_MAX_CONCURRENT_MEDIA_SESSIONS` (default `5`) — synchronous slot reservation & graceful retry/rejection when exhausted
+  - `MAX_CALL_DURATION_MS` (`300_000` / 5 min), `DEFAULT_MEDIA_CONNECT_TIMEOUT_MS` (`20_000` / 20s ICE/media handshake timeout), and `DEFAULT_MAX_TURNS` (`8` assistant turns)
   - `MAX_UTTERANCE_MS` (`15_000`), `STT_TIMEOUT_MS` (`15_000`), `LLM_TIMEOUT_MS` (`15_000`), `TTS_TIMEOUT_MS` (`15_000`)
-  - Strict cleanup (`pc.close()`, `opusEncoder.delete()`, `opusDecoder.delete()`, abort controllers, timer clears) in idempotent `finally`/teardown hooks on hangup, disconnect, or ICE failure.
+  - Structured provider failure classification (`TTS_MODEL_TERMS_REQUIRED`, `TTS_AUTH_INVALID`, `TTS_FORBIDDEN`, `TTS_RATE_LIMITED`, `TTS_BAD_REQUEST`, `TTS_NETWORK_ERROR`, `TTS_TIMEOUT`, `TTS_INVALID_RESPONSE`, `TTS_INVALID_AUDIO`, `TTS_UNCONFIGURED`) ensures provider errors terminate the single call cleanly (`ScheduledAiCall -> failed`, `CallSession -> ended/media_error`) without unhandled EventEmitter/promise crashes or credential leakage.
+  - Strict cleanup (`pc.close()`, `opusEncoder.delete()`, `opusDecoder.delete()`, abort controllers, timer clears, `endedHandlerPromise`/`activeTransitionPromise` awaiting) in idempotent `finally`/teardown hooks on hangup, disconnect, shutdown, or ICE failure.
 - **Multi-Instance Limitation:** Process-local session counters and `werift` UDP sockets live inside one backend Node instance. Horizontal scaling across nodes later requires sticky worker ownership or external SFU/media nodes.
 - **Security & Prompt Boundaries:**
   - `CallSession` uses `callerType: "ai"`, `callerId: null`, `aiAgent: { agentKey: "callbuddy_ai", displayName: "CallBuddy AI" }`, `onBehalfOfUserId`, and `scheduledAiCallId` — never spoofing human `callerId` or creating fake `User` rows.
