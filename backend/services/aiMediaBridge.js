@@ -52,6 +52,7 @@ function createAiMediaBridge() {
     hasSession: (callId) => Boolean(getSession(callId)),
     notifyAccepted: (payload) => dispatchLifecycle(payload?.call?.id, "onAccepted", payload),
     notifyRejected: (payload) => dispatchLifecycle(payload?.call?.id, "onRejected", payload),
+    notifyCancelled: (payload) => dispatchLifecycle(payload?.call?.id, "onCancelled", payload),
     notifyEnded: (payload) => dispatchLifecycle(payload?.call?.id, "onEnded", payload),
     dispatchSignal,
     clear,

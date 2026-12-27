@@ -74,6 +74,11 @@ const aiCallPreferencesSchema = new mongoose.Schema(
       },
     },
 
+    recordSummary: {
+      type: Boolean,
+      default: false,
+    },
+
     quietHours: {
       enabled: {
         type: Boolean,

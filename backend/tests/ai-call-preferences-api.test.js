@@ -156,6 +156,7 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
         blockedSenderTags: [`sp_${runId}`],
         allowedCategories: ["reminder", "check_in"],
         maxCallsPerDay: 4,
+        recordSummary: true,
         quietHours: {
           enabled: true,
           startTime: "22:30",
@@ -170,6 +171,7 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
     assert.equal(updated.data.preferences.permissionMode, "allowlist");
     assert.equal(updated.data.preferences.timezone, "Asia/Kolkata");
     assert.equal(updated.data.preferences.maxCallsPerDay, 4);
+    assert.equal(updated.data.preferences.recordSummary, true);
     assert.equal(updated.data.preferences.quietHours.startMinute, 22 * 60 + 30);
     assert.equal(updated.data.preferences.quietHours.endMinute, 7 * 60 + 15);
     assert.deepEqual(updated.data.preferences.allowedSenderIds, [String(rishi._id)]);
@@ -184,6 +186,7 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
     assert.equal(rishiGet.status, 200);
     assert.equal(rishiGet.data.preferences.userId, String(rishi._id));
     assert.equal(rishiGet.data.preferences.aiCallsEnabled, false);
+    assert.equal(rishiGet.data.preferences.recordSummary, false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     if (createdUserIds.length) {

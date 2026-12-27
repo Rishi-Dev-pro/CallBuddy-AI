@@ -445,6 +445,33 @@ async function failExhaustedStaleScheduledCalls({ now = new Date(), filter: extr
 }
 
 /**
+ * Reconciles orphaned in-flight ringing/active ScheduledAiCall rows left behind after a server crash/restart.
+ */
+async function recoverOrphanedAiCallsOnStartup({ now = new Date() } = {}) {
+  const res = await ScheduledAiCall.updateMany(
+    {
+      status: { $in: ["initiating", "ringing", "active"] },
+    },
+    {
+      $set: {
+        status: "failed",
+        leaseOwner: "",
+        leaseExpiresAt: null,
+        completedAt: now,
+        failureCode: "SERVER_RESTART_INTERRUPTED",
+        failureReason: "In-flight AI call was interrupted by a server restart.",
+        "outcome.resultStatus": "failed",
+        "outcome.summary": "Interrupted by server restart.",
+      },
+    }
+  );
+  return {
+    matchedCount: res.matchedCount || 0,
+    modifiedCount: res.modifiedCount || 0,
+  };
+}
+
+/**
  * Revalidates recipient consent right before initiating outbound AI call delivery.
  */
 async function revalidateConsentForExecution(scheduledCallDoc, { now = new Date() } = {}) {
@@ -739,6 +766,7 @@ module.exports = {
   claimDueScheduledAiCall,
   claimDueScheduledAiCalls,
   failExhaustedStaleScheduledCalls,
+  recoverOrphanedAiCallsOnStartup,
   revalidateConsentForExecution,
   transitionScheduledAiCall,
   cancelScheduledAiCall,

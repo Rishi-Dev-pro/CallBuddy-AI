@@ -47,7 +47,7 @@ function mapCreateErrorStatus(result) {
   }
 }
 
-function createAiCallsRouter({ authRequired, createOperationRateLimit }) {
+function createAiCallsRouter({ authRequired, createOperationRateLimit, onScheduleCancelled = null }) {
   const router = express.Router();
 
   const preferencesReadRateLimit = createOperationRateLimit({
@@ -282,6 +282,12 @@ function createAiCallsRouter({ authRequired, createOperationRateLimit }) {
         return res.status(409).json({
           code: result.code,
           error: result.error,
+        });
+      }
+
+      if (typeof onScheduleCancelled === "function") {
+        await Promise.resolve(onScheduleCancelled(result.scheduledCall)).catch((err) => {
+          console.error("Post-cancel AI call cleanup error:", err?.message || err);
         });
       }
 

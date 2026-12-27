@@ -62,6 +62,7 @@ const {
   acceptCallInvitation,
   rejectCallInvitation,
   cancelCallInvitation,
+  cancelAiCallInvitation,
   hangupCallSession,
   authorizeCallSignaling,
   getUserCallHistory,
@@ -71,7 +72,10 @@ const {
   validateSdpSignalPayload,
   validateIceCandidatePayload,
 } = require("./services/webrtcSignaling");
-const { migrateLegacyDefaultAiPreferences } = require("./services/aiCallScheduler");
+const {
+  migrateLegacyDefaultAiPreferences,
+  recoverOrphanedAiCallsOnStartup,
+} = require("./services/aiCallScheduler");
 const { createAiCallWorker } = require("./services/aiCallWorker");
 const { createAiCallsRouter } = require("./routes/aiCalls");
 const { createAiMediaBridge } = require("./services/aiMediaBridge");
@@ -974,16 +978,17 @@ function handleSocketConnection(socket) {
         status: "accepted",
         acceptedByUserId: safeCall.calleeId,
       };
-      if (safeCall.callerType === "ai") {
-        aiMediaBridge.notifyAccepted(evtPayload);
-      }
       if (safeCall.callerId) {
         io.to(`user:${safeCall.callerId}`).emit("call:accepted", evtPayload);
       }
       io.to(`user:${safeCall.calleeId}`).emit("call:accepted", evtPayload);
 
+      // Acknowledge accept before triggering AI offer emission so callee listeners bind first
       if (typeof callback === "function") {
         callback({ ok: true, call: safeCall });
+      }
+      if (safeCall.callerType === "ai") {
+        aiMediaBridge.notifyAccepted(evtPayload);
       }
     } catch (error) {
       console.error("Call accept error:", error);
@@ -1220,11 +1225,18 @@ function handleSocketConnection(socket) {
       }
 
       if (auth.targetIsAi) {
-        aiMediaBridge.dispatchSignal(validation.value.callId, {
+        const dispatched = aiMediaBridge.dispatchSignal(validation.value.callId, {
           type: "ice-candidate",
           fromUserId: auth.senderUserId,
           candidate: validation.value.candidate,
         });
+        if (!dispatched) {
+          return respondCallError(socket, callback, {
+            callId: validation.value.callId,
+            code: "INVALID_CALL_STATE",
+            error: "AI media session is not active for signaling.",
+          });
+        }
       } else if (auth.recipientUserId) {
         io.to(`user:${auth.recipientUserId}`).emit("call:signal:ice-candidate", {
           callId: validation.value.callId,
@@ -1264,6 +1276,7 @@ function handleSocketConnection(socket) {
       const result = await hangupCallSession({
         callId: validation.value.callId,
         userId: socket.data.userId,
+        socketDeviceId: socket.data.deviceId || "",
         reason: validation.value.reason,
       });
 
@@ -2977,7 +2990,35 @@ Opening script: ${script || "No custom opening script provided."}
   }
 });
 
-app.use("/api/ai-calls", createAiCallsRouter({ authRequired, createOperationRateLimit }));
+async function handleScheduledAiCallCancelled(scheduledCallDoc) {
+  if (!scheduledCallDoc?._id) return;
+  const cancelRes = await cancelAiCallInvitation({
+    scheduledAiCallId: scheduledCallDoc._id,
+    callId: scheduledCallDoc.callSessionId || null,
+    reason: "caller_cancelled",
+  });
+  if (!cancelRes.ok || !cancelRes.session) return;
+
+  const safeCall = getSafeCallSession(cancelRes.session);
+  const evtPayload = {
+    call: safeCall,
+    status: "cancelled",
+    reason: safeCall.endReason || "caller_cancelled",
+  };
+  aiMediaBridge.notifyCancelled(evtPayload);
+  if (safeCall.calleeId) {
+    io.to(`user:${safeCall.calleeId}`).emit("call:cancelled", evtPayload);
+  }
+}
+
+app.use(
+  "/api/ai-calls",
+  createAiCallsRouter({
+    authRequired,
+    createOperationRateLimit,
+    onScheduleCancelled: handleScheduledAiCallCancelled,
+  })
+);
 
 /* =========================
    VOICE ARCHIVE
@@ -3105,6 +3146,7 @@ if (require.main === module) {
       await AiCallPreferences.createIndexes();
       await migrateLegacyDefaultAiPreferences();
       await sweepExpiredCallInvitations({ force: true });
+      await recoverOrphanedAiCallsOnStartup();
       aiCallWorker.start();
       console.info(
         `✅ MongoDB Connected! Scheduled AI worker active (poll=${aiCallWorker.pollIntervalMs}ms).`
@@ -3135,6 +3177,7 @@ module.exports = {
   getSafeDevice,
   presenceRegistry,
   aiMediaBridge,
+  handleScheduledAiCallCancelled,
   socketAuthMiddleware,
   handleSocketConnection,
   sweepStalePresenceSockets,

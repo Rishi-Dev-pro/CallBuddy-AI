@@ -25,6 +25,7 @@ const ALLOWED_PREFERENCE_PATCH_KEYS = new Set([
   "blockedSenderTags",
   "allowedCategories",
   "maxCallsPerDay",
+  "recordSummary",
   "quietHours",
 ]);
 
@@ -76,6 +77,7 @@ function getSafeAiCallPreferences(prefDoc, fallbackUserId = null, hydratedUsersB
     maxCallsPerDay: Number.isFinite(prefDoc?.maxCallsPerDay)
       ? prefDoc.maxCallsPerDay
       : DEFAULT_MAX_CALLS_PER_DAY,
+    recordSummary: Boolean(prefDoc && prefDoc.recordSummary === true),
     quietHours: {
       enabled: Boolean(prefDoc?.quietHours?.enabled),
       startMinute: Number.isFinite(prefDoc?.quietHours?.startMinute)
@@ -418,6 +420,18 @@ async function updateRecipientAiCallPreferences(userId, rawBody) {
         };
       }
       updateSet.maxCallsPerDay = rawBody.maxCallsPerDay;
+    }
+
+    if (rawBody.recordSummary !== undefined) {
+      if (typeof rawBody.recordSummary !== "boolean") {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: "INVALID_PREFERENCES",
+          error: "recordSummary must be boolean.",
+        };
+      }
+      updateSet.recordSummary = rawBody.recordSummary;
     }
 
     if (rawBody.allowedSenderIds !== undefined || rawBody.allowedSenderTags !== undefined) {

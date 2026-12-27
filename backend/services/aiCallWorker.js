@@ -327,7 +327,7 @@ async function processScheduledAiCall(scheduledCallId, workerContext = {}) {
       );
 
       return {
-        ok: true,
+        ok: execResult?.ok !== false,
         outcome: execResult?.outcome || "prepared",
         scheduledCall: execResult?.scheduledCall || initTransition.scheduledCall,
         ...(execResult?.callSession ? { callSession: execResult.callSession } : {}),
