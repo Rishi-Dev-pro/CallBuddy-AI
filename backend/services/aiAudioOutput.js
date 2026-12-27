@@ -236,7 +236,9 @@ function createAiAudioOutput({
             error: String(err?.message || err),
             reason: "send_error",
           });
-          emitter.emit("error", err);
+          if (emitter.listenerCount("error") > 0) {
+            emitter.emit("error", err);
+          }
           return;
         }
 

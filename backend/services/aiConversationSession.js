@@ -75,6 +75,20 @@ function createAiConversationSession({
     });
   }
 
+  function safeEmitSessionError(err) {
+    if (emitter.listenerCount("error") > 0) {
+      emitter.emit("error", err);
+    } else {
+      console.error(`AI conversation session error (${callId || "unknown"}):`, {
+        code: err?.code,
+        status: err?.status,
+        message: String(err?.message || err || "")
+          .replace(/\b(gsk_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,})\b/gi, "[REDACTED_KEY]")
+          .slice(0, 200),
+      });
+    }
+  }
+
   function cancelInFlightOutput(reason = "barge_in") {
     turnGeneration += 1;
     if (activeResponseAbort) {
@@ -108,7 +122,7 @@ function createAiConversationSession({
       const playback = await output.playWav(synth.wavBuffer);
       if (!closed && generationAtStart === turnGeneration) {
         input.setAssistantSpeaking(false);
-        if (!playback.interrupted && !playback.closed) {
+        if (!playback.interrupted && !playback.closed && !playback.error) {
           emitAiState("listening");
         }
       }
@@ -116,6 +130,7 @@ function createAiConversationSession({
       return {
         completed: !playback.interrupted && !playback.closed && !playback.error,
         interrupted: Boolean(playback.interrupted),
+        error: playback.error || null,
       };
     } catch (err) {
       if (generationAtStart === turnGeneration) {
@@ -158,12 +173,19 @@ function createAiConversationSession({
       if (closed || gen !== turnGeneration || !opening?.reply) return;
 
       const spoken = await speakText(opening.reply, gen);
+      if (spoken.error && !closed && gen === turnGeneration) {
+        const audioErr = new Error(spoken.error);
+        audioErr.code = "AI_MEDIA_FAILURE";
+        safeEmitSessionError(audioErr);
+        await finish("failed", audioErr);
+        return;
+      }
       if (spoken.completed && opening.shouldEndCall && !closed && gen === turnGeneration) {
         await finish("completed");
       }
     } catch (err) {
       if (!closed && gen === turnGeneration && !isAbortLikeError(err)) {
-        emitter.emit("error", err);
+        safeEmitSessionError(err);
         await finish("failed", err);
       }
     } finally {
@@ -220,13 +242,27 @@ function createAiConversationSession({
       });
 
       const playback = await speakText(reply.reply, gen);
+      if (playback.error && !closed && gen === turnGeneration) {
+        const audioErr = new Error(playback.error);
+        audioErr.code = "AI_MEDIA_FAILURE";
+        safeEmitSessionError(audioErr);
+        await finish("failed", audioErr);
+        return;
+      }
       if (playback.completed && reply.shouldEndCall && !closed && gen === turnGeneration) {
         await finish("completed");
       }
     } catch (err) {
       if (!closed && gen === turnGeneration && !isAbortLikeError(err)) {
-        emitter.emit("error", err);
-        emitAiState("listening");
+        safeEmitSessionError(err);
+        const isFatalProviderError =
+          err?.retryable === false &&
+          (String(err?.code || "").startsWith("TTS_") || err?.status === 401 || err?.status === 403);
+        if (isFatalProviderError) {
+          await finish("failed", err);
+        } else {
+          emitAiState("listening");
+        }
       }
     } finally {
       if (activeResponseAbort === controller) {
@@ -281,18 +317,33 @@ function createAiConversationSession({
   const onPeerFailed = () => {
     void finish("failed", new Error("WebRTC media connection failed"));
   };
+  const onPeerError = (err) => {
+    safeEmitSessionError(err);
+    void finish("failed", err);
+  };
   const onPeerClosed = () => {
     void finish("hangup");
+  };
+  const onOutputError = (err) => {
+    safeEmitSessionError(err);
+    void finish("failed", err);
+  };
+  const onInputDecodeError = () => {
+    // Non-fatal packet decode artifact; dropped individually by input pipeline
   };
 
   mediaPeer?.on("opusPacket", onOpusPacket);
   mediaPeer?.on("connected", onPeerConnected);
   mediaPeer?.on("failed", onPeerFailed);
+  mediaPeer?.on("error", onPeerError);
   mediaPeer?.on("closed", onPeerClosed);
+
+  output.on("error", onOutputError);
 
   input.on("bargeIn", onBargeIn);
   input.on("utterance", onUtterance);
   input.on("silenceTimeout", onSilenceTimeout);
+  input.on("decodeError", onInputDecodeError);
 
   async function finish(reason = "completed", error = null) {
     if (closed) return null;
@@ -308,11 +359,15 @@ function createAiConversationSession({
     mediaPeer?.off?.("opusPacket", onOpusPacket);
     mediaPeer?.off?.("connected", onPeerConnected);
     mediaPeer?.off?.("failed", onPeerFailed);
+    mediaPeer?.off?.("error", onPeerError);
     mediaPeer?.off?.("closed", onPeerClosed);
+
+    output.off?.("error", onOutputError);
 
     input.off?.("bargeIn", onBargeIn);
     input.off?.("utterance", onUtterance);
     input.off?.("silenceTimeout", onSilenceTimeout);
+    input.off?.("decodeError", onInputDecodeError);
 
     output.close();
     input.close();
@@ -327,6 +382,7 @@ function createAiConversationSession({
       reason,
       durationMs,
       error: error ? String(error.message || error) : null,
+      errorCode: error?.code ? String(error.code) : "",
       ...outcome,
     };
     emitter.emit("ended", result);

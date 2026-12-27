@@ -162,6 +162,17 @@ function createAiMediaPeer({
     }
   };
 
+  const onPcInternalError = (err) => {
+    if (closed) return;
+    if (emitter.listenerCount("error") > 0) {
+      emitter.emit("error", err);
+    }
+    handleStateUpdate("failed");
+  };
+  if (typeof pc.on === "function") {
+    pc.on("error", onPcInternalError);
+  }
+
   async function flushPendingIceCandidates() {
     while (pendingIceCandidates.length > 0 && !closed) {
       const candidate = pendingIceCandidates.shift();
@@ -286,6 +297,11 @@ function createAiMediaPeer({
     pc.onicecandidate = null;
     pc.onconnectionstatechange = null;
     pc.oniceconnectionstatechange = null;
+    if (typeof pc.off === "function") {
+      pc.off("error", onPcInternalError);
+    } else if (typeof pc.removeListener === "function") {
+      pc.removeListener("error", onPcInternalError);
+    }
 
     try {
       if (typeof localTrack.stop === "function") {

@@ -62,6 +62,10 @@ class WhisperProvider {
     this.prompt = prompt;
   }
 
+  isAvailable() {
+    return Boolean(this.client && String(this.client.apiKey || "").trim());
+  }
+
   async transcribe(audioBuffer, mimeType) {
     if (!Buffer.isBuffer(audioBuffer) || audioBuffer.length === 0) {
       return "";

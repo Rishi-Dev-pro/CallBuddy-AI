@@ -1,4 +1,6 @@
+const crypto = require("node:crypto");
 const AiCallPreferences = require("../models/AiCallPreferences");
+const CallSession = require("../models/CallSession");
 const { transitionScheduledAiCall } = require("./aiCallScheduler");
 const {
   createAiCallInvitation,
@@ -15,6 +17,20 @@ const { createAiConversationSession } = require("./aiConversationSession");
 
 const DEFAULT_MAX_CONCURRENT_MEDIA_SESSIONS = 5;
 const DEFAULT_RETRY_BACKOFF_MS = 30_000;
+const DEFAULT_MEDIA_CONNECT_TIMEOUT_MS = 20_000;
+
+function sanitizeFailureReason(raw, fallback = "Scheduled AI call execution failed.") {
+  const redacted = String(raw || fallback)
+    .replace(/\b(gsk_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,})\b/gi, "[REDACTED_KEY]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
+    .replace(/mongodb(?:\+srv)?:\/\/\S+/gi, "mongodb://[REDACTED]");
+  const clean = redacted
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return (clean || fallback).slice(0, 200);
+}
 
 function resolveMaxConcurrentMediaSessions(overrideVal) {
   const raw = Number(
@@ -39,9 +55,11 @@ function createAiMediaExecutor({
   textToSpeech = null,
   maxConcurrentSessions,
   inviteTimeoutMs,
+  connectTimeoutMs = DEFAULT_MEDIA_CONNECT_TIMEOUT_MS,
   maxCallDurationMs = 300_000,
   maxConversationTurns = 8,
   retryBackoffMs = DEFAULT_RETRY_BACKOFF_MS,
+  onExpiredCallSessions = null,
   createPeer = createAiMediaPeer,
   createSession = createAiConversationSession,
   logger = console,
@@ -49,9 +67,14 @@ function createAiMediaExecutor({
   const tts = textToSpeech || createAiTextToSpeech();
   const maxConcurrent = resolveMaxConcurrentMediaSessions(maxConcurrentSessions);
   const resolvedInviteTimeoutMs = inviteTimeoutMs || getCallInviteTimeoutMs();
-  const activeRuns = new Map(); // callId -> run state
+  const activeRuns = new Map(); // slotKey (pendingKey or callId) -> run state
 
   function isAvailable() {
+    const hasConfiguredSpeech = speechProvider
+      ? typeof speechProvider.isAvailable === "function"
+        ? speechProvider.isAvailable()
+        : true
+      : Boolean(groqClient && String(groqClient.apiKey || process.env.GROQ_API_KEY || "").trim());
     return Boolean(
       io &&
         presenceRegistry &&
@@ -59,8 +82,33 @@ function createAiMediaExecutor({
         tts &&
         typeof tts.isAvailable === "function" &&
         tts.isAvailable() &&
-        (groqClient || speechProvider)
+        hasConfiguredSpeech
     );
+  }
+
+  function emitExpiredList(expiredSessions = []) {
+    if (!Array.isArray(expiredSessions) || expiredSessions.length === 0) return;
+    if (typeof onExpiredCallSessions === "function") {
+      onExpiredCallSessions(expiredSessions);
+      return;
+    }
+    for (const session of expiredSessions) {
+      const safeCall = getSafeCallSession(session);
+      const payload = {
+        call: safeCall,
+        status: "missed",
+        reason: safeCall.endReason || "timeout",
+      };
+      if (safeCall.callerType === "ai") {
+        aiMediaBridge.notifyEnded(payload);
+      }
+      if (safeCall.callerId) {
+        io.to(`user:${safeCall.callerId}`).emit("call:ended", payload);
+      }
+      if (safeCall.calleeId) {
+        io.to(`user:${safeCall.calleeId}`).emit("call:ended", payload);
+      }
+    }
   }
 
   async function finalizeScheduledOutcome({
@@ -71,19 +119,32 @@ function createAiMediaExecutor({
     patch = {},
     now = new Date(),
   }) {
+    const sanitizedPatch = { ...patch };
+    if (sanitizedPatch.failureReason !== undefined) {
+      sanitizedPatch.failureReason = sanitizedPatch.failureReason
+        ? sanitizeFailureReason(sanitizedPatch.failureReason)
+        : "";
+    }
+    if (sanitizedPatch.outcome && typeof sanitizedPatch.outcome.summary === "string") {
+      sanitizedPatch.outcome = {
+        ...sanitizedPatch.outcome,
+        summary: sanitizedPatch.outcome.summary.slice(0, 500),
+      };
+    }
+
     try {
       return await transitionScheduledAiCall({
         callId: String(scheduledId),
         fromStatus,
         toStatus,
         leaseOwner,
-        patch,
+        patch: sanitizedPatch,
         now,
       });
     } catch (err) {
       logger?.error?.(
         `Failed to finalize ScheduledAiCall ${String(scheduledId)} (${fromStatus}->${toStatus}):`,
-        err?.message || err
+        sanitizeFailureReason(err?.message || err)
       );
       return { ok: false };
     }
@@ -99,6 +160,7 @@ function createAiMediaExecutor({
     terminalOutcomeStatus,
     terminalSummary,
   }) {
+    const safeReason = sanitizeFailureReason(retryReason);
     if ((scheduledDoc.attemptCount || 0) < (scheduledDoc.maxAttempts || 3)) {
       const nextRetryAt = new Date(now.getTime() + retryBackoffMs);
       const retryRes = await finalizeScheduledOutcome({
@@ -109,7 +171,7 @@ function createAiMediaExecutor({
         patch: {
           nextRetryAt,
           failureCode: retryCode,
-          failureReason: retryReason,
+          failureReason: safeReason,
         },
         now,
       });
@@ -127,7 +189,7 @@ function createAiMediaExecutor({
       leaseOwner: workerId,
       patch: {
         failureCode: retryCode,
-        failureReason: retryReason,
+        failureReason: safeReason,
         outcome: {
           summary: terminalSummary,
           resultStatus: terminalOutcomeStatus,
@@ -148,7 +210,7 @@ function createAiMediaExecutor({
     const recipientId = String(scheduledDoc.recipientId);
 
     if (!isAvailable()) {
-      return finalizeScheduledOutcome({
+      const failRes = await finalizeScheduledOutcome({
         scheduledId,
         fromStatus: "initiating",
         toStatus: "failed",
@@ -164,8 +226,14 @@ function createAiMediaExecutor({
         },
         now,
       });
+      return {
+        ok: false,
+        outcome: failRes.ok ? "failed" : "lease_lost",
+        scheduledCall: failRes.scheduledCall || scheduledDoc,
+      };
     }
 
+    // Reserve concurrency slot synchronously BEFORE async awaits to prevent TOCTOU overshoot
     if (activeRuns.size >= maxConcurrent) {
       return handleRetryOrTerminal({
         scheduledDoc,
@@ -179,69 +247,140 @@ function createAiMediaExecutor({
       });
     }
 
-    const presence = presenceRegistry?.getUserPresence?.(recipientId);
-    if (!presence || presence.status !== "online") {
-      return handleRetryOrTerminal({
-        scheduledDoc,
-        workerId,
-        now,
-        retryCode: "RECIPIENT_OFFLINE",
-        retryReason: "Recipient has no connected CallBuddy devices online.",
-        terminalStatus: "missed",
-        terminalOutcomeStatus: "unanswered",
-        terminalSummary: "Recipient was offline when scheduled call attempts ran.",
-      });
-    }
+    const reservationKey = `pending_${scheduledId}_${crypto.randomBytes(4).toString("hex")}`;
+    let mediaPeer = null;
+    let conversationSession = null;
+    let ringTimer = null;
+    let connectTimer = null;
+    let finalized = false;
+    let shutdownRequested = false;
+    let currentScheduledStatus = "initiating";
+    let pendingFinalizationPromise = null;
+    let endedHandlerPromise = null;
+    let activeTransitionPromise = null;
 
-    const inviteRes = await createAiCallInvitation({
-      scheduledAiCallId: scheduledDoc._id,
-      onBehalfOfUserId: scheduledDoc.senderId,
-      recipientUserId: scheduledDoc.recipientId,
-      aiAgent: scheduledDoc.aiAgent,
-      presenceRegistry,
-      timeoutMs: resolvedInviteTimeoutMs,
-      now,
+    const releaseReservation = () => {
+      activeRuns.delete(reservationKey);
+    };
+
+    activeRuns.set(reservationKey, {
+      callId: reservationKey,
+      scheduledId,
+      recipientId,
+      cleanup: async () => {
+        shutdownRequested = true;
+        finalized = true;
+        releaseReservation();
+      },
     });
 
-    if (!inviteRes.ok) {
-      if (inviteRes.code === "USER_OFFLINE" || inviteRes.code === "CALLEE_BUSY") {
-        return handleRetryOrTerminal({
+    let sessionDoc;
+    try {
+      const presence = presenceRegistry?.getUserPresence?.(recipientId);
+      if (!presence || presence.status !== "online") {
+        releaseReservation();
+        return await handleRetryOrTerminal({
           scheduledDoc,
           workerId,
           now,
-          retryCode: inviteRes.code,
-          retryReason: inviteRes.error,
+          retryCode: "RECIPIENT_OFFLINE",
+          retryReason: "Recipient has no connected CallBuddy devices online.",
           terminalStatus: "missed",
           terminalOutcomeStatus: "unanswered",
-          terminalSummary: inviteRes.error,
+          terminalSummary: "Recipient was offline when scheduled call attempts ran.",
         });
       }
-      const failRes = await finalizeScheduledOutcome({
+
+      const inviteRes = await createAiCallInvitation({
+        scheduledAiCallId: scheduledDoc._id,
+        onBehalfOfUserId: scheduledDoc.senderId,
+        recipientUserId: scheduledDoc.recipientId,
+        aiAgent: scheduledDoc.aiAgent,
+        presenceRegistry,
+        timeoutMs: resolvedInviteTimeoutMs,
+        now,
+      });
+
+      if (inviteRes.expiredTransitions?.length) {
+        emitExpiredList(inviteRes.expiredTransitions);
+      }
+
+      if (!inviteRes.ok) {
+        releaseReservation();
+        if (inviteRes.code === "USER_OFFLINE" || inviteRes.code === "CALLEE_BUSY") {
+          return await handleRetryOrTerminal({
+            scheduledDoc,
+            workerId,
+            now,
+            retryCode: inviteRes.code,
+            retryReason: inviteRes.error,
+            terminalStatus: "missed",
+            terminalOutcomeStatus: "unanswered",
+            terminalSummary: inviteRes.error,
+          });
+        }
+        const failRes = await finalizeScheduledOutcome({
+          scheduledId,
+          fromStatus: "initiating",
+          toStatus: "failed",
+          leaseOwner: workerId,
+          patch: {
+            failureCode: inviteRes.code || "INVITE_FAILED",
+            failureReason: inviteRes.error || "Could not create AI call invitation.",
+            outcome: {
+              summary: inviteRes.error || "Failed to initiate AI call.",
+              resultStatus: "failed",
+              durationSeconds: 0,
+            },
+          },
+          now,
+        });
+        return {
+          ok: false,
+          outcome: failRes.ok ? "failed" : "lease_lost",
+          scheduledCall: failRes.scheduledCall || scheduledDoc,
+        };
+      }
+
+      sessionDoc = inviteRes.session;
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
+
+    const callId = String(sessionDoc._id);
+    const safeCall = getSafeCallSession(sessionDoc);
+
+    if (shutdownRequested || finalized) {
+      releaseReservation();
+      await terminateAiCallSession({
+        callId,
+        targetStatus: "ended",
+        endReason: "server_shutdown",
+        now: new Date(),
+      }).catch(() => {});
+      const earlyFail = await finalizeScheduledOutcome({
         scheduledId,
         fromStatus: "initiating",
         toStatus: "failed",
         leaseOwner: workerId,
         patch: {
-          failureCode: inviteRes.code || "INVITE_FAILED",
-          failureReason: inviteRes.error || "Could not create AI call invitation.",
+          failureCode: "SERVER_SHUTDOWN",
+          failureReason: "Call interrupted by server shutdown during invitation setup.",
           outcome: {
-            summary: inviteRes.error || "Failed to initiate AI call.",
+            summary: "Interrupted by server shutdown.",
             resultStatus: "failed",
             durationSeconds: 0,
           },
         },
-        now,
+        now: new Date(),
       });
       return {
         ok: false,
-        outcome: failRes.ok ? "failed" : "lease_lost",
-        scheduledCall: failRes.scheduledCall || scheduledDoc,
+        outcome: "failed",
+        scheduledCall: earlyFail.scheduledCall || scheduledDoc,
       };
     }
-
-    const sessionDoc = inviteRes.session;
-    const callId = String(sessionDoc._id);
-    const safeCall = getSafeCallSession(sessionDoc);
 
     const ringTransition = await finalizeScheduledOutcome({
       scheduledId,
@@ -256,51 +395,66 @@ function createAiMediaExecutor({
     });
 
     if (!ringTransition.ok) {
+      releaseReservation();
       await terminateAiCallSession({
         callId,
         targetStatus: "ended",
         endReason: "lease_lost",
         now,
-      });
+      }).catch(() => {});
       return { ok: false, outcome: "lease_lost", scheduledCall: scheduledDoc };
     }
+    currentScheduledStatus = "ringing";
 
-    let mediaPeer = null;
-    let conversationSession = null;
-    let ringTimer = null;
-    let finalized = false;
+    if (shutdownRequested || finalized) {
+      releaseReservation();
+      await terminateAiCallSession({
+        callId,
+        targetStatus: "ended",
+        endReason: "server_shutdown",
+        now: new Date(),
+      }).catch(() => {});
+      const postRingFail = await finalizeScheduledOutcome({
+        scheduledId,
+        fromStatus: "ringing",
+        toStatus: "failed",
+        patch: {
+          failureCode: "SERVER_SHUTDOWN",
+          failureReason: "Call interrupted by server shutdown before ringing.",
+          outcome: {
+            summary: "Interrupted by server shutdown.",
+            resultStatus: "failed",
+            durationSeconds: 0,
+          },
+        },
+        now: new Date(),
+      });
+      return {
+        ok: false,
+        outcome: "failed",
+        scheduledCall: postRingFail.scheduledCall || ringTransition.scheduledCall || scheduledDoc,
+      };
+    }
 
-    const runState = {
-      callId,
-      scheduledId,
-      recipientId,
-      cleanup: async (reason = "shutdown") => {
-        if (ringTimer) {
-          clearTimeout(ringTimer);
-          ringTimer = null;
-        }
-        aiMediaBridge.unregisterSession(callId);
-        activeRuns.delete(callId);
-        if (conversationSession && !conversationSession.isClosed()) {
-          await conversationSession.finish(reason);
-        } else {
-          const term = await terminateAiCallSession({
-            callId,
-            targetStatus: "ended",
-            endReason: reason,
-          });
-          if (term.ok && !term.idempotent) {
-            io.to(`user:${recipientId}`).emit("call:ended", {
-              call: getSafeCallSession(term.session),
-              status: term.session.status,
-              reason: term.session.endReason || reason,
-            });
-          }
-          await mediaPeer?.close?.();
-        }
-      },
-    };
-    activeRuns.set(callId, runState);
+    function clearTimers() {
+      if (ringTimer) {
+        clearTimeout(ringTimer);
+        ringTimer = null;
+      }
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+    }
+
+    function emitTerminatedCallSession(session) {
+      if (!session) return;
+      io.to(`user:${recipientId}`).emit("call:ended", {
+        call: getSafeCallSession(session),
+        status: session.status,
+        reason: session.endReason || session.status || "ended",
+      });
+    }
 
     async function completeTerminalCleanup({
       fromStatus,
@@ -311,16 +465,16 @@ function createAiMediaExecutor({
       failureCode = "",
       failureReason = "",
     }) {
-      if (finalized) return;
-      finalized = true;
-      if (ringTimer) {
-        clearTimeout(ringTimer);
-        ringTimer = null;
+      if (pendingFinalizationPromise) {
+        return pendingFinalizationPromise;
       }
+      finalized = true;
+      clearTimers();
       aiMediaBridge.unregisterSession(callId);
       activeRuns.delete(callId);
+      releaseReservation();
 
-      await finalizeScheduledOutcome({
+      pendingFinalizationPromise = finalizeScheduledOutcome({
         scheduledId,
         fromStatus,
         toStatus,
@@ -335,25 +489,129 @@ function createAiMediaExecutor({
         },
         now: new Date(),
       });
+      return pendingFinalizationPromise;
     }
 
-    // Ring timeout guard in case sweep interval hasn't fired yet
+    const runState = {
+      callId,
+      scheduledId,
+      recipientId,
+      cleanup: async (reason = "shutdown") => {
+        shutdownRequested = true;
+        if (endedHandlerPromise) {
+          await endedHandlerPromise;
+          return;
+        }
+        if (activeTransitionPromise) {
+          finalized = true;
+          await activeTransitionPromise.catch(() => {});
+        }
+        if (finalized) {
+          if (pendingFinalizationPromise) {
+            await pendingFinalizationPromise;
+            return;
+          }
+          if (!conversationSession) {
+            await terminateAiCallSession({
+              callId,
+              targetStatus: "ended",
+              endReason: reason,
+            }).catch(() => {});
+            await completeTerminalCleanup({
+              fromStatus: currentScheduledStatus,
+              toStatus: "failed",
+              resultStatus: "failed",
+              failureCode: "SERVER_SHUTDOWN",
+              failureReason: `Call interrupted (${reason}).`,
+              summary: "Interrupted by server shutdown.",
+            });
+          }
+          return;
+        }
+        finalized = true;
+        clearTimers();
+        aiMediaBridge.unregisterSession(callId);
+        activeRuns.delete(callId);
+        releaseReservation();
+
+        if (conversationSession && !conversationSession.isClosed()) {
+          await conversationSession.finish(reason).catch((err) => {
+            logger?.error?.(
+              `AI session cleanup finish error on call ${callId}:`,
+              sanitizeFailureReason(err?.message || err)
+            );
+          });
+          if (endedHandlerPromise) {
+            await endedHandlerPromise;
+          } else if (pendingFinalizationPromise) {
+            await pendingFinalizationPromise;
+          }
+          return;
+        }
+        if (endedHandlerPromise) {
+          await endedHandlerPromise;
+          return;
+        }
+
+        const term = await terminateAiCallSession({
+          callId,
+          targetStatus: "ended",
+          endReason: reason,
+        }).catch((err) => {
+          logger?.error?.(
+            `AI CallSession terminate error on call ${callId}:`,
+            sanitizeFailureReason(err?.message || err)
+          );
+          return { ok: false };
+        });
+        if (term.ok && !term.idempotent) {
+          emitTerminatedCallSession(term.session);
+        }
+        await mediaPeer?.close?.().catch(() => {});
+        await completeTerminalCleanup({
+          fromStatus: currentScheduledStatus,
+          toStatus: "failed",
+          resultStatus: "failed",
+          failureCode: "SERVER_SHUTDOWN",
+          failureReason: `Call interrupted (${reason}).`,
+          summary: "Interrupted by server shutdown.",
+        });
+      },
+    };
+
+    activeRuns.delete(reservationKey);
+    activeRuns.set(callId, runState);
+
+    // Ring timeout guard: recovers cleanly even if another sweep already marked CallSession "missed"
     ringTimer = setTimeout(() => {
       void (async () => {
-        if (finalized || conversationSession) return;
-        const expired = await expireSingleSessionIfDue(callId, new Date());
-        if (expired) {
-          io.to(`user:${recipientId}`).emit("call:ended", {
-            call: getSafeCallSession(expired),
-            status: "missed",
-            reason: "timeout",
-          });
-          await completeTerminalCleanup({
-            fromStatus: "ringing",
-            toStatus: "missed",
-            resultStatus: "unanswered",
-            summary: "Recipient did not answer the CallBuddy AI call.",
-          });
+        try {
+          if (finalized || conversationSession) return;
+          const expired = await expireSingleSessionIfDue(callId, new Date());
+          if (expired) {
+            emitTerminatedCallSession(expired);
+            await completeTerminalCleanup({
+              fromStatus: currentScheduledStatus,
+              toStatus: "missed",
+              resultStatus: "unanswered",
+              summary: "Recipient did not answer the CallBuddy AI call.",
+            });
+            return;
+          }
+          const currentSession = await CallSession.findById(callId);
+          if (currentSession && currentSession.status === "missed") {
+            await completeTerminalCleanup({
+              fromStatus: currentScheduledStatus,
+              toStatus: "missed",
+              resultStatus: "unanswered",
+              summary: "Recipient did not answer the CallBuddy AI call.",
+            });
+          }
+        } catch (err) {
+          logger?.error?.(
+            `AI ringTimer sweep error on call ${callId}:`,
+            sanitizeFailureReason(err?.message || err)
+          );
         }
       })();
     }, resolvedInviteTimeoutMs + 1000);
@@ -369,20 +627,52 @@ function createAiMediaExecutor({
           ringTimer = null;
         }
 
-        const activeTrans = await finalizeScheduledOutcome({
+        activeTransitionPromise = finalizeScheduledOutcome({
           scheduledId,
           fromStatus: "ringing",
           toStatus: "active",
           now: new Date(),
         });
+        const activeTrans = await activeTransitionPromise;
+        activeTransitionPromise = null;
+        if (activeTrans.ok) {
+          currentScheduledStatus = "active";
+        }
+        if (finalized) {
+          if (!pendingFinalizationPromise) {
+            await terminateAiCallSession({
+              callId,
+              targetStatus: "ended",
+              endReason: shutdownRequested ? "server_shutdown" : "hangup",
+            }).catch(() => {});
+            await completeTerminalCleanup({
+              fromStatus: currentScheduledStatus,
+              toStatus: "failed",
+              resultStatus: "failed",
+              failureCode: shutdownRequested ? "SERVER_SHUTDOWN" : "EARLY_TERMINATION",
+              failureReason: shutdownRequested
+                ? "Call interrupted during acceptance."
+                : "AI call ended before conversation began.",
+            });
+          } else {
+            aiMediaBridge.unregisterSession(callId);
+            activeRuns.delete(callId);
+            await pendingFinalizationPromise.catch(() => {});
+          }
+          return;
+        }
+
         if (!activeTrans.ok) {
-          await terminateAiCallSession({
+          const term = await terminateAiCallSession({
             callId,
             targetStatus: "ended",
             endReason: "schedule_cancelled",
-          });
+          }).catch(() => ({ ok: false }));
+          if (term.ok && !term.idempotent) {
+            emitTerminatedCallSession(term.session);
+          }
           await completeTerminalCleanup({
-            fromStatus: "ringing",
+            fromStatus: currentScheduledStatus,
             toStatus: "failed",
             resultStatus: "failed",
             failureCode: "INVALID_STATE_TRANSITION",
@@ -395,6 +685,7 @@ function createAiMediaExecutor({
           const prefs = await AiCallPreferences.findOne({
             userId: scheduledDoc.recipientId,
           }).lean();
+          if (finalized) return;
 
           mediaPeer = createPeer();
           const stt = createAiSpeechRecognition({
@@ -423,6 +714,7 @@ function createAiMediaExecutor({
           });
 
           mediaPeer.on("iceCandidate", (candidate) => {
+            if (finalized) return;
             io.to(`user:${recipientId}`).emit("call:signal:ice-candidate", {
               callId,
               fromUserId: null,
@@ -431,42 +723,157 @@ function createAiMediaExecutor({
             });
           });
 
+          mediaPeer.on("error", (err) => {
+            logger?.error?.(`AI media peer error on call ${callId}:`, {
+              code: err?.code || "MEDIA_PEER_ERROR",
+              message: sanitizeFailureReason(err?.message || err),
+            });
+          });
+
+          conversationSession.on("error", (err) => {
+            logger?.error?.(`AI conversation session error on call ${callId}:`, {
+              code: err?.code || "AI_SESSION_ERROR",
+              status: err?.status,
+              message: sanitizeFailureReason(err?.message || err),
+            });
+          });
+
+          if (connectTimeoutMs > 0) {
+            connectTimer = setTimeout(() => {
+              if (!finalized && conversationSession && !conversationSession.isClosed()) {
+                void conversationSession
+                  .finish(
+                    "failed",
+                    new Error("WebRTC media connection timed out before audio connected.")
+                  )
+                  .catch((err) => {
+                    logger?.error?.(
+                      `AI connectTimer finish error on call ${callId}:`,
+                      sanitizeFailureReason(err?.message || err)
+                    );
+                  });
+              }
+            }, connectTimeoutMs);
+            if (typeof connectTimer.unref === "function") {
+              connectTimer.unref();
+            }
+          }
+
+          mediaPeer.once("connected", () => {
+            if (connectTimer) {
+              clearTimeout(connectTimer);
+              connectTimer = null;
+            }
+          });
+
           conversationSession.on("aiState", (stateEvt) => {
+            if (finalized) return;
             io.to(`user:${recipientId}`).emit("call:ai-state", stateEvt);
           });
 
-          conversationSession.once("ended", async (endResult) => {
-            const term = await terminateAiCallSession({
-              callId,
-              targetStatus: "ended",
-              endReason: endResult.reason === "unanswered" ? "unanswered" : "ai_completed",
-            });
-            if (term.ok && !term.idempotent) {
-              io.to(`user:${recipientId}`).emit("call:ended", {
-                call: getSafeCallSession(term.session),
-                status: "ended",
-                reason: term.session.endReason || endResult.reason || "ai_completed",
-              });
-            }
+          conversationSession.once("ended", (endResult = {}) => {
+            endedHandlerPromise = (async () => {
+              try {
+                if (connectTimer) {
+                  clearTimeout(connectTimer);
+                  connectTimer = null;
+                }
 
-            const durationSeconds = Math.max(0, Math.round((endResult.durationMs || 0) / 1000));
-            const failedBeforeStart =
-              endResult.reason === "failed" && durationSeconds === 0 && !endResult.userTurns;
+                let sessionEndReason = "ai_completed";
+                if (endResult.reason === "failed") {
+                  sessionEndReason = "media_error";
+                } else if (endResult.reason === "unanswered") {
+                  sessionEndReason = "unanswered";
+                } else if (endResult.reason === "max_duration") {
+                  sessionEndReason = "max_duration";
+                } else if (
+                  endResult.reason === "server_shutdown" ||
+                  endResult.reason === "shutdown"
+                ) {
+                  sessionEndReason = "server_shutdown";
+                } else if (endResult.reason === "hangup") {
+                  sessionEndReason = "hangup";
+                }
 
-            await completeTerminalCleanup({
-              fromStatus: "active",
-              toStatus: failedBeforeStart ? "failed" : "completed",
-              resultStatus: failedBeforeStart
-                ? "failed"
-                : endResult.resultStatus || "acknowledged",
-              summary: endResult.summary || "",
-              durationSeconds,
-              failureCode: failedBeforeStart ? "AI_MEDIA_FAILURE" : "",
-              failureReason: failedBeforeStart ? endResult.error || "Media connection failed." : "",
-            });
+                let term = { ok: false };
+                try {
+                  term = await terminateAiCallSession({
+                    callId,
+                    targetStatus: "ended",
+                    endReason: sessionEndReason,
+                  });
+                  if (term.ok && !term.idempotent) {
+                    emitTerminatedCallSession(term.session);
+                  }
+                } catch (err) {
+                  logger?.error?.(
+                    `AI terminateAiCallSession error on call ${callId}:`,
+                    sanitizeFailureReason(err?.message || err)
+                  );
+                }
+
+                const durationSeconds = Math.max(
+                  0,
+                  Math.round((endResult.durationMs || 0) / 1000)
+                );
+                let scheduleStatus = "completed";
+                let resultStatus = endResult.resultStatus || "acknowledged";
+                let failureCode = "";
+                let failureReason = "";
+
+                if (
+                  endResult.reason === "failed" ||
+                  endResult.reason === "server_shutdown" ||
+                  endResult.reason === "shutdown"
+                ) {
+                  scheduleStatus = "failed";
+                  resultStatus = "failed";
+                  failureCode =
+                    endResult.reason === "failed"
+                      ? String(endResult.errorCode || "AI_MEDIA_FAILURE").slice(0, 64)
+                      : "SERVER_SHUTDOWN";
+                  failureReason = sanitizeFailureReason(
+                    endResult.error,
+                    endResult.reason === "failed"
+                      ? "Audio media connection or synthesis failed."
+                      : "Call interrupted by server shutdown."
+                  );
+                } else if (endResult.reason === "unanswered" && !endResult.userTurns) {
+                  scheduleStatus = "completed";
+                  resultStatus = "unanswered";
+                }
+
+                await completeTerminalCleanup({
+                  fromStatus: currentScheduledStatus,
+                  toStatus: scheduleStatus,
+                  resultStatus,
+                  summary: endResult.summary || "",
+                  durationSeconds,
+                  failureCode,
+                  failureReason,
+                });
+              } catch (err) {
+                logger?.error?.(
+                  `AI ended handler unexpected error on call ${callId}:`,
+                  sanitizeFailureReason(err?.message || err)
+                );
+                await completeTerminalCleanup({
+                  fromStatus: currentScheduledStatus,
+                  toStatus: "failed",
+                  resultStatus: "failed",
+                  failureCode: "AI_ENDED_HANDLER_ERROR",
+                  failureReason: sanitizeFailureReason(err?.message || err),
+                }).catch(() => {});
+              }
+            })();
           });
 
           const offer = await mediaPeer.createOffer();
+          if (finalized) {
+            await conversationSession.finish("cancelled_during_setup").catch(() => {});
+            return;
+          }
+
           io.to(`user:${recipientId}`).emit("call:signal:offer", {
             callId,
             fromUserId: null,
@@ -474,22 +881,37 @@ function createAiMediaExecutor({
             description: offer,
           });
         } catch (err) {
-          logger?.error?.(`AI media session startup error on call ${callId}:`, err?.message || err);
+          logger?.error?.(
+            `AI media session startup error on call ${callId}:`,
+            sanitizeFailureReason(err?.message || err)
+          );
           if (conversationSession && !conversationSession.isClosed()) {
-            await conversationSession.finish("failed", err);
+            await conversationSession.finish("failed", err).catch(() => {});
           } else {
-            await terminateAiCallSession({
+            const term = await terminateAiCallSession({
               callId,
               targetStatus: "ended",
               endReason: "media_error",
+            }).catch((termErr) => {
+              logger?.error?.(
+                `AI startup cleanup CallSession error on call ${callId}:`,
+                sanitizeFailureReason(termErr?.message || termErr)
+              );
+              return { ok: false };
             });
-            await mediaPeer?.close?.();
+            if (term.ok && !term.idempotent) {
+              emitTerminatedCallSession(term.session);
+            }
+            await mediaPeer?.close?.().catch(() => {});
             await completeTerminalCleanup({
-              fromStatus: "active",
+              fromStatus: currentScheduledStatus,
               toStatus: "failed",
               resultStatus: "failed",
               failureCode: "AI_MEDIA_STARTUP_ERROR",
-              failureReason: err?.message || "Could not start WebRTC AI media peer.",
+              failureReason: sanitizeFailureReason(
+                err?.message,
+                "Could not start WebRTC AI media peer."
+              ),
             });
           }
         }
@@ -499,14 +921,6 @@ function createAiMediaExecutor({
         if (finalized || !mediaPeer) return;
         if (type === "answer" && description) {
           await mediaPeer.acceptAnswer(description);
-        } else if (type === "offer" && description) {
-          const answer = await mediaPeer.acceptOffer(description);
-          io.to(`user:${recipientId}`).emit("call:signal:answer", {
-            callId,
-            fromUserId: null,
-            callerType: "ai",
-            description: answer,
-          });
         } else if (type === "ice-candidate" && candidate) {
           await mediaPeer.addIceCandidate(candidate);
         }
@@ -522,15 +936,52 @@ function createAiMediaExecutor({
         });
       },
 
-      async onEnded(evtPayload) {
+      async onCancelled() {
         if (finalized) return;
+        clearTimers();
+        aiMediaBridge.unregisterSession(callId);
+        activeRuns.delete(callId);
+        finalized = true;
+      },
+
+      async onEnded(evtPayload) {
+        if (endedHandlerPromise) {
+          await endedHandlerPromise;
+          return;
+        }
+        if (activeTransitionPromise) {
+          finalized = true;
+          await activeTransitionPromise.catch(() => {});
+        }
+        if (finalized) {
+          if (pendingFinalizationPromise) {
+            await pendingFinalizationPromise;
+            return;
+          }
+          if (!conversationSession) {
+            const status = evtPayload?.status === "missed" ? "missed" : "failed";
+            await completeTerminalCleanup({
+              fromStatus: currentScheduledStatus,
+              toStatus: status,
+              resultStatus: status === "missed" ? "unanswered" : "failed",
+              summary:
+                status === "missed"
+                  ? "Recipient did not answer the CallBuddy AI call."
+                  : "AI call ended before conversation began.",
+            });
+          }
+          return;
+        }
         if (conversationSession) {
-          await conversationSession.finish(evtPayload?.reason || "hangup");
+          await conversationSession.finish(evtPayload?.reason || "hangup").catch(() => {});
+          if (endedHandlerPromise) {
+            await endedHandlerPromise;
+          }
           return;
         }
         const status = evtPayload?.status === "missed" ? "missed" : "failed";
         await completeTerminalCleanup({
-          fromStatus: "ringing",
+          fromStatus: currentScheduledStatus,
           toStatus: status,
           resultStatus: status === "missed" ? "unanswered" : "failed",
           summary:
@@ -569,5 +1020,7 @@ function createAiMediaExecutor({
 module.exports = {
   createAiMediaExecutor,
   resolveMaxConcurrentMediaSessions,
+  sanitizeFailureReason,
   DEFAULT_MAX_CONCURRENT_MEDIA_SESSIONS,
+  DEFAULT_MEDIA_CONNECT_TIMEOUT_MS,
 };

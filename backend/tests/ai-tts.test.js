@@ -187,3 +187,177 @@ test("openai_compatible TTS chunks multi-sentence text cleanly, merges WAVs, and
       decodeWavBuffer(a).samples.length + decodeWavBuffer(b).samples.length
   );
 });
+
+test("openai_compatible TTS classifies provider failures, empty/malformed audio, and network outages safely", async () => {
+  const makeErrorTts = (errOrBuf) =>
+    createAiTextToSpeech({
+      provider: "openai_compatible",
+      apiKey: "gsk_super_secret_should_never_leak_999",
+      baseUrl: "https://api.groq.com/openai/v1",
+      model: "canopylabs/orpheus-v1-english",
+      timeoutMs: 1000,
+      client: {
+        audio: {
+          speech: {
+            async create() {
+              if (errOrBuf instanceof Error) throw errOrBuf;
+              return errOrBuf;
+            },
+          },
+        },
+      },
+    });
+
+  // 1. model_terms_required (400)
+  const termsErr = Object.assign(new Error("model_terms_required: please accept terms"), {
+    status: 400,
+    code: "model_terms_required",
+  });
+  await assert.rejects(
+    () => makeErrorTts(termsErr).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_MODEL_TERMS_REQUIRED" && err.status === 400 && err.retryable === false
+  );
+
+  // 2. Invalid credentials (401) without leaking API key
+  const authErr = Object.assign(new Error("Invalid API key gsk_super_secret_should_never_leak_999"), {
+    status: 401,
+  });
+  await assert.rejects(
+    () => makeErrorTts(authErr).synthesizeSpeech("Hello"),
+    (err) =>
+      err.code === "TTS_AUTH_INVALID" &&
+      err.status === 401 &&
+      !err.message.includes("gsk_super_secret")
+  );
+
+  // 3. Forbidden (403) & Rate limit (429)
+  await assert.rejects(
+    () =>
+      makeErrorTts(Object.assign(new Error("Forbidden"), { status: 403 })).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_FORBIDDEN" && err.status === 403
+  );
+  await assert.rejects(
+    () =>
+      makeErrorTts(Object.assign(new Error("Rate limit reached"), { status: 429 })).synthesizeSpeech(
+        "Hello"
+      ),
+    (err) => err.code === "TTS_RATE_LIMITED" && err.status === 429 && err.retryable === true
+  );
+
+  // 4. Network error (ECONNRESET)
+  await assert.rejects(
+    () =>
+      makeErrorTts(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })).synthesizeSpeech(
+        "Hello"
+      ),
+    (err) => err.code === "TTS_NETWORK_ERROR" && err.retryable === true
+  );
+
+  // 5. Invalid response object, empty audio buffer, & malformed WAV bytes
+  await assert.rejects(
+    () => makeErrorTts({}).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_INVALID_RESPONSE"
+  );
+  await assert.rejects(
+    () =>
+      makeErrorTts({
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_INVALID_AUDIO"
+  );
+  await assert.rejects(
+    () =>
+      makeErrorTts({
+        async arrayBuffer() {
+          return Uint8Array.from([1, 2, 3, 4]).buffer;
+        },
+      }).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_INVALID_AUDIO"
+  );
+
+  // 6. Explicit HTTP 400 echoing prompt/secret text never leaks or misclassifies; 5xx stays retryable
+  await assert.rejects(
+    () =>
+      makeErrorTts(
+        Object.assign(new Error("Echoed rate limit secret gsk_secret_12345678"), { status: 400 })
+      ).synthesizeSpeech("Hello"),
+    (err) =>
+      err.code === "TTS_BAD_REQUEST" &&
+      err.status === 400 &&
+      err.retryable === false &&
+      !err.message.includes("gsk_secret") &&
+      !err.message.includes("rate limit")
+  );
+  await assert.rejects(
+    () =>
+      makeErrorTts(
+        Object.assign(new Error("Upstream gateway error"), { status: 503 })
+      ).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_PROVIDER_FAILED" && err.status === 503 && err.retryable === true
+  );
+
+  // 7. Real OpenAI SDK v6 APIConnectionError / APIConnectionTimeoutError / linkAbortSignals timeout
+  const OpenAI = require("openai");
+  await assert.rejects(
+    () => makeErrorTts(new OpenAI.APIConnectionError({})).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_NETWORK_ERROR" && err.retryable === true
+  );
+  await assert.rejects(
+    () => makeErrorTts(new OpenAI.APIConnectionTimeoutError()).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_TIMEOUT" && err.status === 504 && err.retryable === true
+  );
+
+  const sdkTimeoutTts = createAiTextToSpeech({
+    provider: "openai_compatible",
+    apiKey: "test-key",
+    timeoutMs: 25,
+    client: {
+      audio: {
+        speech: {
+          async create(_params, { signal }) {
+            return new Promise((_resolve, reject) => {
+              signal.addEventListener("abort", () => reject(new OpenAI.APIUserAbortError()), {
+                once: true,
+              });
+            });
+          },
+        },
+      },
+    },
+  });
+  await assert.rejects(
+    () => sdkTimeoutTts.synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_TIMEOUT" && err.status === 504 && err.retryable === true
+  );
+
+  // 8. Piper-style AbortError with timeout cause, unknown ENOENT error, & HTTP 503 with misleading text
+  const timeoutCause = Object.assign(new Error("Timed out"), { code: "TTS_TIMEOUT" });
+  const piperAbortErr = Object.assign(new Error("The operation was aborted"), {
+    name: "AbortError",
+    code: "ABORT_ERR",
+    cause: timeoutCause,
+  });
+  await assert.rejects(
+    () => makeErrorTts(piperAbortErr).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_TIMEOUT" && err.status === 504 && err.retryable === true
+  );
+  await assert.rejects(
+    () =>
+      makeErrorTts(Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" })).synthesizeSpeech(
+        "Hello"
+      ),
+    (err) =>
+      err.code === "TTS_PROVIDER_FAILED" &&
+      err.retryable === false &&
+      !/HTTP 502/.test(err.message)
+  );
+  await assert.rejects(
+    () =>
+      makeErrorTts(
+        Object.assign(new Error("Service unavailable: please accept terms later"), { status: 503 })
+      ).synthesizeSpeech("Hello"),
+    (err) => err.code === "TTS_PROVIDER_FAILED" && err.status === 503 && err.retryable === true
+  );
+});

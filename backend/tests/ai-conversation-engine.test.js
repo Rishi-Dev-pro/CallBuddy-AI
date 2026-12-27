@@ -589,3 +589,86 @@ test(
     encoder.delete();
   }
 });
+
+test(
+  "aiConversationSession survives TTS failure even with ZERO error listeners without crashing Node",
+  { timeout: 5000 },
+  async () => {
+    const fakePeer = Object.assign(new EventEmitter(), {
+      sendOpusFrame: () => true,
+      closeCalls: 0,
+      async close() {
+        this.closeCalls += 1;
+        this.emit("closed");
+      },
+    });
+
+    const failingTts = createAiTextToSpeech({
+      provider: "openai_compatible",
+      apiKey: "gsk_dummy",
+      baseUrl: "https://api.groq.com/openai/v1",
+      model: "canopylabs/orpheus-v1-english",
+      client: {
+        audio: {
+          speech: {
+            async create() {
+              const e = new Error("Organization must accept terms");
+              e.status = 400;
+              e.code = "model_terms_required";
+              throw e;
+            },
+          },
+        },
+      },
+    });
+
+    const engine = createAiConversationEngine({
+      senderTag: "rishi",
+      recipientTag: "alex",
+      instructions: "Test fatal TTS crash guard",
+      groqClient: {
+        chat: {
+          completions: {
+            async create() {
+              return {
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        reply: "Hello Alex, this is CallBuddy AI calling on behalf of Rishi.",
+                        shouldEndCall: false,
+                      }),
+                    },
+                  },
+                ],
+              };
+            },
+          },
+        },
+      },
+    });
+
+    // Deliberately DO NOT register any `session.on("error", ...)` listener!
+    const session = createAiConversationSession({
+      callId: "call_tts_crash_guard",
+      mediaPeer: fakePeer,
+      speechRecognition: createAiSpeechRecognition({
+        speechProvider: makeFakeSpeechProvider([]),
+      }),
+      conversationEngine: engine,
+      textToSpeech: failingTts,
+      audioInputOptions: { enableSilenceTimer: false },
+      audioOutputOptions: { frameIntervalMs: 4 },
+    });
+
+    assert.equal(session.listenerCount("error"), 0);
+    const endedPromise = new Promise((resolve) => session.once("ended", resolve));
+
+    fakePeer.emit("connected");
+    const endResult = await endedPromise;
+    assert.equal(endResult.reason, "failed");
+    assert.equal(endResult.errorCode, "TTS_MODEL_TERMS_REQUIRED");
+    assert.equal(session.isClosed(), true);
+    assert.equal(fakePeer.closeCalls, 1);
+  }
+);

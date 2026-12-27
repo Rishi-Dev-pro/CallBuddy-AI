@@ -22,7 +22,9 @@ const {
   io,
   presenceRegistry,
   aiMediaBridge,
+  handleScheduledAiCallCancelled,
 } = require("../server");
+const { sanitizeFailureReason } = require("../services/aiMediaExecutor");
 
 function stubMethods(target, overrides) {
   const originals = {};
@@ -422,6 +424,8 @@ test(
       }
 
       assert.equal(finalDoc.status, "completed");
+      assert.equal(finalDoc.failureCode, "");
+      assert.equal(finalDoc.failureReason, "");
       assert.equal(finalDoc.outcome.resultStatus, "acknowledged");
       assert.ok(finalDoc.outcome.summary.includes("slides are ready"));
       assert.equal(store.callSessionDocs.get(callId).status, "ended");
@@ -475,13 +479,24 @@ test("aiMediaExecutor handles rejection, offline retry exhaustion, ring timeout,
     io,
     presenceRegistry,
     aiMediaBridge,
+    speechProvider: { async transcribe() { return ""; } },
     groqClient: { chat: { completions: { create: async () => ({}) } } },
     textToSpeech: createAiTextToSpeech({ provider: "mock" }),
     maxConcurrentSessions: 1,
     inviteTimeoutMs: 80,
+    connectTimeoutMs: 80,
   });
 
   try {
+    // 0. sanitizeFailureReason clamps errors cleanly below Mongo 200-char limit & redacts secrets
+    const longReason = sanitizeFailureReason(`Error:\t\n ${"x".repeat(260)}`);
+    assert.ok(longReason.length <= 200);
+    assert.equal(/[\t\n]/.test(longReason), false);
+    const redacted = sanitizeFailureReason(
+      "Bad gsk_secret_key_value_999 Bearer tok_secret_888 mongodb+srv://user:pass@cluster/db"
+    );
+    assert.equal(/gsk_secret|tok_secret|user:pass/i.test(redacted), false);
+    assert.ok(redacted.includes("[REDACTED_KEY]"));
     // 1. Offline attempt with retries remaining schedules backoff without creating CallSession
     const offlineSchedId = new mongoose.Types.ObjectId();
     store.scheduledDocs.set(String(offlineSchedId), {
@@ -584,6 +599,65 @@ test("aiMediaExecutor handles rejection, offline retry exhaustion, ring timeout,
     assert.equal(store.scheduledDocs.get(String(rejectSchedId)).status, "rejected");
     assert.equal(store.scheduledDocs.get(String(rejectSchedId)).outcome.resultStatus, "declined");
     assert.equal(executor.activeCount(), 0);
+
+    // 4. Ring timeout expires CallSession & marks ScheduledAiCall missed + clears activeRuns
+    const timeoutSchedId = new mongoose.Types.ObjectId();
+    store.scheduledDocs.set(String(timeoutSchedId), {
+      _id: timeoutSchedId,
+      senderId,
+      recipientId,
+      status: "queued",
+      leaseOwner: "w1",
+      leaseExpiresAt: new Date(Date.now() + 60_000),
+      attemptCount: 1,
+      maxAttempts: 3,
+      category: "reminder",
+      timezone: "UTC",
+      instructions: "Test ring timeout",
+      aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+    });
+    const toRingRes = await processScheduledAiCall(String(timeoutSchedId), {
+      workerId: "w1",
+      aiMediaExecutor: executor,
+    });
+    assert.equal(toRingRes.outcome, "ringing");
+    // Wait past inviteTimeoutMs (80ms) + ringTimer buffer (1000ms)
+    await new Promise((r) => setTimeout(r, 1200));
+    assert.equal(store.scheduledDocs.get(String(timeoutSchedId)).status, "missed");
+    assert.equal(store.scheduledDocs.get(String(timeoutSchedId)).outcome.resultStatus, "unanswered");
+    assert.equal(executor.activeCount(), 0);
+
+    // 5. Cancelling a ringing schedule notifies recipient with call:cancelled & clears activeRuns
+    const cancelSchedId = new mongoose.Types.ObjectId();
+    store.scheduledDocs.set(String(cancelSchedId), {
+      _id: cancelSchedId,
+      senderId,
+      recipientId,
+      status: "queued",
+      leaseOwner: "w1",
+      leaseExpiresAt: new Date(Date.now() + 60_000),
+      attemptCount: 1,
+      maxAttempts: 3,
+      category: "reminder",
+      timezone: "UTC",
+      instructions: "Test sender cancel while ringing",
+      aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+    });
+    const cancelRingRes = await processScheduledAiCall(String(cancelSchedId), {
+      workerId: "w1",
+      aiMediaExecutor: executor,
+    });
+    assert.equal(cancelRingRes.outcome, "ringing");
+    await handleScheduledAiCallCancelled({
+      _id: cancelSchedId,
+      callSessionId: cancelRingRes.callSession.id,
+    });
+    assert.ok(
+      emittedEvents.some(
+        (e) => e.event === "call:cancelled" && e.payload?.call?.id === cancelRingRes.callSession.id
+      )
+    );
+    assert.equal(executor.activeCount(), 0);
   } finally {
     await executor.shutdown();
     aiMediaBridge.clear();
@@ -592,3 +666,610 @@ test("aiMediaExecutor handles rejection, offline retry exhaustion, ring timeout,
     store.restore();
   }
 });
+
+test(
+  "aiMediaExecutor handles accepted-call TTS 400 model_terms_required failure without crashing and allows subsequent healthy calls",
+  async () => {
+    const senderId = new mongoose.Types.ObjectId();
+    const recipientId = new mongoose.Types.ObjectId();
+    const usersMap = new Map([
+      [String(senderId), { _id: senderId, tag: "rishi", name: "Rishi" }],
+      [String(recipientId), { _id: recipientId, tag: "alex", name: "Alex" }],
+    ]);
+    const prefsMap = new Map([
+      [
+        String(recipientId),
+        {
+          userId: recipientId,
+          aiCallsEnabled: true,
+          permissionMode: "anyone",
+          allowedCategories: ["reminder"],
+          maxCallsPerDay: 20,
+          recordSummary: true,
+        },
+      ],
+    ]);
+
+    const store = createInMemoryStore({ usersMap, prefsMap });
+    const emittedEvents = [];
+    const restoreIo = stubMethods(io, {
+      to(room) {
+        return {
+          emit(event, payload) {
+            emittedEvents.push({ room, event, payload });
+          },
+        };
+      },
+    });
+
+    presenceRegistry.registerConnection({
+      socketId: "sock-alex-tts-fail",
+      userId: String(recipientId),
+      deviceId: "dev-alex-tts-fail",
+      platform: "web",
+    });
+
+    let failTts = true;
+    const mockFallbackTts = createAiTextToSpeech({ provider: "mock" });
+    const failingOpenAiTts = createAiTextToSpeech({
+      provider: "openai_compatible",
+      apiKey: "test-key",
+      baseUrl: "https://api.groq.com/openai/v1",
+      model: "canopylabs/orpheus-v1-english",
+      client: {
+        audio: {
+          speech: {
+            async create() {
+              const err = new Error(
+                "400 The model `canopylabs/orpheus-v1-english` requires terms acceptance."
+              );
+              err.status = 400;
+              err.code = "model_terms_required";
+              throw err;
+            },
+          },
+        },
+      },
+    });
+    const executor = createAiMediaExecutor({
+      io,
+      presenceRegistry,
+      aiMediaBridge,
+      speechProvider: {
+        async transcribe() {
+          return "Got it, thank you!";
+        },
+      },
+      groqClient: {
+        chat: {
+          completions: {
+            create: async () => ({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      reply: "Hello Alex, this is CallBuddy AI with a reminder. Thank you, goodbye!",
+                      shouldEndCall: true,
+                      outcomeStatus: "acknowledged",
+                      summary: "Reminder delivered.",
+                    }),
+                  },
+                },
+              ],
+            }),
+          },
+        },
+      },
+      textToSpeech: {
+        config: failingOpenAiTts.config,
+        isAvailable: () => true,
+        synthesizeSpeech(text, opts) {
+          return failTts
+            ? failingOpenAiTts.synthesizeSpeech(text, opts)
+            : mockFallbackTts.synthesizeSpeech(text, opts);
+        },
+      },
+      createPeer: (opts) => createAiMediaPeer({ iceServers: [], ...opts }),
+      createSession: (opts) =>
+        require("../services/aiConversationSession").createAiConversationSession({
+          ...opts,
+          audioInputOptions: {
+            enableSilenceTimer: false,
+            rmsThreshold: 400,
+            interruptRmsThreshold: 700,
+            speechStartFrames: 2,
+            interruptSpeechFrames: 3,
+            silenceEndFrames: 5,
+            minUtteranceMs: 100,
+            bargeInCooldownMs: 0,
+          },
+          audioOutputOptions: { frameIntervalMs: 4 },
+        }),
+      inviteTimeoutMs: 2500,
+    });
+
+    let recipientPeer = null;
+    try {
+      const failSchedId = new mongoose.Types.ObjectId();
+      store.scheduledDocs.set(String(failSchedId), {
+        _id: failSchedId,
+        senderId,
+        recipientId,
+        status: "queued",
+        leaseOwner: "w-tts",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        attemptCount: 1,
+        maxAttempts: 3,
+        category: "reminder",
+        timezone: "UTC",
+        instructions: "Remind Alex to review slides.",
+        aiAgent: { mode: "interactive", voiceId: "default" },
+      });
+
+      const ringRes = await processScheduledAiCall(String(failSchedId), {
+        workerId: "w-tts",
+        aiMediaExecutor: executor,
+      });
+      assert.equal(ringRes.outcome, "ringing");
+      const failCallId = ringRes.callSession.id;
+
+      recipientPeer = await createAiMediaPeer({ iceServers: [] });
+      recipientPeer.on("iceCandidate", (candidate) => {
+        aiMediaBridge.dispatchSignal(failCallId, {
+          type: "ice-candidate",
+          fromUserId: String(recipientId),
+          candidate,
+        });
+      });
+
+      // Accept call -> complete WebRTC handshake -> media session starts -> TTS throws 400 model_terms_required
+      const acc = await acceptCallInvitation({
+        callId: failCallId,
+        userId: String(recipientId),
+      });
+      assert.equal(acc.ok, true);
+      aiMediaBridge.notifyAccepted({
+        call: require("../services/callSessions").getSafeCallSession(acc.session),
+      });
+
+      const failOfferWait = Date.now() + 6000;
+      let failOfferEvt = null;
+      while (!failOfferEvt && Date.now() < failOfferWait) {
+        failOfferEvt = emittedEvents.find(
+          (e) => e.event === "call:signal:offer" && e.payload?.callId === failCallId
+        );
+        if (!failOfferEvt) await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(failOfferEvt, "expected WebRTC offer before TTS synthesis fails");
+
+      const failAnswer = await recipientPeer.acceptOffer(failOfferEvt.payload.description);
+      aiMediaBridge.dispatchSignal(failCallId, {
+        type: "answer",
+        fromUserId: String(recipientId),
+        description: failAnswer,
+      });
+
+      for (let i = 0; i < 30; i += 1) {
+        for (const e of emittedEvents) {
+          if (e.event === "call:signal:ice-candidate" && e.payload?.callId === failCallId && !e._fwd) {
+            e._fwd = true;
+            await recipientPeer.addIceCandidate(e.payload.candidate).catch(() => {});
+          }
+        }
+        if (store.scheduledDocs.get(String(failSchedId)).status === "failed") break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      const failDeadline = Date.now() + 4000;
+      let failedDoc = store.scheduledDocs.get(String(failSchedId));
+      while (failedDoc.status !== "failed" && Date.now() < failDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+        failedDoc = store.scheduledDocs.get(String(failSchedId));
+      }
+
+      await recipientPeer.close().catch(() => {});
+      recipientPeer = null;
+
+      assert.equal(failedDoc.status, "failed");
+      assert.equal(failedDoc.failureCode, "TTS_MODEL_TERMS_REQUIRED");
+      assert.equal(failedDoc.leaseOwner, "");
+      assert.equal(failedDoc.leaseExpiresAt, null);
+      assert.equal(store.callSessionDocs.get(failCallId).status, "ended");
+      assert.equal(store.callSessionDocs.get(failCallId).endReason, "media_error");
+      assert.equal(executor.activeCount(), 0);
+
+      // Subsequent healthy scheduled call succeeds without stuck leases or corrupt executor state
+      failTts = false;
+      emittedEvents.length = 0;
+      const okSchedId = new mongoose.Types.ObjectId();
+      store.scheduledDocs.set(String(okSchedId), {
+        _id: okSchedId,
+        senderId,
+        recipientId,
+        status: "queued",
+        leaseOwner: "w-tts",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        attemptCount: 1,
+        maxAttempts: 3,
+        category: "reminder",
+        timezone: "UTC",
+        instructions: "Healthy follow-up reminder.",
+        aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+      });
+
+      const okRing = await processScheduledAiCall(String(okSchedId), {
+        workerId: "w-tts",
+        aiMediaExecutor: executor,
+      });
+      assert.equal(okRing.outcome, "ringing");
+      const okCallId = okRing.callSession.id;
+
+      recipientPeer = await createAiMediaPeer({ iceServers: [] });
+      const okReceivedFrames = [];
+      recipientPeer.on("opusPacket", ({ payload }) => okReceivedFrames.push(payload));
+      recipientPeer.on("iceCandidate", (candidate) => {
+        aiMediaBridge.dispatchSignal(okCallId, {
+          type: "ice-candidate",
+          fromUserId: String(recipientId),
+          candidate,
+        });
+      });
+
+      const okAcc = await acceptCallInvitation({
+        callId: okCallId,
+        userId: String(recipientId),
+      });
+      assert.equal(okAcc.ok, true);
+      aiMediaBridge.notifyAccepted({
+        call: require("../services/callSessions").getSafeCallSession(okAcc.session),
+      });
+
+      const offerWait = Date.now() + 6000;
+      let offerEvt = null;
+      while (!offerEvt && Date.now() < offerWait) {
+        offerEvt = emittedEvents.find(
+          (e) => e.event === "call:signal:offer" && e.payload?.callId === okCallId
+        );
+        if (!offerEvt) await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(offerEvt, "expected subsequent healthy call to emit WebRTC offer");
+
+      const answer = await recipientPeer.acceptOffer(offerEvt.payload.description);
+      aiMediaBridge.dispatchSignal(okCallId, {
+        type: "answer",
+        fromUserId: String(recipientId),
+        description: answer,
+      });
+
+      for (let i = 0; i < 40; i += 1) {
+        for (const e of emittedEvents) {
+          if (e.event === "call:signal:ice-candidate" && e.payload?.callId === okCallId && !e._fwd) {
+            e._fwd = true;
+            await recipientPeer.addIceCandidate(e.payload.candidate).catch(() => {});
+          }
+        }
+        if (okReceivedFrames.length >= 10) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(okReceivedFrames.length >= 10, "expected healthy call to stream AI TTS Opus frames");
+
+      await new Promise((r) => setTimeout(r, 250));
+      const okEncoder = new OpusScript(48000, 1, OpusScript.Application.VOIP);
+      try {
+        const voice48 = makeSineInt16(960, 48000, 440, 11000);
+        for (let i = 0; i < 12; i += 1) {
+          recipientPeer.sendOpusFrame(okEncoder.encode(Buffer.from(voice48.buffer), 960), {
+            marker: i === 0,
+          });
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const sil48 = new Int16Array(960);
+        for (let i = 0; i < 10; i += 1) {
+          recipientPeer.sendOpusFrame(okEncoder.encode(Buffer.from(sil48.buffer), 960));
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      } finally {
+        okEncoder.delete();
+      }
+
+      const okDeadline = Date.now() + 5000;
+      let okDoc = store.scheduledDocs.get(String(okSchedId));
+      while (okDoc.status === "active" && Date.now() < okDeadline) {
+        await new Promise((r) => setTimeout(r, 30));
+        okDoc = store.scheduledDocs.get(String(okSchedId));
+      }
+
+      assert.equal(okDoc.status, "completed");
+      assert.equal(okDoc.failureCode, "");
+      assert.equal(okDoc.failureReason, "");
+      assert.equal(executor.activeCount(), 0);
+
+      // Verify immediate executor.shutdown() racing with activeTrans (ringing -> active) does not strand doc in active
+      const raceSchedId = new mongoose.Types.ObjectId();
+      store.scheduledDocs.set(String(raceSchedId), {
+        _id: raceSchedId,
+        senderId,
+        recipientId,
+        status: "queued",
+        leaseOwner: "w-tts",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        attemptCount: 1,
+        maxAttempts: 3,
+        category: "reminder",
+        timezone: "UTC",
+        instructions: "Shutdown race test during ringing->active transition.",
+        aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+      });
+      const raceRing = await processScheduledAiCall(String(raceSchedId), {
+        workerId: "w-tts",
+        aiMediaExecutor: executor,
+      });
+      assert.equal(raceRing.outcome, "ringing");
+      const raceCallId = raceRing.callSession.id;
+      const raceAcc = await acceptCallInvitation({
+        callId: raceCallId,
+        userId: String(recipientId),
+      });
+      assert.equal(raceAcc.ok, true);
+      aiMediaBridge.notifyAccepted({
+        call: require("../services/callSessions").getSafeCallSession(raceAcc.session),
+      });
+      await executor.shutdown();
+      assert.equal(store.scheduledDocs.get(String(raceSchedId)).status, "failed");
+      assert.equal(store.scheduledDocs.get(String(raceSchedId)).failureCode, "SERVER_SHUTDOWN");
+      assert.equal(store.callSessionDocs.get(raceCallId).status, "ended");
+      assert.equal(executor.activeCount(), 0);
+
+      // Verify onEnded() racing with activeTransitionPromise resolving { ok: false } cleans activeRuns & bridge
+      const onEndRaceSchedId = new mongoose.Types.ObjectId();
+      store.scheduledDocs.set(String(onEndRaceSchedId), {
+        _id: onEndRaceSchedId,
+        senderId,
+        recipientId,
+        status: "queued",
+        leaseOwner: "w-tts",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        attemptCount: 1,
+        maxAttempts: 3,
+        category: "reminder",
+        timezone: "UTC",
+        instructions: "onEnded race when ringing->active returns ok:false.",
+        aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+      });
+      const oeRing = await processScheduledAiCall(String(onEndRaceSchedId), {
+        workerId: "w-tts",
+        aiMediaExecutor: executor,
+      });
+      assert.equal(oeRing.outcome, "ringing");
+      const oeCallId = oeRing.callSession.id;
+      const oeAcc = await acceptCallInvitation({
+        callId: oeCallId,
+        userId: String(recipientId),
+      });
+      assert.equal(oeAcc.ok, true);
+
+      // Force ringing -> active transition to fail (simulate transient DB error) while onEnded races
+      const origFindOneAndUpdate = ScheduledAiCall.findOneAndUpdate;
+      ScheduledAiCall.findOneAndUpdate = async (filter, update) => {
+        if (filter?.status === "ringing" && update?.$set?.status === "active") {
+          return null;
+        }
+        return origFindOneAndUpdate(filter, update);
+      };
+      try {
+        aiMediaBridge.notifyAccepted({
+          call: require("../services/callSessions").getSafeCallSession(oeAcc.session),
+        });
+        store.callSessionDocs.get(oeCallId).status = "ended";
+        store.callSessionDocs.get(oeCallId).endReason = "hangup";
+        const dispatched = aiMediaBridge.notifyEnded({
+          call: { id: oeCallId },
+          status: "ended",
+          reason: "hangup",
+        });
+        assert.equal(dispatched, true);
+        const oeDeadline = Date.now() + 2000;
+        while (executor.activeCount() > 0 && Date.now() < oeDeadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      } finally {
+        ScheduledAiCall.findOneAndUpdate = origFindOneAndUpdate;
+      }
+      assert.equal(executor.activeCount(), 0);
+      assert.equal(aiMediaBridge.hasSession(oeCallId), false);
+      assert.equal(store.scheduledDocs.get(String(onEndRaceSchedId)).status, "failed");
+
+      // Also verify shutdown() racing with ringing->active returning null still terminates CallSession ("ended")
+      store.callSessionDocs.get(oeCallId).status = "ended";
+      const sdNullSchedId = new mongoose.Types.ObjectId();
+      store.scheduledDocs.set(String(sdNullSchedId), {
+        _id: sdNullSchedId,
+        senderId,
+        recipientId,
+        status: "queued",
+        leaseOwner: "w-tts",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        attemptCount: 1,
+        maxAttempts: 3,
+        category: "reminder",
+        timezone: "UTC",
+        instructions: "Shutdown race when ringing->active returns ok:false.",
+        aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+      });
+      const sdNullRing = await processScheduledAiCall(String(sdNullSchedId), {
+        workerId: "w-tts",
+        aiMediaExecutor: executor,
+      });
+      assert.equal(sdNullRing.outcome, "ringing");
+      const sdNullCallId = sdNullRing.callSession.id;
+      const sdNullAcc = await acceptCallInvitation({
+        callId: sdNullCallId,
+        userId: String(recipientId),
+      });
+      assert.equal(sdNullAcc.ok, true);
+      const origFindOneAndUpdate2 = ScheduledAiCall.findOneAndUpdate;
+      ScheduledAiCall.findOneAndUpdate = async (filter, update) => {
+        if (filter?.status === "ringing" && update?.$set?.status === "active") {
+          return null;
+        }
+        return origFindOneAndUpdate2(filter, update);
+      };
+      try {
+        aiMediaBridge.notifyAccepted({
+          call: require("../services/callSessions").getSafeCallSession(sdNullAcc.session),
+        });
+        await executor.shutdown();
+      } finally {
+        ScheduledAiCall.findOneAndUpdate = origFindOneAndUpdate2;
+      }
+      assert.equal(executor.activeCount(), 0);
+      assert.equal(aiMediaBridge.hasSession(sdNullCallId), false);
+      assert.equal(store.callSessionDocs.get(sdNullCallId).status, "ended");
+      assert.equal(store.scheduledDocs.get(String(sdNullSchedId)).status, "failed");
+
+      // Verify executor.shutdown() awaits async endedHandlerPromise after active setup
+      const sdSchedId = new mongoose.Types.ObjectId();
+      store.scheduledDocs.set(String(sdSchedId), {
+        _id: sdSchedId,
+        senderId,
+        recipientId,
+        status: "queued",
+        leaseOwner: "w-tts",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        attemptCount: 1,
+        maxAttempts: 3,
+        category: "reminder",
+        timezone: "UTC",
+        instructions: "Shutdown finalization test.",
+        aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+      });
+      const sdRing = await processScheduledAiCall(String(sdSchedId), {
+        workerId: "w-tts",
+        aiMediaExecutor: executor,
+      });
+      assert.equal(sdRing.outcome, "ringing");
+      const sdCallId = sdRing.callSession.id;
+      const sdAcc = await acceptCallInvitation({
+        callId: sdCallId,
+        userId: String(recipientId),
+      });
+      assert.equal(sdAcc.ok, true);
+      aiMediaBridge.notifyAccepted({
+        call: require("../services/callSessions").getSafeCallSession(sdAcc.session),
+      });
+      for (let i = 0; i < 40; i += 1) {
+        if (store.scheduledDocs.get(String(sdSchedId)).status === "active") break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await executor.shutdown();
+      assert.equal(store.scheduledDocs.get(String(sdSchedId)).status, "failed");
+      assert.equal(store.scheduledDocs.get(String(sdSchedId)).failureCode, "SERVER_SHUTDOWN");
+      assert.equal(store.callSessionDocs.get(sdCallId).status, "ended");
+      assert.equal(executor.activeCount(), 0);
+
+      // Verify accepted silent call ("unanswered") transitions active -> completed (never illegal active -> missed)
+      const silentSchedId = new mongoose.Types.ObjectId();
+      store.scheduledDocs.set(String(silentSchedId), {
+        _id: silentSchedId,
+        senderId,
+        recipientId,
+        status: "queued",
+        leaseOwner: "w-tts",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        attemptCount: 1,
+        maxAttempts: 3,
+        category: "reminder",
+        timezone: "UTC",
+        instructions: "Accepted silent call termination test.",
+        aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+      });
+      const silentExecutor = createAiMediaExecutor({
+        io,
+        presenceRegistry,
+        aiMediaBridge,
+        speechProvider: { async transcribe() { return ""; } },
+        groqClient: { chat: { completions: { create: async () => ({ choices: [{ message: { content: JSON.stringify({ reply: "Hello from CallBuddy AI on behalf of Rishi.", shouldEndCall: false, outcomeStatus: "acknowledged" }) } }] }) } } },
+        textToSpeech: mockFallbackTts,
+        createPeer: (opts) => createAiMediaPeer({ iceServers: [], ...opts }),
+        createSession: (opts) =>
+          require("../services/aiConversationSession").createAiConversationSession({
+            ...opts,
+            audioInputOptions: {
+              enableSilenceTimer: true,
+              noResponseTimeoutMs: 120,
+            },
+            maxSilencePrompts: 0,
+            audioOutputOptions: { frameIntervalMs: 4 },
+          }),
+        inviteTimeoutMs: 2500,
+      });
+      const silentPeer = createAiMediaPeer({ iceServers: [] });
+      silentPeer.on("iceCandidate", (candidate) => {
+        if (silentCallId) {
+          aiMediaBridge.dispatchSignal(silentCallId, {
+            type: "ice-candidate",
+            fromUserId: String(recipientId),
+            candidate,
+          });
+        }
+      });
+      let silentCallId = null;
+      try {
+        const slRing = await processScheduledAiCall(String(silentSchedId), {
+          workerId: "w-tts",
+          aiMediaExecutor: silentExecutor,
+        });
+        assert.equal(slRing.outcome, "ringing");
+        silentCallId = slRing.callSession.id;
+        const slAcc = await acceptCallInvitation({
+          callId: silentCallId,
+          userId: String(recipientId),
+        });
+        assert.equal(slAcc.ok, true);
+        aiMediaBridge.notifyAccepted({
+          call: require("../services/callSessions").getSafeCallSession(slAcc.session),
+        });
+        let slOffer = null;
+        for (let i = 0; i < 300 && !slOffer; i += 1) {
+          slOffer = emittedEvents.find(
+            (e) => e.event === "call:signal:offer" && e.payload?.callId === silentCallId
+          );
+          if (!slOffer) await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.ok(slOffer);
+        const slAns = await silentPeer.acceptOffer(slOffer.payload.description);
+        aiMediaBridge.dispatchSignal(silentCallId, {
+          type: "answer",
+          fromUserId: String(recipientId),
+          description: slAns,
+        });
+        const slDeadline = Date.now() + 5000;
+        let slDoc = store.scheduledDocs.get(String(silentSchedId));
+        while (slDoc.status === "active" && Date.now() < slDeadline) {
+          for (const e of emittedEvents) {
+            if (e.event === "call:signal:ice-candidate" && e.payload?.callId === silentCallId && !e._fwd) {
+              e._fwd = true;
+              await silentPeer.addIceCandidate(e.payload.candidate).catch(() => {});
+            }
+          }
+          await new Promise((r) => setTimeout(r, 25));
+          slDoc = store.scheduledDocs.get(String(silentSchedId));
+        }
+        assert.equal(slDoc.status, "completed");
+        assert.equal(slDoc.outcome.resultStatus, "unanswered");
+        assert.equal(store.callSessionDocs.get(silentCallId).status, "ended");
+        assert.equal(silentExecutor.activeCount(), 0);
+      } finally {
+        await silentExecutor.shutdown();
+        await silentPeer.close().catch(() => {});
+      }
+    } finally {
+      await executor.shutdown();
+      if (recipientPeer) await recipientPeer.close().catch(() => {});
+      aiMediaBridge.clear();
+      presenceRegistry.unregisterConnection("sock-alex-tts-fail");
+      restoreIo();
+      store.restore();
+    }
+  }
+);

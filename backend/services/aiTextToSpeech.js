@@ -40,6 +40,143 @@ function createAbortError(message = "TTS synthesis aborted") {
   return err;
 }
 
+function classifyTtsError(error, config = {}) {
+  if (!error) {
+    const unknown = new Error("TTS provider request failed.");
+    unknown.name = "TtsProviderError";
+    unknown.code = "TTS_PROVIDER_FAILED";
+    unknown.status = 502;
+    unknown.retryable = true;
+    return unknown;
+  }
+
+  if (error.cause?.code === "TTS_TIMEOUT") {
+    const timeoutErr = new Error(error.cause.message || "TTS synthesis timed out.");
+    timeoutErr.name = "TtsProviderError";
+    timeoutErr.code = "TTS_TIMEOUT";
+    timeoutErr.status = error.cause.status || 504;
+    timeoutErr.retryable = true;
+    timeoutErr.provider = config.provider || "unknown";
+    timeoutErr.model = String(config.model || "configured TTS model");
+    return timeoutErr;
+  }
+
+  if (error.name === "AbortError" || error.code === "TTS_ABORTED" || error.code === "ABORT_ERR") {
+    return error;
+  }
+
+  if (error.code === "TTS_TIMEOUT") {
+    error.status = error.status || 504;
+    error.retryable = true;
+    return error;
+  }
+
+  const errTypeName = String(error.constructor?.name || error.name || "");
+  const rawStatus = Number(error.status || error.statusCode);
+  const hasExplicitStatus = Number.isFinite(rawStatus) && rawStatus >= 400;
+  const rawCode = String(error.code || error.error?.code || "").toLowerCase();
+  const rawMessage = String(error.error?.message || error.message || "");
+  const modelName = String(config.model || "configured TTS model");
+
+  let code = "TTS_PROVIDER_FAILED";
+  let status = hasExplicitStatus ? rawStatus : 502;
+  let retryable = false;
+  let message = "Text-to-speech synthesis failed.";
+
+  if (
+    rawCode === "model_terms_required" ||
+    ((!hasExplicitStatus || status === 400 || status === 403) &&
+      /terms.*required|accept.*terms|model_terms_required/i.test(rawMessage))
+  ) {
+    code = "TTS_MODEL_TERMS_REQUIRED";
+    status = 400;
+    message = `TTS model "${modelName}" requires accepting model terms for this API organization.`;
+  } else if (errTypeName === "APIConnectionTimeoutError") {
+    code = "TTS_TIMEOUT";
+    status = 504;
+    retryable = true;
+    message = "Timed out communicating with TTS provider.";
+  } else if (
+    status === 401 ||
+    (!hasExplicitStatus && /invalid api key|unauthorized|authentication/i.test(rawMessage))
+  ) {
+    code = "TTS_AUTH_INVALID";
+    status = 401;
+    message = "TTS provider authentication failed. Verify GROQ_API_KEY or TTS_API_KEY.";
+  } else if (
+    status === 403 ||
+    (!hasExplicitStatus && /permission|forbidden|access denied/i.test(rawMessage))
+  ) {
+    code = "TTS_FORBIDDEN";
+    status = 403;
+    message = `Access denied for TTS model "${modelName}".`;
+  } else if (
+    status === 429 ||
+    (!hasExplicitStatus && /rate limit|too many requests/i.test(rawMessage))
+  ) {
+    code = "TTS_RATE_LIMITED";
+    status = 429;
+    retryable = true;
+    message = "TTS provider rate limit reached. Please retry shortly.";
+  } else if (status === 400 || rawCode === "invalid_request_error") {
+    code = "TTS_BAD_REQUEST";
+    status = 400;
+    message = `TTS provider rejected request for "${modelName}".`;
+  } else if (
+    rawCode === "econnreset" ||
+    rawCode === "econnrefused" ||
+    rawCode === "etimedout" ||
+    rawCode === "enotfound" ||
+    errTypeName === "APIConnectionError" ||
+    error.name === "APIConnectionError" ||
+    (!hasExplicitStatus &&
+      /connection error|network|fetch failed|socket hang up|econnreset|econnrefused|etimedout|enotfound/i.test(
+        rawMessage
+      ))
+  ) {
+    code = "TTS_NETWORK_ERROR";
+    status = 502;
+    retryable = true;
+    message = "Network error communicating with TTS provider.";
+  } else if (!hasExplicitStatus && /timed?\s*out/i.test(rawMessage)) {
+    code = "TTS_TIMEOUT";
+    status = 504;
+    retryable = true;
+    message = "Timed out communicating with TTS provider.";
+  } else if (String(error.code || "").startsWith("TTS_")) {
+    code = error.code || "TTS_INVALID_AUDIO";
+    status = 502;
+    retryable = false;
+    message = "TTS provider returned invalid or empty audio.";
+  } else if (!hasExplicitStatus && /invalid wav|unsupported wav|empty audio/i.test(rawMessage)) {
+    code = "TTS_INVALID_AUDIO";
+    status = 502;
+    retryable = false;
+    message = "TTS provider returned invalid or empty audio.";
+  } else if (
+    !hasExplicitStatus &&
+    /unsupported or unconfigured tts provider|server tts is not configured/i.test(rawMessage)
+  ) {
+    code = "TTS_UNCONFIGURED";
+    status = 503;
+    retryable = false;
+    message = rawMessage;
+  } else if (hasExplicitStatus && status >= 500) {
+    code = "TTS_PROVIDER_FAILED";
+    retryable = true;
+    message = `TTS provider returned HTTP ${status}.`;
+  }
+
+  const structured = new Error(message);
+  structured.name = "TtsProviderError";
+  structured.code = code;
+  structured.status = status;
+  structured.retryable = retryable;
+  structured.provider = config.provider || "unknown";
+  structured.model = modelName;
+  return structured;
+}
+
 function linkAbortSignals(externalSignal, timeoutMs) {
   const controller = new AbortController();
   let timer = null;
@@ -335,10 +472,23 @@ function createAiTextToSpeech(options = {}) {
       { signal }
     );
 
+    if (!response || typeof response.arrayBuffer !== "function") {
+      const badResp = new Error("TTS provider returned an invalid response object.");
+      badResp.code = "TTS_INVALID_RESPONSE";
+      throw badResp;
+    }
+
     const arrayBuf = await response.arrayBuffer();
     const buf = Buffer.from(arrayBuf);
+    if (buf.length === 0) {
+      const emptyErr = new Error("TTS provider returned empty audio output.");
+      emptyErr.code = "TTS_INVALID_AUDIO";
+      throw emptyErr;
+    }
     if (buf.length > MAX_TTS_OUTPUT_BYTES) {
-      throw new Error(`TTS chunk exceeded max allowed size (${MAX_TTS_OUTPUT_BYTES} bytes)`);
+      const sizeErr = new Error(`TTS chunk exceeded max allowed size (${MAX_TTS_OUTPUT_BYTES} bytes)`);
+      sizeErr.code = "TTS_INVALID_AUDIO";
+      throw sizeErr;
     }
     return buf;
   }
@@ -418,6 +568,11 @@ function createAiTextToSpeech(options = {}) {
       }
 
       const decoded = decodeWavBuffer(wavBuffer);
+      if (!decoded.samples || decoded.samples.length === 0) {
+        const emptySamplesErr = new Error("TTS provider returned silent/empty WAV data.");
+        emptySamplesErr.code = "TTS_INVALID_AUDIO";
+        throw emptySamplesErr;
+      }
       const durationMs = decoded.sampleRate
         ? Math.round((decoded.samples.length / decoded.sampleRate) * 1000)
         : 0;
@@ -431,6 +586,14 @@ function createAiTextToSpeech(options = {}) {
         model: config.model,
         voice: selectedVoice,
       };
+    } catch (err) {
+      if (externalSignal?.aborted && err?.code !== "TTS_TIMEOUT") {
+        throw err instanceof Error ? err : createAbortError(String(err || "TTS synthesis aborted"));
+      }
+      if (!externalSignal?.aborted && signal.aborted && signal.reason?.code === "TTS_TIMEOUT") {
+        throw classifyTtsError(signal.reason, config);
+      }
+      throw classifyTtsError(err, config);
     } finally {
       cleanup();
     }
@@ -452,6 +615,7 @@ function createAiTextToSpeech(options = {}) {
 
 module.exports = {
   createAiTextToSpeech,
+  classifyTtsError,
   resolveTtsConfig,
   resolveTtsVoice,
   splitTextIntoTtsChunks,
