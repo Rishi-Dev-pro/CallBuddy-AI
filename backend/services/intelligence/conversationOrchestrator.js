@@ -44,20 +44,22 @@ function createConversationOrchestrator({ modelGateway }) {
       });
     }
 
-    const memories = resolveAuthorizedMemories(
-      {
-        auth: req.auth,
-        conversationId: req.conversationId,
-        sessionDoc: req.sessionDoc,
-        explicitMemories: req.memories,
-      },
-      { maxItems: DEFAULT_MEMORY_SNAPSHOT_LIMIT }
-    );
-
     const historyMessages = prepareHistoryMessages({
       history: req.history,
       maxTurns: req.constraints.maxHistoryTurns,
     });
+
+    const memories = resolveAuthorizedMemories(
+      {
+        auth: req.auth,
+        channel: req.channel,
+        conversationId: req.conversationId,
+        sessionDoc: req.sessionDoc,
+        queryText: cleanInput,
+        history: historyMessages,
+      },
+      { maxItems: DEFAULT_MEMORY_SNAPSHOT_LIMIT }
+    );
 
     const messages = assemblePromptMessages({
       channel: req.channel,
@@ -65,6 +67,7 @@ function createConversationOrchestrator({ modelGateway }) {
       speakerName: req.input.speakerName,
       historyMessages,
       memories,
+      preferences: req.preferences,
       maxInputChars: req.constraints.maxInputChars,
     });
 

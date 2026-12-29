@@ -1,4 +1,39 @@
-const { isPlainObject, hasDangerousKeys, validateObjectId } = require("../aiCallLocks");
+const { validateObjectId } = require("../aiCallLocks");
+const { normalizeCommunicationPreferences } = require("./personalityIdentity");
+const { stripControlChars } = require("./safetyGuard");
+
+const VALID_ACTOR_TAG_REGEX = /^[a-z0-9_]{3,24}$/;
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainObjectStrict(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasUnsafeKeysRecursive(value, depth = 0, seen = new WeakSet()) {
+  if (value === null || typeof value !== "object") return false;
+  if (depth > 6 || seen.has(value)) return true; // Fail closed on deep nesting or cycles
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => hasUnsafeKeysRecursive(item, depth + 1, seen));
+  }
+  if (!isPlainObjectStrict(value)) {
+    return true;
+  }
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    return true;
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (key.startsWith("$") || key.includes(".") || UNSAFE_OBJECT_KEYS.has(key)) {
+      return true;
+    }
+    if (hasUnsafeKeysRecursive(value[key], depth + 1, seen)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const INTELLIGENCE_CHANNELS = Object.freeze([
   "chat",
@@ -115,7 +150,7 @@ function buildSuccessResponse({
  * Untrusted metadata keys with Mongo operators are rejected.
  */
 function normalizeIntelligenceRequest(rawRequest) {
-  if (!isPlainObject(rawRequest)) {
+  if (!isPlainObjectStrict(rawRequest)) {
     return {
       valid: false,
       error: buildSafeError("INVALID_INPUT", 400, "Intelligence request must be a plain object."),
@@ -133,7 +168,9 @@ function normalizeIntelligenceRequest(rawRequest) {
   const validObjectIdConv = validateObjectId(rawRequest.conversationId);
   let conversationId = "";
   if (typeof rawRequest.conversationId === "string") {
-    conversationId = validObjectIdConv || rawRequest.conversationId.trim();
+    conversationId =
+      validObjectIdConv ||
+      stripControlChars(rawRequest.conversationId, { preserveNewlines: false }).trim().slice(0, 128);
   } else if (validObjectIdConv) {
     conversationId = validObjectIdConv;
   } else {
@@ -149,7 +186,7 @@ function normalizeIntelligenceRequest(rawRequest) {
     };
   }
 
-  const rawAuth = isPlainObject(rawRequest.auth) ? rawRequest.auth : {};
+  const rawAuth = isPlainObjectStrict(rawRequest.auth) ? rawRequest.auth : {};
   const isGuest = Boolean(rawAuth.isGuest);
   const verifiedActorId = !isGuest ? validateObjectId(rawAuth.actorUserId) : null;
   if (!isGuest && rawAuth.actorUserId && !verifiedActorId) {
@@ -159,7 +196,7 @@ function normalizeIntelligenceRequest(rawRequest) {
     };
   }
 
-  const rawInput = isPlainObject(rawRequest.input) ? rawRequest.input : {};
+  const rawInput = isPlainObjectStrict(rawRequest.input) ? rawRequest.input : {};
   if (typeof rawInput.text !== "string" || !rawInput.text.trim()) {
     return {
       valid: false,
@@ -168,19 +205,36 @@ function normalizeIntelligenceRequest(rawRequest) {
   }
 
   const rawMetadata = rawRequest.channelMetadata;
-  if (rawMetadata !== undefined && (!isPlainObject(rawMetadata) || hasDangerousKeys(rawMetadata))) {
+  if (
+    rawMetadata !== undefined &&
+    (!isPlainObjectStrict(rawMetadata) || hasUnsafeKeysRecursive(rawMetadata))
+  ) {
     return {
       valid: false,
       error: buildSafeError("INVALID_INPUT", 400, "Invalid channel metadata."),
     };
   }
 
+  const rawPreferences = rawRequest.preferences;
+  if (
+    rawPreferences !== undefined &&
+    (!isPlainObjectStrict(rawPreferences) || hasUnsafeKeysRecursive(rawPreferences))
+  ) {
+    return {
+      valid: false,
+      error: buildSafeError("INVALID_INPUT", 400, "Invalid communication preferences."),
+    };
+  }
+  const preferences = normalizeCommunicationPreferences(rawPreferences, { channel });
+
   const channelDefaults = DEFAULT_CHANNEL_CONFIG[channel];
-  const rawConstraints = isPlainObject(rawRequest.constraints) ? rawRequest.constraints : {};
+  const rawConstraints = isPlainObjectStrict(rawRequest.constraints) ? rawRequest.constraints : {};
+  const defaultMaxTokens =
+    channel === "chat" && preferences.style === "detailed" ? 260 : channelDefaults.maxTokens;
   const maxTokens =
     Number.isInteger(rawConstraints.maxTokens) && rawConstraints.maxTokens >= 32 && rawConstraints.maxTokens <= 4096
       ? rawConstraints.maxTokens
-      : channelDefaults.maxTokens;
+      : defaultMaxTokens;
   const temperature =
     typeof rawConstraints.temperature === "number" &&
     Number.isFinite(rawConstraints.temperature) &&
@@ -193,29 +247,42 @@ function normalizeIntelligenceRequest(rawRequest) {
       ? rawConstraints.timeoutMs
       : null;
 
-  const rawConcurrency = isPlainObject(rawRequest.concurrency) ? rawRequest.concurrency : {};
+  const rawConcurrency = isPlainObjectStrict(rawRequest.concurrency) ? rawRequest.concurrency : {};
 
-  // Code-enforced defaults: guests and private modes cannot read user memories; tools disabled in Phase 2.
+  // Code-enforced boundaries: only authenticated non-guest non-private Chat may read Session.memorySnapshot; tools disabled in Phase 3.
   const canReadMemory = Boolean(
-    verifiedActorId && !isGuest && !rawAuth.isPrivateMode && rawAuth.allowMemoryRead !== false
+    channel === "chat" && verifiedActorId && !isGuest && !rawAuth.isPrivateMode && rawAuth.allowMemoryRead !== false
   );
+
+  const normalizedActorTag =
+    typeof rawAuth.actorTag === "string"
+      ? rawAuth.actorTag.trim().replace(/^@/, "").toLowerCase()
+      : "";
+  const safeActorTag = VALID_ACTOR_TAG_REGEX.test(normalizedActorTag) ? normalizedActorTag : null;
+  const safeParticipantId =
+    typeof rawAuth.participantId === "string"
+      ? stripControlChars(rawAuth.participantId, { preserveNewlines: false }).trim().slice(0, 64) || null
+      : null;
 
   return {
     valid: true,
     value: {
-      requestId: String(rawRequest.requestId || "").trim().slice(0, 80),
+      requestId: stripControlChars(String(rawRequest.requestId || ""), { preserveNewlines: false })
+        .trim()
+        .slice(0, 80),
       channel,
       conversationId,
       auth: {
         actorUserId: verifiedActorId,
-        actorTag: typeof rawAuth.actorTag === "string" ? rawAuth.actorTag.trim().toLowerCase() : null,
+        actorTag: safeActorTag,
         isGuest,
-        participantId: typeof rawAuth.participantId === "string" ? rawAuth.participantId : null,
+        participantId: safeParticipantId,
         isPrivateMode: Boolean(rawAuth.isPrivateMode),
         allowMemoryRead: canReadMemory,
         allowMemoryWrite: false,
         allowToolExecution: false,
       },
+      preferences,
       concurrency: {
         idempotencyKey:
           typeof rawConcurrency.idempotencyKey === "string" ? rawConcurrency.idempotencyKey.trim().slice(0, 64) : null,
@@ -229,7 +296,6 @@ function normalizeIntelligenceRequest(rawRequest) {
       },
       history: Array.isArray(rawRequest.history) ? rawRequest.history : [],
       sessionDoc: rawRequest.sessionDoc || null,
-      memories: Array.isArray(rawRequest.memories) ? rawRequest.memories : null,
       channelMetadata: rawMetadata ? { ...rawMetadata } : {},
       constraints: {
         format: rawConstraints.format === "json_object" ? "json_object" : "text",
@@ -239,7 +305,10 @@ function normalizeIntelligenceRequest(rawRequest) {
             ? Math.min(rawConstraints.maxHistoryTurns, 50)
             : channelDefaults.maxHistoryTurns,
         maxInputChars: channelDefaults.maxInputChars,
-        maxSpokenChars: Number.isInteger(rawConstraints.maxSpokenChars) ? rawConstraints.maxSpokenChars : 0,
+        maxSpokenChars:
+          Number.isInteger(rawConstraints.maxSpokenChars) && rawConstraints.maxSpokenChars >= 0
+            ? rawConstraints.maxSpokenChars
+            : 0,
         temperature,
         timeoutMs,
         stripMarkdown:

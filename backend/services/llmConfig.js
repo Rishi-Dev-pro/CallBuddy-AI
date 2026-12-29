@@ -1,3 +1,5 @@
+const { redactSecrets, stripControlChars } = require("./intelligence/safetyGuard");
+
 const DEFAULT_LLM_MODEL = "qwen/qwen3.8-27b";
 
 function getLlmModel() {
@@ -10,6 +12,11 @@ function formatLlmError(
   model = getLlmModel(),
   fallbackMessage = "Something went wrong while talking to CallBuddy AI."
 ) {
+  const safeModel = stripControlChars(redactSecrets(String(model || "")), {
+    preserveNewlines: false,
+  })
+    .trim()
+    .slice(0, 120);
   const status = error?.status || error?.statusCode;
   const code = error?.code || error?.error?.code;
   const rawMessage = String(error?.error?.message || error?.message || "");
@@ -28,7 +35,14 @@ function formatLlmError(
   ) {
     return {
       status: 502,
-      error: `Configured AI model "${model}" is unavailable or unsupported. Update LLM_MODEL in backend/.env.`,
+      error: `Configured AI model "${safeModel}" is unavailable or unsupported. Update LLM_MODEL in backend/.env.`,
+    };
+  }
+
+  if (code === "LLM_TIMEOUT" || status === 504) {
+    return {
+      status: 504,
+      error: "CallBuddy AI timed out while generating a response. Please try again.",
     };
   }
 
@@ -41,7 +55,7 @@ function formatLlmError(
 
   return {
     status: 500,
-    error: fallbackMessage,
+    error: redactSecrets(fallbackMessage),
   };
 }
 

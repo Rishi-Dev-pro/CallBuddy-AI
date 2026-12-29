@@ -1,22 +1,18 @@
-const {
-  buildSafetyAndTrustRules,
-  buildIdentitySlots,
-  buildChannelDirectives,
-} = require("./personalityIdentity");
+const { buildSystemPrompt } = require("./personalityIdentity");
 const {
   escapeXmlAttribute,
   escapeXmlText,
+  normalizeSpeakerName,
   stripBoundaryTags,
-  stripControlChars,
   sanitizeUserInput,
 } = require("./safetyGuard");
 
 /**
  * Assembles the ordered LLM messages array following strict 6-layer precedence:
  * 1. Safety & trust-boundary rules (system)
- * 2. CallBuddy identity slots (system)
- * 3. Authorized scoped memories (system untrusted-data envelope)
- * 4. Channel framing rules (system)
+ * 2. CallBuddy core identity & personality (system)
+ * 3. Authorized relevance-scoped session memories (system untrusted-data envelope)
+ * 4. Channel framing & preference rules (system)
  * 5. Bounded conversation history turns (user/assistant)
  * 6. Current user input (final user message in untrusted boundary tags)
  */
@@ -26,32 +22,30 @@ function assemblePromptMessages({
   speakerName = "",
   historyMessages = [],
   memories = [],
+  preferences = {},
   maxInputChars = 8000,
 } = {}) {
-  const systemSections = [
-    buildSafetyAndTrustRules(),
-    buildIdentitySlots({ channel }),
-  ];
-
-  if (Array.isArray(memories) && memories.length > 0) {
+  let sessionMemoriesSection = "";
+  if (channel === "chat" && Array.isArray(memories) && memories.length > 0) {
     const serializedMemories = memories
       .map((mem, idx) => `${idx + 1}. ${escapeXmlText(stripBoundaryTags(mem.content))}`)
       .join("\n");
 
-    systemSections.push(
-      `<session_memory trust="untrusted_data">\n${serializedMemories}\n</session_memory>`
-    );
+    sessionMemoriesSection = `<session_memory trust="untrusted_data">\n${serializedMemories}\n</session_memory>`;
   }
 
-  systemSections.push(buildChannelDirectives({ channel }));
+  const systemContent = buildSystemPrompt({
+    channel,
+    preferences,
+    sessionMemoriesSection,
+  });
 
   const cleanInput = sanitizeUserInput(inputText, { maxChars: maxInputChars });
   const safeEscapedInput = escapeXmlText(stripBoundaryTags(cleanInput));
-  const rawSpeaker = stripControlChars(String(speakerName || ""), { preserveNewlines: false })
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 64);
-  const safeSpeaker = escapeXmlAttribute(stripBoundaryTags(rawSpeaker));
+  const cleanSpeaker = speakerName
+    ? normalizeSpeakerName(speakerName, { fallback: "", blockImpersonation: false, maxChars: 64 })
+    : "";
+  const safeSpeaker = escapeXmlAttribute(stripBoundaryTags(cleanSpeaker));
 
   const currentUserEnvelope = safeSpeaker
     ? `<current_user_input speaker="${safeSpeaker}">\n${safeEscapedInput}\n</current_user_input>`
@@ -60,7 +54,7 @@ function assemblePromptMessages({
   return [
     {
       role: "system",
-      content: systemSections.join("\n\n"),
+      content: systemContent,
     },
     ...(Array.isArray(historyMessages) ? historyMessages : []),
     {
