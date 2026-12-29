@@ -1,8 +1,8 @@
 # CallBuddy — Development Status
 
-**Last Updated:** 2026-12-26
-**Current Phase:** `PHASE 4 — Task 4.3 Server-Side AI WebRTC Media Peer, Server TTS & Live Scheduled AI Call Execution Complete (Next: Task 4.4 Cross-Network TURN / Native Platform Readiness)`
-**Active Branch / Baseline Commit:** `main` (Task 4.3 phased commits through `44e6c88` + Phase H UI/docs completion)
+**Last Updated:** 2026-12-29
+**Current Phase:** `PHASE 4 (Central Intelligence Roadmap) — Voice Room Intelligence Migration & Reliability Remediation Complete (Uncommitted in working tree; Phase 5 Scheduled AI Call Migration next)`
+**Active Branch / Baseline Commit:** `main` (`ac391af` — Phase 3 complete; Phase 4 changes present in working tree awaiting commit authorization)
 
 ## Completed Work
 - **v3 Release Candidate & Stabilization (Completed & Pushed on `main`):**
@@ -77,10 +77,16 @@
   - Added `WhisperProvider.isAvailable()` check cleanly into `aiMediaExecutor.isAvailable()`.
   - Fixed frontend auth session resilience in `frontend/src/services/authSession.js` and `frontend/src/RootRouter.jsx`: preserves `localStorage.callbuddy_token` across transient network/`5xx`/`429` backend outages (displaying a recoverable `RECONNECTING TO CALLBUDDY` screen with backoff & manual retry while clearing tokens strictly on `401`/`403`/`404` or user sign-out, protected by a monotonic epoch guard), and synchronized Socket.IO reconnect recovery across `callStudioController.js`, `App.jsx` (`hasConnectedOnceRef` + `reconnectSeq`), and `ScheduledAiCallPanel.jsx` (including fixing a React TDZ crash in `App.jsx`).
   - Verified via full backend regression suite (`150/150`), frontend tests (`24/24`), ESLint (`0` errors), Vite build, headless Chrome full-stack E2E tests (real Orpheus TTS + Whisper STT + Groq LLM + Chrome WebRTC audio peak delta, abrupt backend kill/restart auth recovery, and live `400 model_terms_required` non-crash test), and independent Gravitas code review.
+- **Central Intelligence Roadmap — Phase 2 (`a3b9337`), ECC Docs (`5c8426e`), & Phase 3 (`ac391af`) (Committed & Pushed on `main`):**
+  - Established shared `CentralIntelligence` foundation (`intelligenceEngine.js`, `conversationOrchestrator.js`, `promptAssembler.js`, `personalityIdentity.js`, `contextManager.js`, `memoryManager.js`, `modelGateway.js`, `safetyGuard.js`, `contracts.js`), migrated Text Chat (`POST /api/chat`) via `chatIntelligenceAdapter.js` with MongoDB conditional write protection & idempotency-key payload binding, and unified cross-channel CallBuddy AI personality + relevance-scoped context.
+- **Central Intelligence Roadmap — Phase 4 Voice Room Migration & Reliability Remediation (Completed in Working Tree, Pending Commit Authorization):**
+  - Migrated `voiceRoomAi.js`, `voiceRoomAudioPipeline.js`, `POST /api/voice-rooms/:roomId/message`, and `POST /api/call-preview` (`"call_preview"` channel with plain-object/schema/UTF-16 validation & HTML/secret scrubbing) onto shared `CentralIntelligence`, while preserving WebRTC/Whisper/audio buffering separation, `voice-room:*`/`webrtc:*` contracts, per-socket + per-mode (`private`/`shared`) buffer isolation, `!line.isPrivate` filtering in `voiceRoomMemory.js`, and strict `channel === "chat"` gating for `Session.memorySnapshot` in `memoryManager.js`.
+  - Applied C1–C5 and pre-commit reliability/security hardening: atomic `VoiceRoom.findOneAndUpdate({ _id, status: "active" }, { $push: ... }, { runValidators: true })` concurrency protection on `/message` & `voiceRoomAudioPipeline.js`, bounded abandoned `audioBuffers` TTL & opposite-mode eviction, `voice-room:leave` state clearing + room-switch cleanup + null-payload & string-ID Socket.IO guards, surrogate-safe `truncateUtf16Safe` bounds & Whisper STT artifact/secret scrubbing (`speechProvider.js`), O(N)-anchored secret redaction (`safetyGuard.js`), centralized redacted error logger (`safeLogger.js`) + `llmConfig.js` redaction order fix, `contracts.js` height-aware DAG vs. cycle inspection, Express JSON error middleware, and cross-room `roomToken` replay protection.
+  - Added opt-in live provider integration smoke suite (`backend/tests/live-ai-providers.integration.js`, `RUN_LIVE_AI_TESTS=true`, `npm run test:live`) alongside `backend/tests/phase4-voice-room-remediation.test.js` and updated `intelligence-core.test.js`. (Note: pre-existing `/join`, `/leave`, and `/end` still use `room.save()` and remain tracked as a follow-up concurrency improvement.)
 
 ## Current Blockers & Constraints
 - **TURN Infrastructure & Cross-Network Physical-Device Audio QA Pending:** `GET /api/rtc/ice-servers` and `aiMediaPeer` consume `RTC_STUN_URLS` + optional `RTC_TURN_*`, but default dev env uses Google STUN only (`RTC_TURN_*` unset; paid TURN relay credentials must be documented per `AGENTS.md` Rule 11 before provisioning). Real physical Android hardware microphone testing against `aiMediaPeer` + Groq Orpheus TTS awaits manual device verification (verified to date on desktop headless Chrome WebRTC with WAV mic capture).
 - **In-Memory Rate Limits, Mutexes, Bridge & Presence:** `PresenceRegistry`, `aiCallLocks.js` mutexes, rate limits, `aiMediaBridge`, and `aiMediaExecutor` UDP peers reside inside a single Node process; multi-instance horizontal scaling later requires Redis state + shared daily quota counters + media node stickiness, and closed-app mobile/desktop wakeups require FCM/WNS/Web Push (`Task 4.4 / Phase 6–7`).
 
 ## Exact Next Small Implementation Task
-**Stop and await explicit commit/push authorization before running `git commit` or `git push` or starting Task 4.4 (TURN Relay Verification / Multi-Platform Push Readiness).**
+**Stop and await explicit commit/push authorization for Phase 4 Voice Room Intelligence Migration & Reliability Remediation before running `git commit` or `git push` or starting Phase 5 (Scheduled AI Call Intelligence Integration).**

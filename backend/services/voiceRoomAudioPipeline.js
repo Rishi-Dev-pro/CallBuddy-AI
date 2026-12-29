@@ -1,15 +1,33 @@
 const { createVoiceRoomAiReply } = require("./voiceRoomAi");
 const { getLlmModel, formatLlmError } = require("./llmConfig");
+const { DEFAULT_CHANNEL_CONFIG } = require("./intelligence/contracts");
+const {
+  redactSecrets,
+  stripBoundaryTags,
+  stripControlChars,
+  truncateUtf16Safe,
+} = require("./intelligence/safetyGuard");
+const { logSafeError } = require("./safeLogger");
 
 const MAX_CHUNK_BYTES = Number(process.env.VOICE_CHUNK_MAX_BYTES || 2_000_000);
 const MIN_CHUNK_INTERVAL_MS = Number(
   process.env.VOICE_CHUNK_MIN_INTERVAL_MS || 500
 );
 const BUFFER_WINDOW_MS = Number(process.env.VOICE_BUFFER_WINDOW_MS || 2000);
-const BUFFER_MAX_WINDOW_MS = Number(
-  process.env.VOICE_BUFFER_MAX_WINDOW_MS || 15000
-);
+const RAW_BUFFER_MAX_WINDOW_MS = Number(process.env.VOICE_BUFFER_MAX_WINDOW_MS || 15000);
+const BUFFER_MAX_WINDOW_MS =
+  Number.isFinite(RAW_BUFFER_MAX_WINDOW_MS) && RAW_BUFFER_MAX_WINDOW_MS > 0
+    ? RAW_BUFFER_MAX_WINDOW_MS
+    : 15000;
 const BUFFER_MAX_BYTES = Number(process.env.VOICE_BUFFER_MAX_BYTES || 4_000_000);
+const RAW_ABANDONED_BUFFER_TTL_MS = Number(
+  process.env.VOICE_ABANDONED_BUFFER_TTL_MS || Math.max(BUFFER_MAX_WINDOW_MS * 2, 30_000)
+);
+const DEFAULT_ABANDONED_BUFFER_TTL_MS =
+  Number.isFinite(RAW_ABANDONED_BUFFER_TTL_MS) && RAW_ABANDONED_BUFFER_TTL_MS > 0
+    ? RAW_ABANDONED_BUFFER_TTL_MS
+    : 30_000;
+const DEFAULT_CLEANUP_INTERVAL_MS = 60_000;
 const MAX_STT_PER_PARTICIPANT_PER_MIN = 16;
 const MAX_STT_PER_ROOM_PER_MIN = 36;
 
@@ -34,12 +52,23 @@ function toBuffer(chunk) {
 function createVoiceRoomAudioPipeline({
   io,
   llmClient,
+  intelligenceEngine = null,
   speechProvider,
   VoiceRoom,
   getPublicVoiceRoom,
   getVoiceRoomParticipant,
   findVoiceRoomByIdOrInvite,
+  abandonedBufferTtlMs = DEFAULT_ABANDONED_BUFFER_TTL_MS,
+  cleanupIntervalMs = DEFAULT_CLEANUP_INTERVAL_MS,
 }) {
+  const effectiveAbandonedTtlMs = Math.max(
+    1,
+    Number(abandonedBufferTtlMs) || DEFAULT_ABANDONED_BUFFER_TTL_MS
+  );
+  const effectiveCleanupIntervalMs = Math.max(
+    1000,
+    Number(cleanupIntervalMs) || DEFAULT_CLEANUP_INTERVAL_MS
+  );
   const lastChunkAt = new Map();
   const lastTranscriptByParticipant = new Map();
   const audioBuffers = new Map();
@@ -47,9 +76,18 @@ function createVoiceRoomAudioPipeline({
   const sttTimestampsByParticipant = new Map();
   const sttTimestampsByRoom = new Map();
 
-  // Periodically purge expired rate-limit timestamps every 5 minutes
-  const cleanupTimer = setInterval(() => {
-    const now = Date.now();
+  function removeSocketBufferKey(socketId, bufferKey) {
+    const keys = socketBufferKeys.get(socketId);
+    if (!keys) return;
+    keys.delete(bufferKey);
+    if (keys.size === 0) {
+      socketBufferKeys.delete(socketId);
+    }
+  }
+
+  function purgeExpiredState(now = Date.now()) {
+    let purgedBuffers = 0;
+
     for (const [key, timestamps] of sttTimestampsByParticipant.entries()) {
       const active = timestamps.filter((t) => now - t < 60000);
       if (active.length === 0) {
@@ -66,7 +104,50 @@ function createVoiceRoomAudioPipeline({
         sttTimestampsByRoom.set(key, active);
       }
     }
-  }, 300000);
+    for (const [key, ts] of lastChunkAt.entries()) {
+      if (!Number.isFinite(ts) || now - ts >= 60000) {
+        lastChunkAt.delete(key);
+      }
+    }
+    for (const [key, entry] of lastTranscriptByParticipant.entries()) {
+      if (!entry || now - entry.createdAt >= 60000) {
+        lastTranscriptByParticipant.delete(key);
+      }
+    }
+    for (const [key, entry] of audioBuffers.entries()) {
+      if (!entry || now - entry.startedAt >= effectiveAbandonedTtlMs) {
+        audioBuffers.delete(key);
+        if (entry?.socketId) {
+          removeSocketBufferKey(entry.socketId, key);
+        }
+        purgedBuffers += 1;
+      }
+    }
+
+    return purgedBuffers;
+  }
+
+  async function appendTranscriptLine(targetRoom, line) {
+    if (!targetRoom?._id) return null;
+    if (typeof VoiceRoom?.findOneAndUpdate === "function") {
+      return VoiceRoom.findOneAndUpdate(
+        { _id: targetRoom._id, status: "active" },
+        { $push: { transcript: line } },
+        { returnDocument: "after", runValidators: true }
+      );
+    }
+    if (targetRoom.status === "ended") {
+      return null;
+    }
+    targetRoom.transcript.push(line);
+    await targetRoom.save();
+    return targetRoom;
+  }
+
+  // Periodically purge expired rate-limit, dedupe, and abandoned audio buffer entries
+  const cleanupTimer = setInterval(() => {
+    purgeExpiredState(Date.now());
+  }, effectiveCleanupIntervalMs);
 
   if (cleanupTimer.unref) {
     cleanupTimer.unref();
@@ -97,7 +178,16 @@ function createVoiceRoomAudioPipeline({
   }
 
   function normalizeTranscript(text = "") {
-    return text.replace(/\s+/g, " ").trim();
+    if (typeof text !== "string") return "";
+    const bounded = truncateUtf16Safe(text, 12_000);
+    const stripped = stripControlChars(bounded, { preserveNewlines: false });
+    const collapsed = stripped.replace(/\s+/g, " ").trim();
+    if (!collapsed) return "";
+    const scrubbed = stripBoundaryTags(redactSecrets(collapsed))
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!scrubbed) return "";
+    return truncateUtf16Safe(scrubbed, DEFAULT_CHANNEL_CONFIG.voice_room.maxInputChars);
   }
 
   function isLikelyHallucinatedTranscript(text, audioBytes) {
@@ -107,19 +197,27 @@ function createVoiceRoomAudioPipeline({
   }
 
   async function handleAudioChunk(socket, payload = {}) {
+    let resolvedRoomIdForLog = "";
+    let resolvedParticipantIdForLog = "";
     try {
-      const { roomId, participantId, mimeType, isFinal } = payload;
+      const { roomId, participantId, mimeType, isFinal } = payload || {};
       const aiSpeakerMode =
-        payload.aiSpeakerMode === "shared" ? "shared" : "private";
-      const audioBuffer = toBuffer(payload.chunk);
-      const rawRoomId = roomId ? String(roomId) : "";
+        payload?.aiSpeakerMode === "shared" ? "shared" : "private";
+      const audioBuffer = toBuffer(payload?.chunk);
+      const rawRoomId = typeof roomId === "string" ? roomId.trim() : "";
 
-      if (!rawRoomId || !participantId || !audioBuffer) {
+      if (
+        !rawRoomId ||
+        typeof participantId !== "string" ||
+        !participantId.trim() ||
+        !audioBuffer ||
+        audioBuffer.length === 0
+      ) {
         emitSpeechError(socket, "Invalid audio payload.");
         return;
       }
 
-      // Security check: verified identity on socket must match payload
+      // Security check: fail closed unless the socket completed verified room join
       const verifiedParticipantId = socket.data?.verifiedParticipantId;
       const verifiedRoomId = socket.data?.verifiedRoomId
         ? String(socket.data.verifiedRoomId)
@@ -128,24 +226,30 @@ function createVoiceRoomAudioPipeline({
         ? String(socket.data.verifiedInviteCode)
         : null;
 
-      let targetRoomId = rawRoomId;
-      if (verifiedRoomId) {
-        if (
-          rawRoomId === verifiedRoomId ||
-          (verifiedInviteCode && rawRoomId === verifiedInviteCode)
-        ) {
-          targetRoomId = verifiedRoomId;
-        } else if (findVoiceRoomByIdOrInvite) {
-          const resolvedRoom = await findVoiceRoomByIdOrInvite(rawRoomId);
-          if (!resolvedRoom || String(resolvedRoom._id) !== verifiedRoomId) {
-            emitSpeechError(socket, "Unauthorized room target.");
-            return;
-          }
-          targetRoomId = verifiedRoomId;
-        } else {
+      if (!verifiedRoomId || !verifiedParticipantId) {
+        emitSpeechError(socket, "Socket identity verification required.");
+        return;
+      }
+
+      resolvedRoomIdForLog = verifiedRoomId;
+      resolvedParticipantIdForLog = String(verifiedParticipantId);
+
+      let targetRoomId = verifiedRoomId;
+      if (
+        rawRoomId === verifiedRoomId ||
+        (verifiedInviteCode && rawRoomId === verifiedInviteCode)
+      ) {
+        targetRoomId = verifiedRoomId;
+      } else if (findVoiceRoomByIdOrInvite) {
+        const resolvedRoom = await findVoiceRoomByIdOrInvite(rawRoomId);
+        if (!resolvedRoom || String(resolvedRoom._id) !== verifiedRoomId) {
           emitSpeechError(socket, "Unauthorized room target.");
           return;
         }
+        targetRoomId = verifiedRoomId;
+      } else {
+        emitSpeechError(socket, "Unauthorized room target.");
+        return;
       }
 
       // Security check: socket must belong to the canonical room
@@ -154,7 +258,7 @@ function createVoiceRoomAudioPipeline({
         return;
       }
 
-      if (verifiedParticipantId && verifiedParticipantId !== participantId) {
+      if (verifiedParticipantId !== participantId) {
         emitSpeechError(socket, "Participant identity mismatch.");
         return;
       }
@@ -174,22 +278,39 @@ function createVoiceRoomAudioPipeline({
 
       lastChunkAt.set(rateKey, now);
 
-      const bufferKey = `${targetRoomId}:${participantId}`;
+      // Evict any abandoned partial buffer from the opposite speaker mode immediately
+      const oppositeMode = aiSpeakerMode === "shared" ? "private" : "shared";
+      const oppositeKey = `${socket.id}:${targetRoomId}:${participantId}:${oppositeMode}`;
+      if (audioBuffers.has(oppositeKey)) {
+        audioBuffers.delete(oppositeKey);
+        removeSocketBufferKey(socket.id, oppositeKey);
+      }
+
+      // Isolate buffering per socket and aiSpeakerMode so concurrent tabs or mid-utterance mode flips cannot cross-contaminate
+      const bufferKey = `${socket.id}:${targetRoomId}:${participantId}:${aiSpeakerMode}`;
       const socketKeys = socketBufferKeys.get(socket.id) || new Set();
       socketKeys.add(bufferKey);
       socketBufferKeys.set(socket.id, socketKeys);
 
-      const existingBuffer = audioBuffers.get(bufferKey) || {
-        chunks: [],
-        bytes: 0,
-        startedAt: now,
-      };
+      const priorBuffer = audioBuffers.get(bufferKey);
+      const isPriorExpired =
+        priorBuffer && now - priorBuffer.startedAt >= effectiveAbandonedTtlMs;
+      const existingBuffer =
+        priorBuffer && !isPriorExpired
+          ? priorBuffer
+          : {
+              socketId: socket.id,
+              chunks: [],
+              bytes: 0,
+              startedAt: now,
+            };
 
       existingBuffer.chunks.push(audioBuffer);
       existingBuffer.bytes += audioBuffer.length;
 
       if (existingBuffer.bytes > BUFFER_MAX_BYTES) {
         audioBuffers.delete(bufferKey);
+        removeSocketBufferKey(socket.id, bufferKey);
         emitSpeechError(socket, "Audio buffer is too large.");
         return;
       }
@@ -203,6 +324,7 @@ function createVoiceRoomAudioPipeline({
       if (!shouldFlush) return;
 
       audioBuffers.delete(bufferKey);
+      removeSocketBufferKey(socket.id, bufferKey);
 
       const mergedAudioBuffer =
         existingBuffer.chunks.length === 1
@@ -245,7 +367,7 @@ function createVoiceRoomAudioPipeline({
         return;
       }
 
-      const duplicateKey = `${canonicalRoomId}:${participantId}`;
+      const duplicateKey = `${canonicalRoomId}:${participantId}:${aiSpeakerMode}`;
       const previousTranscript = lastTranscriptByParticipant.get(duplicateKey);
       const normalizedText = transcriptText.toLowerCase();
 
@@ -285,11 +407,14 @@ function createVoiceRoomAudioPipeline({
 
         const reply = await createVoiceRoomAiReply({
           client: llmClient,
+          intelligenceEngine,
           room: {
             ...room.toObject(),
             transcript: [...room.transcript, userLine],
           },
           currentLine: userLine,
+          isPrivateMode: true,
+          participantId: participant.participantId,
         });
 
         socket.emit("voice-room:ai-response", {
@@ -307,30 +432,35 @@ function createVoiceRoomAudioPipeline({
         return;
       }
 
-      room.transcript.push(userLine);
-      await room.save();
+      const savedRoom = await appendTranscriptLine(room, userLine);
+      if (!savedRoom) {
+        emitSpeechError(socket, "Voice Room is not active.");
+        return;
+      }
 
-      const publicRoom = getPublicVoiceRoom(room);
+      const publicRoom = getPublicVoiceRoom(savedRoom);
 
-      io.to(`voice-room:${room._id}`).emit("voice-room:transcript", {
+      io.to(`voice-room:${savedRoom._id}`).emit("voice-room:transcript", {
         line: userLine,
         room: publicRoom,
       });
 
-      io.to(`voice-room:${room._id}`).emit("voice-room:updated", {
+      io.to(`voice-room:${savedRoom._id}`).emit("voice-room:updated", {
         room: publicRoom,
         event: "message-sent",
       });
 
-      io.to(`voice-room:${room._id}`).emit("voice-room:ai-thinking", {
+      io.to(`voice-room:${savedRoom._id}`).emit("voice-room:ai-thinking", {
         participantId: participant.participantId,
       });
 
-      const freshRoom = await VoiceRoom.findById(canonicalRoomId);
       const reply = await createVoiceRoomAiReply({
         client: llmClient,
-        room: freshRoom || room,
+        intelligenceEngine,
+        room: savedRoom,
         currentLine: userLine,
+        isPrivateMode: false,
+        participantId: participant.participantId,
       });
 
       const assistantLine = {
@@ -341,9 +471,11 @@ function createVoiceRoomAudioPipeline({
         createdAt: new Date(),
       };
 
-      const aiRoom = freshRoom || room;
-      aiRoom.transcript.push(assistantLine);
-      await aiRoom.save();
+      const aiRoom = await appendTranscriptLine(savedRoom, assistantLine);
+      if (!aiRoom) {
+        emitSpeechError(socket, "Voice Room is not active.");
+        return;
+      }
 
       const publicAiRoom = getPublicVoiceRoom(aiRoom);
 
@@ -357,7 +489,12 @@ function createVoiceRoomAudioPipeline({
         event: "ai-replied",
       });
     } catch (error) {
-      console.error("Voice Room audio pipeline error:", error);
+      logSafeError("Voice Room audio pipeline error", error, {
+        component: "voiceRoomAudioPipeline",
+        operation: "handleAudioChunk",
+        roomId: resolvedRoomIdForLog,
+        participantId: resolvedParticipantIdForLog,
+      });
       const formatted = formatLlmError(
         error,
         getLlmModel(),
@@ -385,6 +522,8 @@ function createVoiceRoomAudioPipeline({
     handleAudioChunk,
     cleanupSocket,
     checkSttRateLimit,
+    purgeExpiredState,
+    getBufferedCount: () => audioBuffers.size,
   };
 }
 

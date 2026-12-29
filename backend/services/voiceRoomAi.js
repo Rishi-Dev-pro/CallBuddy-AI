@@ -1,15 +1,13 @@
+const crypto = require("node:crypto");
 const { buildVoiceRoomMemory } = require("./voiceRoomMemory");
 const { getLlmModel } = require("./llmConfig");
+const { createCentralIntelligence } = require("./intelligence");
 const { DEFAULT_CHANNEL_CONFIG } = require("./intelligence/contracts");
 const { buildSystemPrompt } = require("./intelligence/personalityIdentity");
-const { createModelGateway } = require("./intelligence/modelGateway");
+const { formatVoiceRoomUserContent } = require("./intelligence/promptAssembler");
 const {
-  escapeXmlAttribute,
-  escapeXmlText,
-  normalizeSpeakerName,
   redactSecrets,
   sanitizeOutputText,
-  sanitizeUserInput,
   stripBoundaryTags,
   stripControlChars,
 } = require("./intelligence/safetyGuard");
@@ -36,28 +34,12 @@ function sanitizeForPrompt(text = "") {
 const VOICE_ROOM_SYSTEM_PROMPT = buildSystemPrompt({ channel: "voice_room" });
 
 function formatUserContent(currentSpeaker, currentMessage, memory) {
-  const safeSpeaker = escapeXmlAttribute(
-    normalizeSpeakerName(currentSpeaker, {
-      fallback: "Participant",
-      blockImpersonation: true,
-      maxChars: 64,
-    })
-  );
-  const boundedMessage = sanitizeUserInput(currentMessage || "", {
-    maxChars: DEFAULT_CHANNEL_CONFIG.voice_room.maxInputChars,
+  return formatVoiceRoomUserContent({
+    speakerName: currentSpeaker,
+    inputText: currentMessage,
+    recentMemory: memory,
+    maxInputChars: DEFAULT_CHANNEL_CONFIG.voice_room.maxInputChars,
   });
-  const safeMessage = escapeXmlText(sanitizeForPrompt(boundedMessage));
-  const boundedMemory = sanitizeUserInput(memory || "", { maxChars: 4000 });
-  const safeMemory = escapeXmlText(sanitizeForPrompt(boundedMemory));
-
-  return `<voice_room_context>
-<recent_memory>
-${safeMemory || "No recent history."}
-</recent_memory>
-<current_speech speaker="${safeSpeaker}">
-${safeMessage}
-</current_speech>
-</voice_room_context>`;
 }
 
 async function createVoiceRoomAiReply({
@@ -66,35 +48,55 @@ async function createVoiceRoomAiReply({
   currentLine,
   model = getLlmModel(),
   preferences = {},
+  intelligenceEngine = null,
+  isPrivateMode = false,
+  participantId = null,
+  signal = null,
 } = {}) {
-  const memory = buildVoiceRoomMemory(room?.transcript || [], 28, { currentLine });
+  const memory = buildVoiceRoomMemory(
+    room?.transcript || [],
+    DEFAULT_CHANNEL_CONFIG.voice_room.maxHistoryTurns,
+    { currentLine }
+  );
   const currentSpeaker = currentLine?.speakerName || "Current speaker";
   const currentMessage = currentLine?.content || "";
-  const systemPrompt =
-    preferences && Object.keys(preferences).length > 0
-      ? buildSystemPrompt({ channel: "voice_room", preferences })
-      : VOICE_ROOM_SYSTEM_PROMPT;
+  const resolvedDefaultModel = getLlmModel();
+  const engine =
+    intelligenceEngine ||
+    createCentralIntelligence({
+      groqClient: client,
+      defaultModelResolver: () => model || resolvedDefaultModel,
+      defaultTimeoutMs: DEFAULT_CHANNEL_CONFIG.voice_room.timeoutMs,
+    });
 
-  const gateway = createModelGateway({
-    groqClient: client,
-    defaultModelResolver: () => model || getLlmModel(),
-    defaultTimeoutMs: DEFAULT_CHANNEL_CONFIG.voice_room.timeoutMs,
-  });
+  const conversationId = room?._id
+    ? String(room._id)
+    : room?.inviteCode
+      ? String(room.inviteCode)
+      : "voice-room-ephemeral";
 
-  const result = await gateway.complete({
-    model,
-    messages: [
-      {
-        role: "system",
-        content: systemPrompt,
-      },
-      {
-        role: "user",
-        content: formatUserContent(currentSpeaker, currentMessage, memory),
-      },
-    ],
-    temperature: DEFAULT_CHANNEL_CONFIG.voice_room.temperature,
-    maxTokens: DEFAULT_CHANNEL_CONFIG.voice_room.maxTokens,
+  const result = await engine.generateTurn({
+    requestId: crypto.randomUUID(),
+    channel: "voice_room",
+    conversationId,
+    auth: {
+      isGuest: true,
+      isPrivateMode: Boolean(isPrivateMode),
+      allowMemoryRead: false,
+      participantId: participantId || currentLine?.participantId || null,
+    },
+    input: {
+      text: currentMessage,
+      speakerName: currentSpeaker,
+    },
+    channelMetadata: {
+      recentMemory: memory,
+    },
+    preferences: preferences && typeof preferences === "object" ? preferences : {},
+    constraints: {
+      model: model || undefined,
+    },
+    signal,
   });
 
   if (!result.ok) {
@@ -104,6 +106,7 @@ async function createVoiceRoomAiReply({
       err.code = "model_not_found";
     } else if (result.error?.code === "LLM_RATE_LIMITED") {
       err.status = 429;
+      err.code = result.error?.code;
     } else {
       err.code = result.error?.code;
     }
@@ -111,7 +114,10 @@ async function createVoiceRoomAiReply({
   }
 
   return (
-    sanitizeOutputText(result.text, { stripMarkdown: false }) ||
+    sanitizeOutputText(result.text, {
+      stripMarkdown: false,
+      maxChars: DEFAULT_CHANNEL_CONFIG.voice_room.maxInputChars,
+    }) ||
     "I heard you, but I could not generate a complete response."
   );
 }

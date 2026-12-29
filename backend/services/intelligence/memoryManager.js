@@ -99,20 +99,20 @@ function selectRelevantMemories(
 }
 
 /**
- * Phase 3 MemoryManager: strict channel-gated, relevance-scoped read bridge over Session.memorySnapshot.
+ * Phase 4 MemoryManager: strict explicit-channel, relevance-scoped read bridge over Session.memorySnapshot.
  * Enforces in code that memories are injected ONLY when:
- * 1) channel is omitted (unit default) or explicitly "chat",
+ * 1) channel is explicitly "chat",
  * 2) caller is an authenticated non-guest user in non-private mode with allowMemoryRead, AND
  * 3) sessionDoc belongs to the verified actorUserId, matches conversationId, and is a text session.
  */
 function resolveAuthorizedMemories(
-  { auth, channel = undefined, conversationId, sessionDoc = null, queryText = "", history = [] },
+  { auth, channel = "", conversationId, sessionDoc = null, queryText = "", history = [] } = {},
   {
     maxItems = DEFAULT_MEMORY_SNAPSHOT_LIMIT,
     maxTotalChars = DEFAULT_MEMORY_CHAR_BUDGET,
   } = {}
 ) {
-  if (channel !== undefined && channel !== "chat") {
+  if (channel !== "chat") {
     return [];
   }
 

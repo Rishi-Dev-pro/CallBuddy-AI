@@ -83,6 +83,18 @@ const { createAiMediaExecutor } = require("./services/aiMediaExecutor");
 const { createCentralIntelligence } = require("./services/intelligence");
 const { createChatIntelligenceAdapter } = require("./services/adapters/chatIntelligenceAdapter");
 const { buildInitialGreeting } = require("./services/intelligence/personalityIdentity");
+const {
+  hasUnsafeKeysRecursive,
+  isPlainObjectStrict,
+} = require("./services/intelligence/contracts");
+const {
+  redactSecrets,
+  sanitizeMemoryItems,
+  stripBoundaryTags,
+  stripControlChars,
+  truncateUtf16Safe,
+} = require("./services/intelligence/safetyGuard");
+const { logSafeError } = require("./services/safeLogger");
 
 require("dotenv").config();
 
@@ -290,7 +302,7 @@ async function sweepExpiredCallInvitations({ force = false, now = new Date() } =
     emitExpiredCallSessions(expiredSessions);
     return expiredSessions;
   } catch (error) {
-    console.error("Call expiration sweep error:", error);
+    logSafeError("Call expiration sweep error", error, { component: "server", operation: "sweepExpiredCallInvitations" });
     return [];
   }
 }
@@ -411,11 +423,13 @@ function createOperationRateLimit({ windowMs = 60000, max = 20, message = "Rate 
 }
 
 async function findVoiceRoomByIdOrInvite(identifier) {
-  if (!identifier) return null;
-  const isObjectId = mongoose.Types.ObjectId.isValid(identifier);
+  if (typeof identifier !== "string") return null;
+  const cleanIdentifier = identifier.trim();
+  if (!cleanIdentifier) return null;
+  const isObjectId = mongoose.Types.ObjectId.isValid(cleanIdentifier);
   const query = isObjectId
-    ? { $or: [{ _id: identifier }, { inviteCode: identifier }] }
-    : { inviteCode: identifier };
+    ? { $or: [{ _id: cleanIdentifier }, { inviteCode: cleanIdentifier }] }
+    : { inviteCode: cleanIdentifier };
   return VoiceRoom.findOne(query);
 }
 
@@ -615,7 +629,7 @@ function handleSocketConnection(socket) {
         activeDeviceCount: snapshot.activeDeviceCount,
       });
     } catch (error) {
-      console.error("Presence register error:", error);
+      logSafeError("Presence register error", error, { component: "server", operation: "presence:register" });
       return respond({
         ok: false,
         error: "Could not associate device with session.",
@@ -631,8 +645,10 @@ function handleSocketConnection(socket) {
     return Boolean(roomSockets && roomSockets.has(targetPeerId));
   }
 
-  socket.on("voice-room:join", async ({ roomId, participant }) => {
-    if (!roomId) return;
+  socket.on("voice-room:join", async (payload = {}) => {
+    if (!payload || typeof payload !== "object") return;
+    const { roomId, participant } = payload;
+    if (typeof roomId !== "string" || !roomId.trim()) return;
 
     try {
       const room = await findVoiceRoomByIdOrInvite(roomId);
@@ -686,8 +702,17 @@ function handleSocketConnection(socket) {
         return;
       }
 
+      const targetRoomId = room._id.toString();
+      if (
+        socket.data.verifiedRoomId &&
+        String(socket.data.verifiedRoomId) !== targetRoomId
+      ) {
+        socket.leave(`voice-room:${socket.data.verifiedRoomId}`);
+        voiceRoomAudioPipeline?.cleanupSocket(socket.id);
+      }
+
       socket.data.verifiedParticipantId = verifiedParticipant.participantId;
-      socket.data.verifiedRoomId = room._id.toString();
+      socket.data.verifiedRoomId = targetRoomId;
       socket.data.verifiedInviteCode = room.inviteCode || null;
 
       const socketRoom = `voice-room:${room._id}`;
@@ -719,7 +744,7 @@ function handleSocketConnection(socket) {
         participant: participantPayload,
       });
     } catch (joinError) {
-      console.error("Socket room join error:", joinError);
+      logSafeError("Socket room join error", joinError, { component: "server", operation: "voice-room:join" });
     }
   });
 
@@ -731,15 +756,31 @@ function handleSocketConnection(socket) {
       return;
     }
 
-    voiceRoomAudioPipeline.handleAudioChunk(socket, payload);
+    voiceRoomAudioPipeline.handleAudioChunk(socket, payload).catch((err) => {
+      logSafeError("Audio chunk handler error", err, {
+        component: "server",
+        operation: "voice-room:audio-chunk",
+      });
+    });
   });
 
-  socket.on("voice-room:privacy-state", ({ roomId, participant, state }) => {
+  socket.on("voice-room:privacy-state", (payload = {}) => {
+    if (!payload || typeof payload !== "object") return;
+    const { roomId, participant, state } = payload;
     if (!roomId || !state) return;
     const verifiedParticipantId = socket.data?.verifiedParticipantId;
     const verifiedRoomId = socket.data?.verifiedRoomId;
+    const verifiedInviteCode = socket.data?.verifiedInviteCode;
 
     if (!verifiedParticipantId || !verifiedRoomId) return;
+    if (
+      typeof roomId === "string" &&
+      roomId.trim() !== String(verifiedRoomId) &&
+      (!verifiedInviteCode || roomId.trim() !== String(verifiedInviteCode))
+    ) {
+      return;
+    }
+    if (!socket.rooms.has(`voice-room:${verifiedRoomId}`)) return;
 
     socket.to(`voice-room:${verifiedRoomId}`).emit("voice-room:privacy-state", {
       participant: {
@@ -751,7 +792,9 @@ function handleSocketConnection(socket) {
     });
   });
 
-  socket.on("webrtc:offer", ({ targetPeerId, offer }) => {
+  socket.on("webrtc:offer", (payload = {}) => {
+    if (!payload || typeof payload !== "object") return;
+    const { targetPeerId, offer } = payload;
     if (!checkSignalingRate()) return;
     if (!isValidSignalingTarget(targetPeerId) || !offer || offer.type !== "offer" || typeof offer.sdp !== "string") return;
     if (offer.sdp.length > 65536) return;
@@ -762,7 +805,9 @@ function handleSocketConnection(socket) {
     });
   });
 
-  socket.on("webrtc:answer", ({ targetPeerId, answer }) => {
+  socket.on("webrtc:answer", (payload = {}) => {
+    if (!payload || typeof payload !== "object") return;
+    const { targetPeerId, answer } = payload;
     if (!checkSignalingRate()) return;
     if (!isValidSignalingTarget(targetPeerId) || !answer || answer.type !== "answer" || typeof answer.sdp !== "string") return;
     if (answer.sdp.length > 65536) return;
@@ -773,7 +818,9 @@ function handleSocketConnection(socket) {
     });
   });
 
-  socket.on("webrtc:ice-candidate", ({ targetPeerId, candidate }) => {
+  socket.on("webrtc:ice-candidate", (payload = {}) => {
+    if (!payload || typeof payload !== "object") return;
+    const { targetPeerId, candidate } = payload;
     if (!checkSignalingRate()) return;
     if (!isValidSignalingTarget(targetPeerId) || !candidate) return;
     if (candidate.candidate && typeof candidate.candidate === "string" && candidate.candidate.length > 4096) return;
@@ -784,10 +831,33 @@ function handleSocketConnection(socket) {
     });
   });
 
-  socket.on("voice-room:leave", ({ roomId, participant }) => {
+  socket.on("voice-room:leave", (payload = {}) => {
+    if (payload !== undefined && payload !== null && typeof payload !== "object") {
+      return;
+    }
     const verifiedRoomId = socket.data?.verifiedRoomId;
+    const verifiedInviteCode = socket.data?.verifiedInviteCode;
     const verifiedParticipantId = socket.data?.verifiedParticipantId;
     if (!verifiedRoomId) return;
+
+    if (
+      payload &&
+      payload.roomId !== undefined &&
+      payload.roomId !== null &&
+      typeof payload.roomId !== "string"
+    ) {
+      return;
+    }
+
+    const requestedRoomId =
+      payload && typeof payload.roomId === "string" ? payload.roomId.trim() : "";
+    if (
+      requestedRoomId &&
+      requestedRoomId !== String(verifiedRoomId) &&
+      (!verifiedInviteCode || requestedRoomId !== String(verifiedInviteCode))
+    ) {
+      return;
+    }
 
     const socketRoom = `voice-room:${verifiedRoomId}`;
 
@@ -801,6 +871,10 @@ function handleSocketConnection(socket) {
     });
 
     socket.leave(socketRoom);
+    voiceRoomAudioPipeline?.cleanupSocket(socket.id);
+    socket.data.verifiedRoomId = null;
+    socket.data.verifiedInviteCode = null;
+    socket.data.verifiedParticipantId = null;
   });
 
   socket.on("disconnecting", () => {
@@ -938,7 +1012,7 @@ function handleSocketConnection(socket) {
         callback({ ok: true, deduplicated: Boolean(result.deduplicated), call: safeCall });
       }
     } catch (error) {
-      console.error("Call invite error:", error);
+      logSafeError("Call invite error", error, { component: "server", operation: "call:invite" });
       respondCallError(socket, callback, {
         code: "INVALID_CALL_STATE",
         error: "Could not create call invitation.",
@@ -995,7 +1069,7 @@ function handleSocketConnection(socket) {
         aiMediaBridge.notifyAccepted(evtPayload);
       }
     } catch (error) {
-      console.error("Call accept error:", error);
+      logSafeError("Call accept error", error, { component: "server", operation: "call:accept" });
       respondCallError(socket, callback, {
         callId: validation.value.callId,
         code: "INVALID_CALL_STATE",
@@ -1052,7 +1126,7 @@ function handleSocketConnection(socket) {
         callback({ ok: true, call: safeCall });
       }
     } catch (error) {
-      console.error("Call reject error:", error);
+      logSafeError("Call reject error", error, { component: "server", operation: "call:reject" });
       respondCallError(socket, callback, {
         callId: validation.value.callId,
         code: "INVALID_CALL_STATE",
@@ -1105,7 +1179,7 @@ function handleSocketConnection(socket) {
         callback({ ok: true, call: safeCall });
       }
     } catch (error) {
-      console.error("Call cancel error:", error);
+      logSafeError("Call cancel error", error, { component: "server", operation: "call:cancel" });
       respondCallError(socket, callback, {
         callId: validation.value.callId,
         code: "INVALID_CALL_STATE",
@@ -1175,7 +1249,7 @@ function handleSocketConnection(socket) {
         callback({ ok: true, callId: validation.value.callId });
       }
     } catch (error) {
-      console.error(`Relay ${signalEvent} error:`, error);
+      logSafeError(`Relay ${signalEvent} error`, error, { component: "server", operation: signalEvent });
       respondCallError(socket, callback, {
         callId: validation.value.callId,
         code: "INVALID_CALL_STATE",
@@ -1253,7 +1327,7 @@ function handleSocketConnection(socket) {
         callback({ ok: true, callId: validation.value.callId });
       }
     } catch (error) {
-      console.error("Relay call:signal:ice-candidate error:", error);
+      logSafeError("Relay call:signal:ice-candidate error", error, { component: "server", operation: "call:signal:ice-candidate" });
       respondCallError(socket, callback, {
         callId: validation.value.callId,
         code: "INVALID_CALL_STATE",
@@ -1313,7 +1387,7 @@ function handleSocketConnection(socket) {
         callback({ ok: true, idempotent: Boolean(result.idempotent), call: safeCall });
       }
     } catch (error) {
-      console.error("Call hangup error:", error);
+      logSafeError("Call hangup error", error, { component: "server", operation: "call:hangup" });
       respondCallError(socket, callback, {
         callId: validation.value.callId,
         code: "INVALID_CALL_STATE",
@@ -1425,7 +1499,7 @@ app.post("/api/speech/transcribe", authRequired, transcribeRateLimit, async (req
 
     res.json({ text });
   } catch (error) {
-    console.error("Speech transcription error:", error);
+    logSafeError("Speech transcription error", error, { component: "server", operation: "speechTranscribe" });
     res.status(500).json({ error: "Could not transcribe this voice note." });
   }
 });
@@ -1587,7 +1661,7 @@ app.post("/api/auth/register", async (req, res) => {
         error: "This CallBuddy tag is already taken.",
       });
     }
-    console.error("Register error:", error);
+    logSafeError("Register error", error, { component: "server", operation: "register" });
     res.status(500).json({ error: "Could not create your account." });
   }
 });
@@ -1652,7 +1726,7 @@ app.post("/api/auth/login", async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Login error:", error);
+    logSafeError("Login error", error, { component: "server", operation: "login" });
     res.status(500).json({ error: "Could not log you in." });
   }
 });
@@ -1700,7 +1774,7 @@ app.get("/api/auth/me", authRequired, async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Get current user error:", error);
+    logSafeError("Get current user error", error, { component: "server", operation: "authMe" });
     res.status(500).json({ error: "Could not restore your account session." });
   }
 });
@@ -1748,7 +1822,7 @@ app.patch("/api/auth/tag", authRequired, tagUpdateRateLimit, async (req, res) =>
         error: "This CallBuddy tag is already taken.",
       });
     }
-    console.error("Update user tag error:", error);
+    logSafeError("Update user tag error", error, { component: "server", operation: "updateUserTag" });
     res.status(500).json({ error: "Could not update your CallBuddy tag." });
   }
 });
@@ -1795,7 +1869,7 @@ app.get("/api/users/search", authRequired, userSearchRateLimit, async (req, res)
       users,
     });
   } catch (error) {
-    console.error("User discovery search error:", error);
+    logSafeError("User discovery search error", error, { component: "server", operation: "userSearch" });
     res.status(500).json({ error: "Could not search CallBuddy users." });
   }
 });
@@ -1847,7 +1921,7 @@ app.get("/api/calls/history", authRequired, callHistoryRateLimit, async (req, re
       calls,
     });
   } catch (error) {
-    console.error("Call history fetch error:", error);
+    logSafeError("Call history fetch error", error, { component: "server", operation: "callHistory" });
     res.status(500).json({ error: "Could not load call history." });
   }
 });
@@ -1884,7 +1958,7 @@ app.post("/api/devices/register", authRequired, deviceRegisterRateLimit, async (
     if (error?.statusCode === 409) {
       return res.status(409).json({ error: error.message });
     }
-    console.error("Device registration error:", error);
+    logSafeError("Device registration error", error, { component: "server", operation: "registerDevice" });
     res.status(500).json({ error: "Could not register device." });
   }
 });
@@ -1910,7 +1984,7 @@ app.post("/api/sessions", authRequired, async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Create session error:", error);
+    logSafeError("Create session error", error, { component: "server", operation: "createSession" });
     res.status(500).json({ error: "Could not create a new chat." });
   }
 });
@@ -1928,7 +2002,7 @@ app.get("/api/sessions", authRequired, async (req, res) => {
       sessions: sessions.map(getSessionSummary),
     });
   } catch (error) {
-    console.error("Get text sessions error:", error);
+    logSafeError("Get text sessions error", error, { component: "server", operation: "listSessions" });
     res.status(500).json({ error: "Could not load your chat archive." });
   }
 });
@@ -2045,10 +2119,18 @@ app.post("/api/sessions/:sessionId/memory", authRequired, memoryRateLimit, async
       });
     }
 
-    const conversation = session.messages
-      .slice(-30)
-      .map((message) => `${message.role.toUpperCase()}: ${message.content}`)
-      .join("\n");
+    const conversation = truncateUtf16Safe(
+      redactSecrets(
+        stripControlChars(
+          session.messages
+            .slice(-30)
+            .map((message) => `${message.role.toUpperCase()}: ${message.content}`)
+            .join("\n"),
+          { preserveNewlines: true }
+        )
+      ),
+      24_000
+    );
 
     const llmModel = getLlmModel();
     const completion = await groq.chat.completions.create({
@@ -2093,12 +2175,16 @@ Rules:
       };
     }
 
-    const memories = Array.isArray(parsedMemory.memories)
+    const rawMemories = Array.isArray(parsedMemory?.memories)
       ? parsedMemory.memories
-          .map((item) => String(item).trim())
+          .filter((item) => typeof item === "string")
+          .map((item) => item.trim())
           .filter(Boolean)
           .slice(0, 5)
       : [];
+    const memories = sanitizeMemoryItems(rawMemories, {
+      maxItems: 5,
+    }).map((item) => item.content);
 
     if (!memories.length) {
       return res.status(500).json({
@@ -2121,7 +2207,10 @@ Rules:
       session: getSessionSummary(updatedSession),
     });
   } catch (error) {
-    console.error("Memory snapshot error:", error);
+    logSafeError("Memory snapshot error", error, {
+      component: "server",
+      operation: "sessionMemorySnapshot",
+    });
     const formatted = formatLlmError(
       error,
       getLlmModel(),
@@ -2267,7 +2356,7 @@ app.post("/api/voice-rooms", authRequired, voiceRoomCreationRateLimit, async (re
       },
     });
   } catch (error) {
-    console.error("Create voice room error:", error);
+    logSafeError("Create voice room error", error, { component: "server", operation: "createVoiceRoom" });
     res.status(500).json({ error: "Could not create the Voice Room." });
   }
 });
@@ -2343,7 +2432,7 @@ app.get("/api/voice-rooms/:roomId", async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Get voice room error:", error);
+    logSafeError("Get voice room error", error, { component: "server", operation: "getVoiceRoom" });
     res.status(400).json({ error: "Invalid Voice Room link." });
   }
 });
@@ -2473,7 +2562,7 @@ app.post("/api/voice-rooms/:roomId/join", async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Join voice room error:", error);
+    logSafeError("Join voice room error", error, { component: "server", operation: "joinVoiceRoom" });
     res.status(500).json({ error: "Could not join the Voice Room." });
   }
 });
@@ -2519,15 +2608,19 @@ app.post("/api/voice-rooms/:roomId/leave", async (req, res) => {
       const decoded = jwt.verify(token, JWT_SECRET);
       if (
         decoded.participantId === participantId &&
-        (!decoded.roomId || String(decoded.roomId) === String(room._id))
+        decoded.roomId &&
+        String(decoded.roomId) === String(room._id)
       ) {
         isAuthorized = true;
       } else if (
         decoded.userId &&
         participant.userId &&
-        String(decoded.userId) === String(participant.userId)
+        String(decoded.userId) === String(participant.userId) &&
+        (!decoded.roomId || String(decoded.roomId) === String(room._id))
       ) {
         isAuthorized = true;
+      } else if (decoded.participantId === participantId && !decoded.roomId) {
+        return res.status(401).json({ error: "Invalid leave authorization." });
       }
     } catch {
       return res.status(401).json({ error: "Invalid leave authorization." });
@@ -2567,7 +2660,7 @@ app.post("/api/voice-rooms/:roomId/leave", async (req, res) => {
       room: getPublicVoiceRoom(room),
     });
   } catch (error) {
-    console.error("Leave voice room error:", error);
+    logSafeError("Leave voice room error", error, { component: "server", operation: "leaveVoiceRoom" });
     res.status(500).json({ error: "Could not leave the Voice Room." });
   }
 });
@@ -2613,7 +2706,7 @@ app.post("/api/voice-rooms/:roomId/end", authRequired, async (req, res) => {
       room: getPublicVoiceRoom(room),
     });
   } catch (error) {
-    console.error("End voice room error:", error);
+    logSafeError("End voice room error", error, { component: "server", operation: "endVoiceRoom" });
     res.status(500).json({ error: "Could not end the Voice Room." });
   }
 });
@@ -2636,6 +2729,7 @@ function getVoiceRoomParticipant(room, participantId) {
 voiceRoomAudioPipeline = createVoiceRoomAudioPipeline({
   io,
   llmClient: groq,
+  intelligenceEngine: centralIntelligence,
   speechProvider,
   VoiceRoom,
   getPublicVoiceRoom,
@@ -2653,13 +2747,32 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
   try {
     const { participantId, message, roomToken: bodyRoomToken } = req.body || {};
 
-    if (!participantId) {
+    if (typeof participantId !== "string" || !participantId.trim()) {
       return res.status(400).json({
         error: "participantId is required.",
       });
     }
 
-    if (!message || !message.trim()) {
+    if (typeof message !== "string") {
+      return res.status(400).json({
+        error: "Message must be text.",
+      });
+    }
+
+    if (message.length > 16_000) {
+      return res.status(400).json({
+        error: "Message exceeds maximum allowed length.",
+      });
+    }
+
+    const cleanMessage = truncateUtf16Safe(
+      stripBoundaryTags(
+        redactSecrets(stripControlChars(message, { preserveNewlines: true }))
+      ).trim(),
+      3000
+    ).trim();
+
+    if (!cleanMessage) {
       return res.status(400).json({
         error: "Message is required.",
       });
@@ -2702,15 +2815,19 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
       const decoded = jwt.verify(token, JWT_SECRET);
       if (
         decoded.participantId === participantId &&
-        (!decoded.roomId || String(decoded.roomId) === String(room._id))
+        decoded.roomId &&
+        String(decoded.roomId) === String(room._id)
       ) {
         isAuthorized = true;
       } else if (
         decoded.userId &&
         participant.userId &&
-        String(decoded.userId) === String(participant.userId)
+        String(decoded.userId) === String(participant.userId) &&
+        (!decoded.roomId || String(decoded.roomId) === String(room._id))
       ) {
         isAuthorized = true;
+      } else if (decoded.participantId === participantId && !decoded.roomId) {
+        return res.status(401).json({ error: "Invalid message authorization." });
       }
     } catch {
       return res.status(401).json({ error: "Invalid message authorization." });
@@ -2720,8 +2837,6 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
       return res.status(403).json({ error: "Cannot send message as another participant." });
     }
 
-    const cleanMessage = message.trim().slice(0, 3000);
-
     const userLine = {
       participantId: participant.participantId,
       speakerName: participant.name,
@@ -2730,7 +2845,10 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
       createdAt: new Date(),
     };
 
-    room.transcript.push(userLine);
+    const roomSnapshotForAi = {
+      ...room.toObject(),
+      transcript: [...room.transcript, userLine],
+    };
 
     const aiWasCalled = shouldCallBuddyReply(cleanMessage);
 
@@ -2739,8 +2857,11 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
     if (aiWasCalled) {
       const reply = await createVoiceRoomAiReply({
         client: groq,
-        room,
+        intelligenceEngine: centralIntelligence,
+        room: roomSnapshotForAi,
         currentLine: userLine,
+        isPrivateMode: false,
+        participantId: participant.participantId,
       });
 
       assistantLine = {
@@ -2750,14 +2871,29 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
         content: reply,
         createdAt: new Date(),
       };
-
-      room.transcript.push(assistantLine);
     }
 
-    await room.save();
+    const linesToAppend = assistantLine ? [userLine, assistantLine] : [userLine];
+    const updatedRoom = await VoiceRoom.findOneAndUpdate(
+      { _id: room._id, status: "active" },
+      {
+        $push: {
+          transcript: linesToAppend.length === 1 ? linesToAppend[0] : { $each: linesToAppend },
+        },
+      },
+      { returnDocument: "after", runValidators: true }
+    );
 
-    io.to(`voice-room:${room._id}`).emit("voice-room:updated", {
-      room: getPublicVoiceRoom(room),
+    if (!updatedRoom) {
+      return res.status(410).json({
+        error: "This Voice Room has ended.",
+      });
+    }
+
+    const publicRoom = getPublicVoiceRoom(updatedRoom);
+
+    io.to(`voice-room:${updatedRoom._id}`).emit("voice-room:updated", {
+      room: publicRoom,
       event: assistantLine ? "ai-replied" : "message-sent",
     });
 
@@ -2765,10 +2901,14 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
       userMessage: userLine,
       assistantMessage: assistantLine,
       aiWasCalled,
-      room: getPublicVoiceRoom(room),
+      room: publicRoom,
     });
   } catch (error) {
-    console.error("Voice Room message error:", error);
+    logSafeError("Voice Room message error", error, {
+      component: "server",
+      operation: "voiceRoomMessage",
+      roomId: String(req.params?.roomId || ""),
+    });
     const formatted = formatLlmError(
       error,
       getLlmModel(),
@@ -2827,7 +2967,7 @@ app.post("/api/chat", authRequired, chatRateLimit, async (req, res) => {
 
     return res.status(result.status).json(result.body);
   } catch (error) {
-    console.error("Chat endpoint error:", error?.message || "Unexpected error");
+    logSafeError("Chat endpoint error", error, { component: "server", operation: "chat" });
     if (!res.writableEnded && !res.destroyed) {
       return res.status(500).json({
         error: "Something went wrong while talking to CallBuddy AI.",
@@ -2848,78 +2988,220 @@ const callPreviewRateLimit = createOperationRateLimit({
   message: "Call preview generation limit reached. Please slow down.",
 });
 
-app.post("/api/call-preview", authRequired, callPreviewRateLimit, async (req, res) => {
+function sanitizeCallPreviewInputField(value, { fallback = "", maxChars = 120 } = {}) {
+  const cleaned = truncateUtf16Safe(
+    stripBoundaryTags(
+      redactSecrets(
+        stripControlChars(truncateUtf16Safe(String(value || ""), maxChars * 4), {
+          preserveNewlines: false,
+        })
+      )
+    ).trim(),
+    maxChars
+  ).trim();
+  return cleaned || fallback;
+}
+
+function sanitizeCallPreviewOutput(rawReply = "") {
+  const candidate = String(rawReply || "")
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  let parsed = null;
   try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    const firstBrace = candidate.indexOf("{");
+    const lastBrace = candidate.lastIndexOf("}");
+    if (firstBrace < 0 || lastBrace <= firstBrace) {
+      return null;
+    }
+    try {
+      parsed = JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+    } catch {
+      return null;
+    }
+  }
+
+  if (!isPlainObjectStrict(parsed) || hasUnsafeKeysRecursive(parsed)) {
+    return null;
+  }
+
+  const scrubPreviewField = (value, maxChars) => {
+    if (typeof value !== "string") return "";
+    const tagStripped = stripControlChars(truncateUtf16Safe(value, maxChars * 4), {
+      preserveNewlines: false,
+    })
+      .replace(/<[^>]*>/g, " ")
+      .replace(/[<>]/g, " ");
+    const stripped = redactSecrets(tagStripped)
+      .replace(/\s+/g, " ")
+      .trim();
+    return truncateUtf16Safe(stripped, maxChars).trim();
+  };
+
+  const title = scrubPreviewField(parsed.title, 120);
+  const estimatedDuration =
+    scrubPreviewField(parsed.estimatedDuration, 40) || "30 seconds";
+
+  if (
+    !title ||
+    !Array.isArray(parsed.steps) ||
+    parsed.steps.length === 0 ||
+    parsed.steps.length > 6
+  ) {
+    return null;
+  }
+
+  const steps = [];
+  for (const rawStep of parsed.steps) {
+    if (!isPlainObjectStrict(rawStep) || hasUnsafeKeysRecursive(rawStep)) {
+      return null;
+    }
+    const label = scrubPreviewField(rawStep.label, 40);
+    const text = scrubPreviewField(rawStep.text, 500);
+    if (!label || !text) {
+      return null;
+    }
+    steps.push({ label, text });
+  }
+
+  return {
+    title,
+    estimatedDuration,
+    steps,
+  };
+}
+
+app.post("/api/call-preview", authRequired, callPreviewRateLimit, async (req, res) => {
+  const abortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on("close", onClose);
+
+  try {
+    if (!isPlainObjectStrict(req.body)) {
+      return res.status(400).json({ error: "Invalid call preview payload." });
+    }
+
     const { recipientName, purpose, duration, script } = req.body;
 
-    if (!recipientName || !recipientName.trim()) {
+    if (typeof recipientName !== "string") {
+      return res.status(400).json({ error: "Recipient name must be a string." });
+    }
+    const trimmedRecipient = recipientName.trim();
+    if (!trimmedRecipient || trimmedRecipient.length > 120) {
       return res.status(400).json({
-        error: "Recipient name is required.",
+        error: "Recipient name is required and must be 120 characters or fewer.",
       });
     }
 
-    const llmModel = getLlmModel();
-    const completion = await groq.chat.completions.create({
-      model: llmModel,
-      messages: [
-        {
-          role: "system",
-          content: `
-You are CallBuddy AI, a consent-based college project voice agent.
-Create a short natural demo call script.
+    const optionalFields = [
+      ["purpose", purpose, 500],
+      ["duration", duration, 60],
+      ["script", script, 1200],
+    ];
+    for (const [fieldName, fieldVal, maxLen] of optionalFields) {
+      if (fieldVal !== undefined && fieldVal !== null) {
+        if (typeof fieldVal !== "string") {
+          return res.status(400).json({
+            error: `${fieldName} must be a string.`,
+          });
+        }
+        if (fieldVal.length > maxLen) {
+          return res.status(400).json({
+            error: `${fieldName} exceeds maximum allowed length.`,
+          });
+        }
+      }
+    }
 
-Return ONLY valid JSON:
-{
-  "title": "short title",
-  "estimatedDuration": "30 seconds",
-  "steps": [
-    {"label":"01 / OPENING","text":"..."},
-    {"label":"02 / PURPOSE","text":"..."},
-    {"label":"03 / RESPONSE","text":"..."},
-    {"label":"04 / CLOSING","text":"..."}
-  ]
-}
-          `,
-        },
-        {
-          role: "user",
-          content: `
-Recipient name: ${recipientName}
-Call purpose: ${purpose || "Project demonstration"}
-Target duration: ${duration || "30 seconds"}
-Opening script: ${script || "No custom opening script provided."}
-          `,
-        },
-      ],
-      temperature: 0.6,
-      max_tokens: 350,
+    const safeRecipient = sanitizeCallPreviewInputField(trimmedRecipient, { maxChars: 120 });
+    if (!safeRecipient) {
+      return res.status(400).json({ error: "Recipient name is required." });
+    }
+    const safePurpose = sanitizeCallPreviewInputField(purpose, {
+      fallback: "Call reminder or update",
+      maxChars: 500,
+    });
+    const safeDuration = sanitizeCallPreviewInputField(duration, {
+      fallback: "30 seconds",
+      maxChars: 60,
+    });
+    const safeScript = sanitizeCallPreviewInputField(script, {
+      fallback: "No custom opening script provided.",
+      maxChars: 1200,
     });
 
-    const rawReply = completion.choices[0]?.message?.content || "";
+    const previewInput = [
+      `Recipient name: ${safeRecipient}`,
+      `Call purpose: ${safePurpose}`,
+      `Target duration: ${safeDuration}`,
+      `Opening script: ${safeScript}`,
+    ].join("\n");
 
-    let preview;
+    const aiResult = await centralIntelligence.generateTurn({
+      requestId: crypto.randomUUID(),
+      channel: "call_preview",
+      conversationId: `preview:${String(req.userId)}`,
+      auth: {
+        actorUserId: req.userId,
+        isGuest: false,
+        allowMemoryRead: false,
+      },
+      input: {
+        text: previewInput,
+      },
+      signal: abortController.signal,
+    });
 
-    try {
-      preview = JSON.parse(
-        rawReply.replace(/```json/gi, "").replace(/```/g, "").trim()
+    if (res.writableEnded || res.destroyed) {
+      return;
+    }
+
+    if (!aiResult.ok) {
+      logSafeError(
+        "Call preview generation failed",
+        Object.assign(new Error(aiResult.error?.message || "Call preview generation failed"), {
+          status: aiResult.error?.httpStatus,
+          code: aiResult.error?.code,
+        }),
+        { component: "server", operation: "callPreview" }
       );
-    } catch {
+      return res.status(aiResult.error?.httpStatus || 500).json({
+        error: aiResult.error?.message || "Could not generate the call preview.",
+      });
+    }
+
+    const preview = sanitizeCallPreviewOutput(aiResult.text);
+    if (!preview) {
       return res.status(500).json({
         error: "CallBuddy could not format the call preview.",
       });
     }
 
-    res.json({ preview });
+    return res.json({ preview });
   } catch (error) {
-    console.error("Call preview error:", error);
+    logSafeError("Call preview error", error, {
+      component: "server",
+      operation: "callPreview",
+    });
     const formatted = formatLlmError(
       error,
       getLlmModel(),
       "Could not generate the call preview."
     );
-    res.status(formatted.status).json({
-      error: formatted.error,
-    });
+    if (!res.writableEnded && !res.destroyed) {
+      res.status(formatted.status).json({
+        error: formatted.error,
+      });
+    }
+  } finally {
+    res.off("close", onClose);
   }
 });
 
@@ -2985,7 +3267,7 @@ app.get("/api/voice-archive", authRequired, async (req, res) => {
 
     res.json({ archive });
   } catch (error) {
-    console.error("Load voice archive error:", error);
+    logSafeError("Load voice archive error", error, { component: "server", operation: "voiceArchive" });
     res.status(500).json({
       error: "Could not load the Voice Archive.",
     });
@@ -3016,6 +3298,29 @@ app.get("/api/voice-archive/:roomId", authRequired, async (req, res) => {
       error: "Invalid Voice Archive item.",
     });
   }
+});
+
+app.use((err, req, res, next) => {
+  if (!err) {
+    return next();
+  }
+  if (res.headersSent) {
+    return next(err);
+  }
+  if (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413) {
+    return res.status(413).json({ error: "Request body is too large." });
+  }
+  if (
+    err.type === "entity.parse.failed" ||
+    (err instanceof SyntaxError && (err.status === 400 || err.statusCode === 400) && "body" in err)
+  ) {
+    return res.status(400).json({ error: "Malformed JSON request body." });
+  }
+  logSafeError("Unhandled express error", err, {
+    component: "server",
+    operation: "expressErrorMiddleware",
+  });
+  return res.status(500).json({ error: "Internal server error." });
 });
 
 if (require.main === module) {
@@ -3052,7 +3357,7 @@ if (require.main === module) {
       await aiCallWorker.stop();
       await aiMediaExecutor.shutdown();
     } catch (err) {
-      console.error("Error stopping AI call worker:", err?.message || err);
+      logSafeError("Error stopping AI call worker", err, { component: "server", operation: "shutdownGracefully" });
     }
     try {
       io.close();
@@ -3061,7 +3366,7 @@ if (require.main === module) {
         await mongoose.disconnect();
       }
     } catch (err) {
-      console.error("Error during server shutdown:", err?.message || err);
+      logSafeError("Error during server shutdown", err, { component: "server", operation: "shutdownGracefully" });
     }
     clearTimeout(forceExitTimer);
     process.exit(0);
@@ -3092,7 +3397,10 @@ if (require.main === module) {
       });
     })
     .catch((err) => {
-      console.dir(err, { depth: null });
+      logSafeError("MongoDB startup error", err, {
+        component: "server",
+        operation: "startup",
+      });
       process.exit(1);
     });
 }

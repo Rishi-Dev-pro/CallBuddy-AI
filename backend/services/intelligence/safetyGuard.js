@@ -3,28 +3,43 @@ const CONTROL_CHARS_EXCEPT_NEWLINES_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u
 const INVISIBLE_FORMAT_CHARS_REGEX = /[\u00AD\u034F\u061C\u200B\u200E\u200F\u2060-\u2064\u206A-\u206F\uFEFF]/g;
 
 const BOUNDARY_TAG_REGEX =
-  /<\/?\s*(system_instructions|caller_instructions|voice_room_context|recent_memory|session_memory|user_memory|conversation_history|current_user_input|current_speech|system_event|system_note|user_speech|call_context|user_preferences|communication_preferences|system_message|developer_message|user_message|tool_response|override|policy|persona|personality|system_prompt|developer_instructions|instructions|tool_call|tool_result|assistant|system|developer)(?:[\s/][^>]*)?>/gi;
+  /<\/?\s*(system_instructions|caller_instructions|voice_room_context|recent_memory|session_memory|user_memory|conversation_history|current_user_input|current_speech|system_event|system_note|user_speech|call_context|call_preview_request|call_preview_context|user_preferences|communication_preferences|system_message|developer_message|user_message|tool_response|override|policy|persona|personality|system_prompt|developer_instructions|instructions|tool_call|tool_result|assistant|system|developer)(?:[\s/][^>]*)?>/gi;
 
 const IMPERSONATION_WORDS_REGEX = /(?:^|\s)(?:callbuddy(?:\s*ai)?|system|admin|developer|assistant)(?:\s|$)/i;
+
+function truncateUtf16Safe(rawText = "", maxUnits = 3000) {
+  const str = String(rawText || "");
+  if (maxUnits <= 0) return "";
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  const code = str.charCodeAt(end - 1);
+  // Avoid splitting a UTF-16 surrogate pair across truncation boundary
+  if (code >= 0xd800 && code <= 0xdbff && end > 0) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
 
 function redactSecrets(text = "") {
   return String(text || "")
     .replace(
-      /(gsk_[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9_-]{8,}|rk_(?:live|test)_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{16,})\b/gi,
+      /(gsk_[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9_-]{8,}|rk_(?:live|test)_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|gh[pours]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{16,})\b/gi,
       "[REDACTED_KEY]"
     )
     .replace(/(?<![A-Za-z0-9])sk-(?:live_|test_)?[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED_KEY]")
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/%=-]{8,}/gi, "$1 [REDACTED]")
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_TOKEN]")
     .replace(/\b(mongodb)(?:\+srv)?:\/\/\S+/gi, "$1://[REDACTED]")
     .replace(/\b(postgres(?:ql)?|mysql|rediss?|amqp):\/\/\S+/gi, "$1://[REDACTED]")
     .replace(/\b(https?):\/\/[^/\s:@]+:[^/\s@]+@\S+/gi, "$1://[REDACTED]")
+    .replace(/([?&](?:token|api_key|apikey|secret|sig|signature|x-amz-signature|access_token|auth_token|password)=)[^&\s"'<>]+/gi, "$1[REDACTED]")
+    .replace(/\b(Cookie|Set-Cookie)\s*:\s*[^\r\n]{4,}/gi, "$1: [REDACTED]")
     .replace(
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+      /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)(?:(?!(?:-----BEGIN |-----END ))[\s\S])*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
       "[REDACTED_PRIVATE_KEY]"
     )
     .replace(
-      /\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|DATABASE_URL|REDIS_URL|MONGO(?:DB)?_URI|JWT_SECRET|TURN_SECRET|PASSWORD)\s*[:=]\s*(?:"[^"\n]{4,}"|'[^'\n]{4,}'|[^\s"']{6,})/gi,
+      /(?<![A-Za-z0-9_-])["']?[A-Z0-9_-]*(?:API[-_]?KEY|SECRET[-_]?KEY|AUTH[-_]?TOKEN|ACCESS[-_]?TOKEN|REFRESH[-_]?TOKEN|CLIENT[-_]?SECRET|DATABASE[-_]?URL|REDIS[-_]?URL|MONGO(?:DB)?[-_]?URI|JWT[-_]?SECRET|TURN[-_]?SECRET|SESSION[-_]?SECRET|PRIVATE[-_]?KEY|PASSPHRASE|ACCESS[-_]?KEY|SECRET[-_]?ACCESS[-_]?KEY|PASSWORD|AUTHORIZATION|SET[-_]?COOKIE|COOKIE)["']?\s*[:=]\s*(?:"[^"\n]{4,}"|'[^'\n]{4,}'|[^\s"',}]{6,})/gi,
       "[REDACTED_SECRET_ASSIGNMENT]"
     );
 }
@@ -51,11 +66,9 @@ function stripBoundaryTags(text = "") {
     .replace(/<[^>]*>/g, (tag) => tag.replace(/[\u200C\u200D]/g, ""));
   let converged = false;
   for (let pass = 0; pass < 24; pass += 1) {
-    const next = stripped.replace(BOUNDARY_TAG_REGEX, (_match, _tag, offset, fullStr) => {
-      const lastOpen = fullStr.lastIndexOf("<", offset - 1);
-      const lastClose = fullStr.lastIndexOf(">", offset - 1);
-      return lastOpen > lastClose ? "" : " ";
-    });
+    const next = stripped.replace(BOUNDARY_TAG_REGEX, (_match, _tag, offset) =>
+      offset > 0 && stripped.charCodeAt(offset - 1) === 60 ? "" : " "
+    );
     if (next === stripped) {
       converged = true;
       break;
@@ -84,13 +97,15 @@ function escapeXmlAttribute(text = "") {
 }
 
 function sanitizeUserInput(rawText = "", { maxChars = 8000 } = {}) {
-  // Strip invisible/control characters BEFORE secret redaction and BEFORE truncation
-  const cleanControls = stripControlChars(String(rawText || ""), { preserveNewlines: true })
+  // Clamp raw multi-megabyte inputs defensively, strip controls, redact secrets, then UTF-16-safe truncate
+  const scanLimit = Math.max(maxChars * 4, 32_000);
+  const rawBounded = truncateUtf16Safe(String(rawText || ""), scanLimit);
+  const cleanControls = stripControlChars(rawBounded, { preserveNewlines: true })
     .replace(/\r\n|\r/g, "\n");
   const redactedFirst = redactSecrets(cleanControls);
-  const preBounded = redactedFirst.slice(0, maxChars * 2).trim();
+  const preBounded = truncateUtf16Safe(redactedFirst, maxChars * 2).trim();
   if (!preBounded) return "";
-  return preBounded.length > maxChars ? preBounded.slice(0, maxChars).trim() : preBounded;
+  return preBounded.length > maxChars ? truncateUtf16Safe(preBounded, maxChars).trim() : preBounded;
 }
 
 function sanitizeMemoryItems(items = [], { maxItems = 5, maxItemChars = 240 } = {}) {
@@ -99,12 +114,14 @@ function sanitizeMemoryItems(items = [], { maxItems = 5, maxItemChars = 240 } = 
   for (const item of items) {
     const raw = typeof item === "string" ? item : item?.content;
     if (typeof raw !== "string") continue;
-    const redactedFirst = redactSecrets(stripControlChars(raw, { preserveNewlines: false }));
-    const preBounded = redactedFirst.slice(0, maxItemChars * 4);
-    const clean = stripBoundaryTags(preBounded)
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, maxItemChars);
+    const redactedFirst = redactSecrets(
+      truncateUtf16Safe(stripControlChars(raw, { preserveNewlines: false }), maxItemChars * 8)
+    );
+    const preBounded = truncateUtf16Safe(redactedFirst, maxItemChars * 4);
+    const clean = truncateUtf16Safe(
+      stripBoundaryTags(preBounded).replace(/\s+/g, " ").trim(),
+      maxItemChars
+    ).trim();
     if (clean) {
       const rawId = typeof item === "object" && item?.id ? String(item.id) : "";
       const safeId =
@@ -132,39 +149,44 @@ function normalizeSpeakerName(
     maxChars = 64,
   } = {}
 ) {
+  const preClamped = truncateUtf16Safe(String(rawName || ""), 512);
   const clean = stripBoundaryTags(
-    redactSecrets(stripControlChars(String(rawName || ""), { preserveNewlines: false }))
+    redactSecrets(stripControlChars(preClamped, { preserveNewlines: false }))
   )
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
+    .trim();
+  const boundedClean = truncateUtf16Safe(clean, maxChars).trim();
 
-  if (!clean) return fallback;
+  if (!boundedClean) return fallback;
   if (blockImpersonation) {
-    const collapsed = clean
+    const collapsed = boundedClean
       .replace(/[\u200C\u200D._\-:/[\]()]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();
     if (IMPERSONATION_WORDS_REGEX.test(collapsed) || /^call\s*buddy/i.test(collapsed)) {
-      return plainFallbackOnImpersonation ? fallback : `${fallback} (${clean})`.slice(0, maxChars);
+      return plainFallbackOnImpersonation
+        ? fallback
+        : truncateUtf16Safe(`${fallback} (${boundedClean})`, maxChars);
     }
   }
-  return clean;
+  return boundedClean;
 }
 
 function sanitizeOutputText(rawText = "", { stripMarkdown = false, maxChars = 0 } = {}) {
-  let clean = redactSecrets(stripControlChars(String(rawText || ""), { preserveNewlines: true }));
+  const preClamped = truncateUtf16Safe(String(rawText || ""), 32_000);
+  let clean = redactSecrets(stripControlChars(preClamped, { preserveNewlines: true }));
   if (stripMarkdown) {
     clean = clean.replace(/[*_`#>~]/g, "").replace(/\s+/g, " ");
   }
   clean = clean.trim();
   if (maxChars > 0 && clean.length > maxChars) {
-    clean = clean.slice(0, maxChars).trim();
+    clean = truncateUtf16Safe(clean, maxChars).trim();
   }
   return clean;
 }
 
 module.exports = {
+  truncateUtf16Safe,
   redactSecrets,
   stripControlChars,
   stripBoundaryTags,

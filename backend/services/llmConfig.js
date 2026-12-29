@@ -1,4 +1,8 @@
-const { redactSecrets, stripControlChars } = require("./intelligence/safetyGuard");
+const {
+  redactSecrets,
+  stripControlChars,
+  truncateUtf16Safe,
+} = require("./intelligence/safetyGuard");
 
 const DEFAULT_LLM_MODEL = "qwen/qwen3.8-27b";
 
@@ -12,11 +16,14 @@ function formatLlmError(
   model = getLlmModel(),
   fallbackMessage = "Something went wrong while talking to CallBuddy AI."
 ) {
-  const safeModel = stripControlChars(redactSecrets(String(model || "")), {
-    preserveNewlines: false,
-  })
-    .trim()
-    .slice(0, 120);
+  const safeModel = truncateUtf16Safe(
+    redactSecrets(
+      stripControlChars(truncateUtf16Safe(String(model || ""), 512), {
+        preserveNewlines: false,
+      })
+    ).trim(),
+    120
+  ).trim();
   const status = error?.status || error?.statusCode;
   const code = error?.code || error?.error?.code;
   const rawMessage = String(error?.error?.message || error?.message || "");

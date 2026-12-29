@@ -65,6 +65,126 @@ test("normalizeIntelligenceRequest validates channel, conversationId, auth, and 
   assert.equal(realBsonConvId.valid, true);
   assert.equal(realBsonConvId.value.conversationId, realObjectIdConv.toString());
 
+  // C4: Shared-reference DAGs accepted within depth 6, deep diamond >6 rejected, cycles/getters/symbol/array traps rejected
+  const sharedLeaf = { value: "safe", tag: "v1" };
+  const diamondMeta = { first: sharedLeaf, second: sharedLeaf, list: [sharedLeaf, sharedLeaf] };
+  assert.equal(
+    normalizeIntelligenceRequest({
+      channel: "chat",
+      conversationId: "conv_1",
+      auth: { actorUserId: new mongoose.Types.ObjectId().toString() },
+      input: { text: "Hello" },
+      channelMetadata: diamondMeta,
+    }).valid,
+    true
+  );
+
+  // Subtree height 2 (3 nested objects: subH2 -> nested -> deeper) visited at depth 1 AND reused at depth 5 (5 + 2 = 7 > maxDepth 6) -> rejected!
+  const subH2 = { nested: { deeper: { leaf: "ok" } } };
+  assert.equal(
+    normalizeIntelligenceRequest({
+      channel: "chat",
+      conversationId: "conv_1",
+      auth: { actorUserId: new mongoose.Types.ObjectId().toString() },
+      input: { text: "Hello" },
+      channelMetadata: {
+        shallowUse: subH2,
+        a: { b: { c: { d: { deepUse: subH2 } } } },
+      },
+    }).valid,
+    false
+  );
+  // Shared primitive-leaf object at exact depth 6 (depth 6 + height 0 = 6) matches non-DAG behavior cleanly
+  const sharedLeafDepth6 = { leaf: "ok" };
+  assert.equal(
+    normalizeIntelligenceRequest({
+      channel: "chat",
+      conversationId: "conv_1",
+      auth: { actorUserId: new mongoose.Types.ObjectId().toString() },
+      input: { text: "Hello" },
+      channelMetadata: {
+        shallowUse: sharedLeafDepth6,
+        a: { b: { c: { d: { e: { deepUse: sharedLeafDepth6 } } } } },
+      },
+    }).valid,
+    true
+  );
+
+  // Direct and indirect circular references rejected
+  const directCycle = { ok: 1 };
+  directCycle.self = directCycle;
+  assert.equal(
+    normalizeIntelligenceRequest({
+      channel: "chat",
+      conversationId: "conv_1",
+      auth: { actorUserId: new mongoose.Types.ObjectId().toString() },
+      input: { text: "Hello" },
+      channelMetadata: directCycle,
+    }).valid,
+    false
+  );
+  const indirectA = {};
+  const indirectB = { a: indirectA };
+  indirectA.b = indirectB;
+  assert.equal(
+    normalizeIntelligenceRequest({
+      channel: "chat",
+      conversationId: "conv_1",
+      auth: { actorUserId: new mongoose.Types.ObjectId().toString() },
+      input: { text: "Hello" },
+      channelMetadata: indirectA,
+    }).valid,
+    false
+  );
+
+  // Getter trap (must reject without executing side effect), Symbol key on array, non-index array property
+  let getterInvoked = false;
+  const getterObj = {};
+  Object.defineProperty(getterObj, "trap", {
+    enumerable: true,
+    get() {
+      getterInvoked = true;
+      return "oops";
+    },
+  });
+  assert.equal(
+    normalizeIntelligenceRequest({
+      channel: "chat",
+      conversationId: "conv_1",
+      auth: { actorUserId: new mongoose.Types.ObjectId().toString() },
+      input: { text: "Hello" },
+      channelMetadata: getterObj,
+    }).valid,
+    false
+  );
+  assert.equal(getterInvoked, false);
+
+  const trickyArr = ["safe"];
+  trickyArr.$ne = 1;
+  assert.equal(
+    normalizeIntelligenceRequest({
+      channel: "chat",
+      conversationId: "conv_1",
+      auth: { actorUserId: new mongoose.Types.ObjectId().toString() },
+      input: { text: "Hello" },
+      channelMetadata: { items: trickyArr },
+    }).valid,
+    false
+  );
+
+  const symArr = ["safe"];
+  symArr[Symbol("meta")] = { $where: "evil" };
+  assert.equal(
+    normalizeIntelligenceRequest({
+      channel: "chat",
+      conversationId: "conv_1",
+      auth: { actorUserId: new mongoose.Types.ObjectId().toString() },
+      input: { text: "Hello" },
+      channelMetadata: { items: symArr },
+    }).valid,
+    false
+  );
+
   const privateModeReq = normalizeIntelligenceRequest({
     channel: "chat",
     conversationId: "conv_1",
@@ -101,6 +221,7 @@ test("PromptAssembler & SafetyGuard enforce 6-layer precedence, XML/attribute es
 
   const memories = resolveAuthorizedMemories({
     auth: { actorUserId: String(ownerId), isGuest: false, allowMemoryRead: true },
+    channel: "chat",
     conversationId: String(sessionId),
     sessionDoc: {
       _id: sessionId,
@@ -163,6 +284,7 @@ test("MemoryManager isolates Session.memorySnapshot strictly to matching owner a
   assert.deepEqual(
     resolveAuthorizedMemories({
       auth: { actorUserId: String(bobId), isGuest: false, allowMemoryRead: true },
+      channel: "chat",
       conversationId: String(sessionA),
       sessionDoc: sessionDocA,
     }),
@@ -173,6 +295,7 @@ test("MemoryManager isolates Session.memorySnapshot strictly to matching owner a
   assert.deepEqual(
     resolveAuthorizedMemories({
       auth: { actorUserId: String(aliceId), isGuest: false, allowMemoryRead: true },
+      channel: "chat",
       conversationId: String(sessionB),
       sessionDoc: sessionDocA,
     }),
@@ -183,6 +306,7 @@ test("MemoryManager isolates Session.memorySnapshot strictly to matching owner a
   assert.deepEqual(
     resolveAuthorizedMemories({
       auth: { actorUserId: String(aliceId), isGuest: true, allowMemoryRead: true },
+      channel: "chat",
       conversationId: String(sessionA),
       sessionDoc: sessionDocA,
     }),
@@ -193,6 +317,7 @@ test("MemoryManager isolates Session.memorySnapshot strictly to matching owner a
   assert.deepEqual(
     resolveAuthorizedMemories({
       auth: { actorUserId: String(aliceId), isGuest: false, isPrivateMode: true, allowMemoryRead: true },
+      channel: "chat",
       conversationId: String(sessionA),
       sessionDoc: sessionDocA,
     }),
@@ -203,15 +328,30 @@ test("MemoryManager isolates Session.memorySnapshot strictly to matching owner a
   assert.deepEqual(
     resolveAuthorizedMemories({
       auth: { actorUserId: String(aliceId), isGuest: false, allowMemoryRead: true },
+      channel: "chat",
       conversationId: String(sessionA),
       sessionDoc: null,
     }),
     []
   );
 
-  // Authorized owner + matching conversationId receives sanitized memory
+  // C5: Omitted / undefined / null / non-chat channel values MUST return [] (fail-closed)
+  for (const invalidChannel of [undefined, null, "", "voice_room", "scheduled_ai_call", "call_preview", "unknown"]) {
+    assert.deepEqual(
+      resolveAuthorizedMemories({
+        auth: { actorUserId: String(aliceId), isGuest: false, allowMemoryRead: true },
+        channel: invalidChannel,
+        conversationId: String(sessionA),
+        sessionDoc: sessionDocA,
+      }),
+      []
+    );
+  }
+
+  // Authorized owner + matching conversationId + explicit channel: "chat" receives sanitized memory
   const ok = resolveAuthorizedMemories({
     auth: { actorUserId: String(aliceId), isGuest: false, allowMemoryRead: true },
+    channel: "chat",
     conversationId: String(sessionA),
     sessionDoc: sessionDocA,
   });
@@ -373,4 +513,75 @@ test("CentralIntelligence handles completions, output redaction, AbortSignal, ti
   assert.equal(errRes.error.httpStatus, 502);
   assert.ok(!errRes.error.message.includes("gsk_leaked_secret_value_abc"));
   assert.equal(redactSecrets("Bearer my_secret_jwt_123456"), "Bearer [REDACTED]");
+});
+
+test("Security regression: redactSecrets covers hyphenated headers, JSON cookies, query tokens, and stays linear-time", () => {
+  const { sanitizeMemoryItems, truncateUtf16Safe } = require("../services/intelligence/safetyGuard");
+  assert.ok(redactSecrets('{"cookie":"session=secret_cookie_1234"}').includes("[REDACTED_SECRET_ASSIGNMENT]"));
+  const redactedHeader = redactSecrets("X-API-KEY: gsk_header_key_value_999");
+  assert.ok(!redactedHeader.includes("gsk_header_key_value_999"));
+  assert.ok(redactedHeader.includes("[REDACTED"));
+  assert.ok(redactSecrets("X-API-KEY: plain_secret_header_value_999").includes("[REDACTED_SECRET_ASSIGNMENT]"));
+  assert.ok(redactSecrets('{"x-auth-token":"tok_super_secret_123"}').includes("[REDACTED_SECRET_ASSIGNMENT]"));
+  const redactedQuery = redactSecrets("https://example.com/cb?access_token=abc_secret_tok");
+  assert.ok(!redactedQuery.includes("abc_secret_tok"));
+  assert.ok(redactedQuery.includes("[REDACTED"));
+  assert.equal(redactSecrets("Prefix gh _123456789012345678901"), "Prefix gh _123456789012345678901");
+
+  const longAlpha = "A".repeat(32_000);
+  const t0 = performance.now();
+  const redactedLong = redactSecrets(longAlpha);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(redactedLong.length, 32_000);
+  assert.ok(elapsedMs < 250, `Expected linear redaction time (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+
+  const emojiStr = `${"x".repeat(239)}😀tail`;
+  const memItems = sanitizeMemoryItems([emojiStr], { maxItemChars: 240 });
+  assert.equal(memItems.length, 1);
+  assert.equal(memItems[0].content.length, 239);
+  const tailCode = memItems[0].content.charCodeAt(memItems[0].content.length - 1);
+  assert.equal(tailCode >= 0xd800 && tailCode <= 0xdbff, false);
+  assert.equal(truncateUtf16Safe(emojiStr, 240).length, 239);
+});
+
+test("Voice Room & Call Preview channels never inherit Session.memorySnapshot even if sessionDoc is supplied", async () => {
+  let capturedMessages = null;
+  const engine = createCentralIntelligence({
+    groqClient: {
+      chat: {
+        completions: {
+          async create(params) {
+            capturedMessages = params.messages;
+            return { choices: [{ message: { content: '{"title":"Ok","estimatedDuration":"30s","steps":[{"label":"01","text":"Hi"}]}' } }] };
+          },
+        },
+      },
+    },
+  });
+  const ownerId = new mongoose.Types.ObjectId();
+  const sessionDoc = {
+    _id: new mongoose.Types.ObjectId(),
+    owner: ownerId,
+    memorySnapshot: ["SECRET_CHAT_FACT_DO_NOT_LEAK"],
+  };
+
+  await engine.generateTurn({
+    requestId: "vr_iso_mem",
+    channel: "voice_room",
+    conversationId: String(sessionDoc._id),
+    auth: { actorUserId: ownerId, isGuest: false, allowMemoryRead: true },
+    sessionDoc,
+    input: { text: "Hello room", speakerName: "Alex" },
+  });
+  assert.ok(!JSON.stringify(capturedMessages).includes("SECRET_CHAT_FACT_DO_NOT_LEAK"));
+
+  await engine.generateTurn({
+    requestId: "cp_iso_mem",
+    channel: "call_preview",
+    conversationId: String(sessionDoc._id),
+    auth: { actorUserId: ownerId, isGuest: false, allowMemoryRead: true },
+    sessionDoc,
+    input: { text: "Preview script" },
+  });
+  assert.ok(!JSON.stringify(capturedMessages).includes("SECRET_CHAT_FACT_DO_NOT_LEAK"));
 });

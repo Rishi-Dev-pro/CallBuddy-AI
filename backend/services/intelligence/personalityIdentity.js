@@ -52,6 +52,14 @@ const CHANNEL_DELIVERY_PROFILES = Object.freeze({
       "When the call goal is complete or the recipient asks to wrap up or decline, set \"shouldEndCall\": true and give a brief polite goodbye.",
     ],
   }),
+  call_preview: Object.freeze({
+    untrustedTags: "<call_preview_request>",
+    framingRules: [
+      "Create a short, consent-based call script preview based only on <call_preview_request>.",
+      "Always present the assistant honestly as CallBuddy AI rather than impersonating a human caller.",
+      "Keep all preview text warm, clear, natural, and safe; return ONLY valid JSON matching: {\"title\":\"short title\",\"estimatedDuration\":\"30 seconds\",\"steps\":[{\"label\":\"01 / OPENING\",\"text\":\"...\"},{\"label\":\"02 / PURPOSE\",\"text\":\"...\"},{\"label\":\"03 / RESPONSE\",\"text\":\"...\"},{\"label\":\"04 / CLOSING\",\"text\":\"...\"}]}.",
+    ],
+  }),
 });
 
 const COMMUNICATION_PREFERENCE_DEFS = Object.freeze({
@@ -77,7 +85,11 @@ function normalizeCommunicationPreferences(rawPrefs = {}, { channel = "chat" } =
         : "english";
 
   let addressUserAs = "";
-  if (channel === "chat" && typeof safeInput.addressUserAs === "string") {
+  if (
+    channel === "chat" &&
+    typeof safeInput.addressUserAs === "string" &&
+    safeInput.addressUserAs.length <= 128
+  ) {
     const cleanName = stripControlChars(redactSecrets(safeInput.addressUserAs), { preserveNewlines: false })
       .replace(/\s+/g, " ")
       .trim();

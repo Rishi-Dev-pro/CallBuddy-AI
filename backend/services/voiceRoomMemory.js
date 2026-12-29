@@ -1,4 +1,10 @@
-const { normalizeSpeakerName, redactSecrets, stripBoundaryTags, stripControlChars } = require("./intelligence/safetyGuard");
+const {
+  normalizeSpeakerName,
+  redactSecrets,
+  stripBoundaryTags,
+  stripControlChars,
+  truncateUtf16Safe,
+} = require("./intelligence/safetyGuard");
 
 const DEFAULT_VOICE_ROOM_MEMORY_CHARS = 4000;
 
@@ -36,7 +42,9 @@ function buildVoiceRoomMemory(
     return "";
   }
 
-  const filtered = transcript.filter((line) => line?.content && line.speakerType !== "system");
+  const filtered = transcript.filter(
+    (line) => line?.content && !line.isPrivate && line.speakerType !== "system"
+  );
   if (filtered.length > 0 && currentLine) {
     const scanStart = Math.max(0, filtered.length - 6);
     for (let i = filtered.length - 1; i >= scanStart; i -= 1) {
@@ -64,10 +72,10 @@ function buildVoiceRoomMemory(
     const redactedContent = redactSecrets(
       stripControlChars(String(line.content || ""), { preserveNewlines: false })
     );
-    const cleanContent = stripBoundaryTags(redactedContent.slice(0, 1200))
+    const stripped = stripBoundaryTags(truncateUtf16Safe(redactedContent, 1200))
       .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 600);
+      .trim();
+    const cleanContent = truncateUtf16Safe(stripped, 600);
 
     if (!cleanContent) continue;
 

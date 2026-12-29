@@ -1,9 +1,12 @@
 const { validateObjectId } = require("../aiCallLocks");
 const { normalizeCommunicationPreferences } = require("./personalityIdentity");
-const { stripControlChars } = require("./safetyGuard");
+const { stripControlChars, truncateUtf16Safe } = require("./safetyGuard");
 
 const VALID_ACTOR_TAG_REGEX = /^[a-z0-9_]{3,24}$/;
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_OBJECT_DEPTH = 6;
+const MAX_INSPECT_NODES = 512;
+const CANONICAL_INDEX_REGEX = /^(?:0|[1-9]\d*)$/;
 
 function isPlainObjectStrict(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -11,34 +14,97 @@ function isPlainObjectStrict(value) {
   return proto === Object.prototype || proto === null;
 }
 
-function hasUnsafeKeysRecursive(value, depth = 0, seen = new WeakSet()) {
-  if (value === null || typeof value !== "object") return false;
-  if (depth > 6 || seen.has(value)) return true; // Fail closed on deep nesting or cycles
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return value.some((item) => hasUnsafeKeysRecursive(item, depth + 1, seen));
+/**
+ * Traverses metadata/preferences while distinguishing valid shared-reference DAGs
+ * from genuine circular references, enforcing height-aware depth caps without getters.
+ */
+function inspectObjectSafety(
+  value,
+  depth = 0,
+  ancestors = new WeakSet(),
+  validatedHeights = new WeakMap(),
+  budget = { remaining: MAX_INSPECT_NODES }
+) {
+  if (value === null || typeof value !== "object") {
+    return { unsafe: false, height: 0 };
   }
-  if (!isPlainObjectStrict(value)) {
-    return true;
+  if (depth > MAX_OBJECT_DEPTH || ancestors.has(value)) {
+    return { unsafe: true, height: 0 };
+  }
+  if (budget.remaining <= 0) {
+    return { unsafe: true, height: 0 };
+  }
+  budget.remaining -= 1;
+
+  if (validatedHeights.has(value)) {
+    const cachedHeight = validatedHeights.get(value);
+    if (depth + cachedHeight > MAX_OBJECT_DEPTH) {
+      return { unsafe: true, height: 0 };
+    }
+    return { unsafe: false, height: cachedHeight };
+  }
+
+  const isArr = Array.isArray(value);
+  if (!isArr && !isPlainObjectStrict(value)) {
+    return { unsafe: true, height: 0 };
   }
   if (Object.getOwnPropertySymbols(value).length > 0) {
-    return true;
+    return { unsafe: true, height: 0 };
   }
-  for (const key of Object.getOwnPropertyNames(value)) {
-    if (key.startsWith("$") || key.includes(".") || UNSAFE_OBJECT_KEYS.has(key)) {
-      return true;
+
+  ancestors.add(value);
+  let maxChildHeight = -1;
+  try {
+    const ownNames = Object.getOwnPropertyNames(value);
+    for (const key of ownNames) {
+      if (isArr) {
+        if (key === "length") continue;
+        if (!CANONICAL_INDEX_REGEX.test(key) || Number(key) >= value.length) {
+          return { unsafe: true, height: 0 };
+        }
+      } else if (key.startsWith("$") || key.includes(".") || UNSAFE_OBJECT_KEYS.has(key)) {
+        return { unsafe: true, height: 0 };
+      }
+
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc || typeof desc.get === "function" || typeof desc.set === "function") {
+        return { unsafe: true, height: 0 };
+      }
+
+      const childRes = inspectObjectSafety(
+        desc.value,
+        depth + 1,
+        ancestors,
+        validatedHeights,
+        budget
+      );
+      if (childRes.unsafe) {
+        return { unsafe: true, height: 0 };
+      }
+      if (desc.value !== null && typeof desc.value === "object") {
+        if (childRes.height > maxChildHeight) {
+          maxChildHeight = childRes.height;
+        }
+      }
     }
-    if (hasUnsafeKeysRecursive(value[key], depth + 1, seen)) {
-      return true;
-    }
+  } finally {
+    ancestors.delete(value);
   }
-  return false;
+
+  const subtreeHeight = maxChildHeight < 0 ? 0 : 1 + maxChildHeight;
+  validatedHeights.set(value, subtreeHeight);
+  return { unsafe: false, height: subtreeHeight };
+}
+
+function hasUnsafeKeysRecursive(value) {
+  return inspectObjectSafety(value).unsafe;
 }
 
 const INTELLIGENCE_CHANNELS = Object.freeze([
   "chat",
   "voice_room",
   "scheduled_ai_call",
+  "call_preview",
 ]);
 
 const FINISH_REASONS = Object.freeze([
@@ -75,6 +141,14 @@ const DEFAULT_CHANNEL_CONFIG = Object.freeze({
     temperature: 0.4,
     timeoutMs: 15000,
     stripMarkdown: true,
+  }),
+  call_preview: Object.freeze({
+    maxHistoryTurns: 1,
+    maxInputChars: 2000,
+    maxTokens: 350,
+    temperature: 0.6,
+    timeoutMs: 15000,
+    stripMarkdown: false,
   }),
 });
 
@@ -203,6 +277,12 @@ function normalizeIntelligenceRequest(rawRequest) {
       error: buildSafeError("INVALID_INPUT", 400, "Input text is required."),
     };
   }
+  if (rawInput.text.length > 32_000) {
+    return {
+      valid: false,
+      error: buildSafeError("INVALID_INPUT", 400, "Input text exceeds maximum allowed length."),
+    };
+  }
 
   const rawMetadata = rawRequest.channelMetadata;
   if (
@@ -212,6 +292,16 @@ function normalizeIntelligenceRequest(rawRequest) {
     return {
       valid: false,
       error: buildSafeError("INVALID_INPUT", 400, "Invalid channel metadata."),
+    };
+  }
+  if (
+    rawMetadata &&
+    rawMetadata.recentMemory !== undefined &&
+    (typeof rawMetadata.recentMemory !== "string" || rawMetadata.recentMemory.length > 16_000)
+  ) {
+    return {
+      valid: false,
+      error: buildSafeError("INVALID_INPUT", 400, "Invalid recentMemory metadata."),
     };
   }
 
@@ -267,9 +357,12 @@ function normalizeIntelligenceRequest(rawRequest) {
   return {
     valid: true,
     value: {
-      requestId: stripControlChars(String(rawRequest.requestId || ""), { preserveNewlines: false })
-        .trim()
-        .slice(0, 80),
+      requestId: truncateUtf16Safe(
+        stripControlChars(truncateUtf16Safe(String(rawRequest.requestId || ""), 256), {
+          preserveNewlines: false,
+        }).trim(),
+        80
+      ).trim(),
       channel,
       conversationId,
       auth: {
@@ -298,6 +391,13 @@ function normalizeIntelligenceRequest(rawRequest) {
       sessionDoc: rawRequest.sessionDoc || null,
       channelMetadata: rawMetadata ? { ...rawMetadata } : {},
       constraints: {
+        model:
+          typeof rawConstraints.model === "string"
+            ? truncateUtf16Safe(
+                stripControlChars(rawConstraints.model, { preserveNewlines: false }).trim(),
+                120
+              ).trim() || undefined
+            : undefined,
         format: rawConstraints.format === "json_object" ? "json_object" : "text",
         maxTokens,
         maxHistoryTurns:
@@ -326,6 +426,8 @@ module.exports = {
   FINISH_REASONS,
   DEFAULT_CHANNEL_CONFIG,
   DEFAULT_MEMORY_SNAPSHOT_LIMIT,
+  isPlainObjectStrict,
+  hasUnsafeKeysRecursive,
   normalizeIntelligenceRequest,
   buildSafeError,
   buildErrorResponse,

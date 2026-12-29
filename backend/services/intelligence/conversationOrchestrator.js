@@ -44,10 +44,13 @@ function createConversationOrchestrator({ modelGateway }) {
       });
     }
 
-    const historyMessages = prepareHistoryMessages({
-      history: req.history,
-      maxTurns: req.constraints.maxHistoryTurns,
-    });
+    const historyMessages =
+      req.channel === "chat"
+        ? prepareHistoryMessages({
+            history: req.history,
+            maxTurns: req.constraints.maxHistoryTurns,
+          })
+        : [];
 
     const memories = resolveAuthorizedMemories(
       {
@@ -61,17 +64,24 @@ function createConversationOrchestrator({ modelGateway }) {
       { maxItems: DEFAULT_MEMORY_SNAPSHOT_LIMIT }
     );
 
+    const recentMemory =
+      req.channel === "voice_room" && typeof req.channelMetadata?.recentMemory === "string"
+        ? req.channelMetadata.recentMemory
+        : "";
+
     const messages = assemblePromptMessages({
       channel: req.channel,
       inputText: cleanInput,
       speakerName: req.input.speakerName,
       historyMessages,
       memories,
+      recentMemory,
       preferences: req.preferences,
       maxInputChars: req.constraints.maxInputChars,
     });
 
     const gatewayResult = await modelGateway.complete({
+      ...(req.constraints.model ? { model: req.constraints.model } : {}),
       messages,
       temperature: req.constraints.temperature,
       maxTokens: req.constraints.maxTokens,

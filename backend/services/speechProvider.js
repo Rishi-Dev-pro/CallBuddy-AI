@@ -1,4 +1,10 @@
 const { toFile } = require("openai");
+const {
+  redactSecrets,
+  stripBoundaryTags,
+  stripControlChars,
+  truncateUtf16Safe,
+} = require("./intelligence/safetyGuard");
 
 const MIME_EXTENSIONS = {
   "audio/webm": "webm",
@@ -36,19 +42,33 @@ function normalizeArtifactKey(text = "") {
 }
 
 function sanitizeTranscriptOutput(text = "") {
-  const cleaned = String(text || "").replace(/\s+/g, " ").trim();
-  if (!cleaned) return "";
+  if (typeof text !== "string") return "";
 
-  const normalized = normalizeArtifactKey(cleaned);
+  const bounded = truncateUtf16Safe(text, 12_000);
+  const controlStripped = stripControlChars(bounded, { preserveNewlines: false });
+  const collapsed = controlStripped.replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+
+  const normalized = normalizeArtifactKey(collapsed);
   if (!normalized || WHISPER_ARTIFACT_PHRASES.has(normalized)) {
     return "";
   }
 
-  return cleaned;
+  const scrubbed = stripBoundaryTags(redactSecrets(collapsed))
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!scrubbed) return "";
+
+  const scrubbedNormalized = normalizeArtifactKey(scrubbed);
+  if (!scrubbedNormalized || WHISPER_ARTIFACT_PHRASES.has(scrubbedNormalized)) {
+    return "";
+  }
+
+  return truncateUtf16Safe(scrubbed, 3000);
 }
 
 function getAudioExtension(mimeType = "") {
-  return MIME_EXTENSIONS[mimeType] || "webm";
+  return Object.hasOwn(MIME_EXTENSIONS, mimeType) ? MIME_EXTENSIONS[mimeType] : "webm";
 }
 
 class WhisperProvider {
@@ -71,9 +91,13 @@ class WhisperProvider {
       return "";
     }
 
-    const extension = getAudioExtension(mimeType);
+    const safeMimeType =
+      typeof mimeType === "string" && Object.hasOwn(MIME_EXTENSIONS, mimeType)
+        ? mimeType
+        : "audio/webm";
+    const extension = getAudioExtension(safeMimeType);
     const file = await toFile(audioBuffer, `voice-room-chunk.${extension}`, {
-      type: mimeType || "audio/webm",
+      type: safeMimeType,
     });
 
     const transcription = await this.client.audio.transcriptions.create({
@@ -84,7 +108,7 @@ class WhisperProvider {
       prompt: this.prompt,
     });
 
-    return sanitizeTranscriptOutput(transcription.text || "");
+    return sanitizeTranscriptOutput(transcription?.text || "");
   }
 }
 
