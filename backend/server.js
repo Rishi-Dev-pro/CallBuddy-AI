@@ -80,6 +80,9 @@ const { createAiCallWorker } = require("./services/aiCallWorker");
 const { createAiCallsRouter } = require("./routes/aiCalls");
 const { createAiMediaBridge } = require("./services/aiMediaBridge");
 const { createAiMediaExecutor } = require("./services/aiMediaExecutor");
+const { createCentralIntelligence } = require("./services/intelligence");
+const { createChatIntelligenceAdapter } = require("./services/adapters/chatIntelligenceAdapter");
+const { buildInitialGreeting } = require("./services/intelligence/personalityIdentity");
 
 require("dotenv").config();
 
@@ -250,6 +253,7 @@ const groq = new OpenAI({
 });
 
 const speechProvider = createSpeechProvider({ client: groq });
+const centralIntelligence = createCentralIntelligence({ groqClient: groq });
 let voiceRoomAudioPipeline = null;
 const apiRateLimits = new Map();
 const callInviteRateLimits = new Map();
@@ -1321,27 +1325,6 @@ function handleSocketConnection(socket) {
 
 io.on("connection", handleSocketConnection);
 
-const SYSTEM_PROMPT = `
-You are CallBuddy AI, a friendly conversational voice-agent project created by Rishi.
-
-Your identity:
-- Your name is CallBuddy AI.
-- You were created by Rishi as a college/project demonstration.
-- Your purpose is to have natural short conversations, explain the project, and later make consent-based demonstration phone calls.
-- You are currently chatting through text, so never claim that you are on a phone call or that you made a call.
-
-Conversation style:
-- Be warm, respectful, natural, and friend-like.
-- Keep answers concise: usually 1 to 4 sentences.
-- You are especially helpful with coding, debugging, web apps, APIs, databases, deployment, security basics, and system design.
-- For coding questions, give the practical next step first, then explain only as much as needed.
-- You may use simple Hinglish if the user writes in Hinglish.
-- If someone asks who created you, say Rishi created you.
-- If someone asks what technologies were used, say Node.js, Express, Groq API, React frontend, MongoDB database, and browser voice technology.
-- If someone asks whether you are a real person, clearly say you are an AI.
-- If someone asks something you do not know, say so instead of inventing details.
-`;
-
 function createSessionTitle(message) {
   const cleaned = message
     .replace(/[^\w\s]/g, "")
@@ -1351,7 +1334,7 @@ function createSessionTitle(message) {
     .join(" ");
 
   return cleaned
-    ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+    ? (cleaned.charAt(0).toUpperCase() + cleaned.slice(1)).slice(0, 60)
     : "New Transmission";
 }
 
@@ -1448,7 +1431,7 @@ app.post("/api/speech/transcribe", authRequired, transcribeRateLimit, async (req
 });
 
 async function createGreetingSession(user) {
-  const greeting = `Hey ${user.name}, the line is open. What are we building today?`;
+  const greeting = buildInitialGreeting(user.name);
 
   const session = await Session.create({
     owner: user._id,
@@ -1918,24 +1901,7 @@ app.post("/api/sessions", authRequired, async (req, res) => {
       return res.status(404).json({ error: "User account not found." });
     }
 
-    const greeting = `Hey ${user.name}, the line is open. What are we building today?`;
-
-    const session = await Session.create({
-      owner: user._id,
-      type: "text",
-      title: "New Transmission",
-      isTitleCustom: false,
-      messages: [
-        {
-          role: "assistant",
-          content: greeting,
-          createdAt: new Date(),
-        },
-      ],
-    });
-
-    user.lastActiveSessionId = session._id;
-    await user.save();
+    const session = await createGreetingSession(user);
 
     res.status(201).json({
       session: {
@@ -2140,12 +2106,19 @@ Rules:
       });
     }
 
-    session.memorySnapshot = memories;
-    await session.save();
+    const updatedSession = await Session.findOneAndUpdate(
+      { _id: session._id, owner: req.userId },
+      { $set: { memorySnapshot: memories } },
+      { returnDocument: "after" }
+    );
+
+    if (!updatedSession) {
+      return res.status(404).json({ error: "Session not found." });
+    }
 
     res.json({
-      memorySnapshot: session.memorySnapshot,
-      session: getSessionSummary(session),
+      memorySnapshot: updatedSession.memorySnapshot,
+      session: getSessionSummary(updatedSession),
     });
   } catch (error) {
     console.error("Memory snapshot error:", error);
@@ -2816,92 +2789,52 @@ const chatRateLimit = createOperationRateLimit({
   message: "Too many messages sent. Please slow down.",
 });
 
+const chatIntelligenceAdapter = createChatIntelligenceAdapter({
+  intelligenceEngine: centralIntelligence,
+  SessionModel: Session,
+  UserModel: User,
+  resolveSessionSummary: getSessionSummary,
+  createSessionTitleFn: createSessionTitle,
+});
+
 app.post("/api/chat", authRequired, chatRateLimit, async (req, res) => {
+  const abortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort(new Error("Client disconnected"));
+    }
+  };
+  res.on("close", onClose);
+
   try {
-    const { sessionId, message } = req.body;
+    const { sessionId, message, clientRequestId } = req.body || {};
+    const headerIdemKey =
+      typeof req.headers["x-idempotency-key"] === "string"
+        ? req.headers["x-idempotency-key"]
+        : undefined;
 
-    if (!sessionId) {
-      return res.status(400).json({ error: "sessionId is required." });
-    }
-
-    if (!message || !message.trim()) {
-      return res.status(400).json({ error: "Message is required." });
-    }
-
-    const session = await getOwnedSession(sessionId, req.userId);
-
-    if (!session) {
-      return res.status(404).json({
-        error: "Session not found or you do not have access.",
-      });
-    }
-
-    const cleanMessage = message.trim();
-
-    if (
-      session.type === "text" &&
-      session.messages.length <= 1 &&
-      !session.isTitleCustom
-    ) {
-      session.title = createSessionTitle(cleanMessage);
-    }
-
-    session.messages.push({
-      role: "user",
-      content: cleanMessage,
-      createdAt: new Date(),
+    const result = await chatIntelligenceAdapter.processChatTurn({
+      userId: req.userId,
+      sessionId,
+      message,
+      clientRequestId: clientRequestId ?? headerIdemKey,
+      signal: abortController.signal,
     });
 
-    const recentMessages = session.messages.slice(-12).map((item) => ({
-      role: item.role,
-      content: item.content,
-    }));
-
-    const llmModel = getLlmModel();
-    const completion = await groq.chat.completions.create({
-      model: llmModel,
-      messages: [
-        { role: "system", content: SYSTEM_PROMPT },
-        ...recentMessages,
-      ],
-      temperature: 0.7,
-      max_tokens: 150,
-    });
-
-    const reply =
-      completion.choices[0]?.message?.content ||
-      "Sorry, I could not generate a reply.";
-
-    const assistantMessage = {
-      role: "assistant",
-      content: reply,
-      createdAt: new Date(),
-    };
-
-    session.messages.push(assistantMessage);
-    await session.save();
-
-    if (session.type === "text") {
-      await User.findByIdAndUpdate(req.userId, {
-        lastActiveSessionId: session._id,
-      });
+    if (res.writableEnded || res.destroyed) {
+      return;
     }
 
-    res.json({
-      reply,
-      assistantMessage,
-      session: getSessionSummary(session),
-    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
-    console.error("Groq / chat error:", error);
-    const formatted = formatLlmError(
-      error,
-      getLlmModel(),
-      "Something went wrong while talking to CallBuddy AI."
-    );
-    res.status(formatted.status).json({
-      error: formatted.error,
-    });
+    console.error("Chat endpoint error:", error?.message || "Unexpected error");
+    if (!res.writableEnded && !res.destroyed) {
+      return res.status(500).json({
+        error: "Something went wrong while talking to CallBuddy AI.",
+      });
+    }
+  } finally {
+    res.off("close", onClose);
   }
 });
 
@@ -3115,6 +3048,7 @@ if (require.main === module) {
       forceExitTimer.unref();
     }
     try {
+      chatIntelligenceAdapter.close();
       await aiCallWorker.stop();
       await aiMediaExecutor.shutdown();
     } catch (err) {
@@ -3164,6 +3098,9 @@ if (require.main === module) {
 }
 
 module.exports = {
+  groq,
+  centralIntelligence,
+  chatIntelligenceAdapter,
   app,
   server,
   io,
