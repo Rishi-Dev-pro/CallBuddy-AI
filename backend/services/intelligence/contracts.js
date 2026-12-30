@@ -184,6 +184,8 @@ function buildErrorResponse({
     toolResults: [],
     memoryMeta: {
       readCount: 0,
+      sessionReadCount: 0,
+      persistentReadCount: 0,
     },
     concurrencyMeta: { ...concurrencyMeta },
     error: error || buildSafeError("LLM_UPSTREAM_FAILED", 500, "AI processing failed.", false),
@@ -213,6 +215,8 @@ function buildSuccessResponse({
     toolResults: [],
     memoryMeta: {
       readCount: Number(memoryMeta?.readCount || 0),
+      sessionReadCount: Number(memoryMeta?.sessionReadCount || 0),
+      persistentReadCount: Number(memoryMeta?.persistentReadCount || 0),
     },
     concurrencyMeta: { ...concurrencyMeta },
     error: null,
@@ -267,6 +271,13 @@ function normalizeIntelligenceRequest(rawRequest) {
     return {
       valid: false,
       error: buildSafeError("UNAUTHENTICATED", 401, "Invalid authenticated actor identity."),
+    };
+  }
+  const verifiedSubjectUserId = !isGuest ? validateObjectId(rawAuth.subjectUserId) : null;
+  if (!isGuest && rawAuth.subjectUserId && !verifiedSubjectUserId) {
+    return {
+      valid: false,
+      error: buildSafeError("UNAUTHENTICATED", 401, "Invalid authenticated subject identity."),
     };
   }
 
@@ -349,9 +360,20 @@ function normalizeIntelligenceRequest(rawRequest) {
 
   const rawConcurrency = isPlainObjectStrict(rawRequest.concurrency) ? rawRequest.concurrency : {};
 
-  // Code-enforced boundaries: only authenticated non-guest non-private Chat may read Session.memorySnapshot; tools disabled in Phase 3.
+  // Code-enforced boundaries: only authenticated non-guest non-private Chat may read Session.memorySnapshot;
+  // persistent user memory requires explicit opt-in flag AND channel/consent gating in memoryManager.js; tools disabled.
   const canReadMemory = Boolean(
     channel === "chat" && verifiedActorId && !isGuest && !rawAuth.isPrivateMode && rawAuth.allowMemoryRead !== false
+  );
+  const persistentTargetId = channel === "scheduled_ai_call" ? verifiedSubjectUserId : verifiedActorId;
+  const canReadPersistentMemory = Boolean(
+    persistentTargetId &&
+      !isGuest &&
+      !rawAuth.isPrivateMode &&
+      rawAuth.allowPersistentMemoryRead === true &&
+      (channel === "chat" ||
+        (channel === "voice_room" && rawMetadata?.speakerVisibility === "private") ||
+        (channel === "scheduled_ai_call" && rawMetadata?.recordSummary === false))
   );
 
   const normalizedActorTag =
@@ -377,11 +399,13 @@ function normalizeIntelligenceRequest(rawRequest) {
       conversationId,
       auth: {
         actorUserId: verifiedActorId,
+        subjectUserId: verifiedSubjectUserId,
         actorTag: safeActorTag,
         isGuest,
         participantId: safeParticipantId,
         isPrivateMode: Boolean(rawAuth.isPrivateMode),
         allowMemoryRead: canReadMemory,
+        allowPersistentMemoryRead: canReadPersistentMemory,
         allowMemoryWrite: false,
         allowToolExecution: false,
       },

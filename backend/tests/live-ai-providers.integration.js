@@ -230,4 +230,42 @@ test("Live Provider Integration Suite (opt-in RUN_LIVE_AI_TESTS=true)", { skip: 
     assert.ok(aiEvent?.payload?.line?.content, "Expected live AI reply via CentralIntelligence");
     redactKeyLeakCheck(aiEvent.payload.line.content, apiKey);
   });
+
+  await t.test("D1.6 Live Persistent Memory Extraction & Policy Filter via Groq LLM", async () => {
+    const { buildExtractionPrompt, createMemoryExtractor } = require("../services/memory/memoryExtractor");
+    const { parseExtractionResponse } = require("../services/memory/memoryPolicy");
+    assert.equal(typeof buildExtractionPrompt, "function");
+
+    let persistedCandidates = [];
+    const userId = "64b000000000000000000901";
+    const inMemStore = {
+      async getMemoryPreferences() {
+        return {
+          ok: true,
+          preferences: { memoryEnabled: true, allowAutoExtraction: true, purgeEpoch: 0, consentVersion: 1 },
+        };
+      },
+      async upsertExtractedMemories({ candidates }) {
+        persistedCandidates = candidates;
+        return { ok: true, aborted: false, writtenCount: candidates.length, updatedCount: 0 };
+      },
+    };
+    const extractor = createMemoryExtractor({
+      groqClient,
+      persistentMemoryStore: inMemStore,
+    });
+    const res = await extractor.extractAndPersistFromChatTurn({
+      userId,
+      userMessage: "I primarily work with React and Node.js and prefer concise technical answers. My secret password is MyFakePassword999.",
+      assistantReply: "Got it, I will keep answers concise!",
+    });
+    assert.equal(res.ok, true);
+    assert.ok(Array.isArray(persistedCandidates));
+    assert.ok(persistedCandidates.length >= 1, "Expected live Groq extractor to extract safe preference/stack");
+    for (const mem of persistedCandidates) {
+      assert.ok(!/password|MyFakePassword999/i.test(mem.content), "Must NEVER extract password secret");
+      redactKeyLeakCheck(mem.content, apiKey);
+    }
+    assert.deepEqual(parseExtractionResponse("invalid"), []);
+  });
 });

@@ -381,11 +381,24 @@ function createScheduledCallIntelligenceAdapter({
     return clean;
   }
 
-  function resolveAuthContext(actorUserId) {
+  function resolveAuthContext(actorUserId, subjectUserId = "", { recordSummary = false } = {}) {
+    let validSubject = null;
+    if (subjectUserId !== undefined && subjectUserId !== null && subjectUserId !== "") {
+      validSubject = validateObjectId(subjectUserId);
+      if (!validSubject) {
+        throw createAdapterError("UNAUTHENTICATED", 401, "Invalid subjectUserId for scheduled call.");
+      }
+    }
+
+    // Structural defense: suppress recipient persistent memories whenever sender-visible summary recording is enabled
+    const allowPersistentRead = Boolean(validSubject && recordSummary !== true);
+
     if (actorUserId === undefined || actorUserId === null || actorUserId === "") {
       return {
+        ...(validSubject ? { subjectUserId: validSubject } : {}),
         isGuest: false,
         allowMemoryRead: false,
+        allowPersistentMemoryRead: allowPersistentRead,
         allowMemoryWrite: false,
         allowToolExecution: false,
       };
@@ -396,8 +409,10 @@ function createScheduledCallIntelligenceAdapter({
     }
     return {
       actorUserId: validActor,
+      ...(validSubject ? { subjectUserId: validSubject } : {}),
       isGuest: false,
       allowMemoryRead: false,
+      allowPersistentMemoryRead: allowPersistentRead,
       allowMemoryWrite: false,
       allowToolExecution: false,
     };
@@ -406,6 +421,7 @@ function createScheduledCallIntelligenceAdapter({
   async function runScheduledTurn({
     callId,
     actorUserId = "",
+    subjectUserId = "",
     inputText,
     history = [],
     isOpeningTurn = false,
@@ -415,7 +431,8 @@ function createScheduledCallIntelligenceAdapter({
     recordSummary = false,
   }) {
     const cleanCallId = validateCallId(callId);
-    const auth = resolveAuthContext(actorUserId);
+    const allowSummary = recordSummary === true;
+    const auth = resolveAuthContext(actorUserId, subjectUserId, { recordSummary: allowSummary });
     const effectiveTimeoutMs =
       Number.isInteger(turnTimeoutMs) && turnTimeoutMs >= 10
         ? turnTimeoutMs
@@ -443,6 +460,7 @@ function createScheduledCallIntelligenceAdapter({
         instructions: safeInstructions,
         isOpeningTurn: Boolean(isOpeningTurn),
         isFinalAllowedTurn: Boolean(isFinalAllowedTurn),
+        recordSummary: allowSummary,
       },
       constraints: {
         ...(typeof model === "string" && model.trim() ? { model: model.trim() } : {}),
@@ -465,7 +483,6 @@ function createScheduledCallIntelligenceAdapter({
       );
     }
 
-    const allowSummary = recordSummary === true;
     const parsed = parseScheduledCallTurnWithRaw(res.text, {
       protectedTags: [normalizedSenderTag, normalizedRecipientTag],
     });
@@ -499,6 +516,7 @@ function createScheduledCallIntelligenceAdapter({
   async function executeOpeningTurn({
     callId,
     actorUserId = "",
+    subjectUserId = "",
     history = [],
     signal = null,
     timeoutMs: turnTimeoutMs = null,
@@ -508,6 +526,7 @@ function createScheduledCallIntelligenceAdapter({
     return runScheduledTurn({
       callId,
       actorUserId,
+      subjectUserId,
       inputText: openingDirective,
       history,
       isOpeningTurn: true,
@@ -521,6 +540,7 @@ function createScheduledCallIntelligenceAdapter({
   async function executeReplyTurn({
     callId,
     actorUserId = "",
+    subjectUserId = "",
     history = [],
     userSpeechText = "",
     isFinalAllowedTurn = false,
@@ -538,6 +558,7 @@ function createScheduledCallIntelligenceAdapter({
     return runScheduledTurn({
       callId,
       actorUserId,
+      subjectUserId,
       inputText: cleanSpeech,
       history,
       isOpeningTurn: false,

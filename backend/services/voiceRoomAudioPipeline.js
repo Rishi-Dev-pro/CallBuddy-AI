@@ -414,6 +414,8 @@ function createVoiceRoomAudioPipeline({
           },
           currentLine: userLine,
           isPrivateMode: true,
+          actorUserId: participant.userId ? String(participant.userId) : null,
+          isGuest: !participant.userId,
           participantId: participant.participantId,
         });
 

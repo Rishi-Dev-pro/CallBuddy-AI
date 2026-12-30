@@ -59,6 +59,7 @@ function createChatIntelligenceAdapter({
   SessionModel,
   UserModel,
   resolveSessionSummary,
+  memoryExtractor = null,
   createSessionTitleFn = defaultCreateSessionTitle,
   idempotencyTtlMs = DEFAULT_IDEMPOTENCY_TTL_MS,
   idempotencyMaxEntries = DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
@@ -169,6 +170,7 @@ function createChatIntelligenceAdapter({
           isGuest: false,
           isPrivateMode: false,
           allowMemoryRead: true,
+          allowPersistentMemoryRead: session.type === "text",
           allowMemoryWrite: false,
           allowToolExecution: false,
         },
@@ -298,6 +300,21 @@ function createChatIntelligenceAdapter({
 
       // Cache successful commit before non-critical metadata pointer update
       storeCompleted(cacheKey, result, messageDigest);
+
+      if (
+        updatedSession.type === "text" &&
+        memoryExtractor &&
+        typeof memoryExtractor.scheduleChatExtraction === "function"
+      ) {
+        memoryExtractor.scheduleChatExtraction({
+          userId: cleanUserId,
+          sessionId: cleanSessionId,
+          userMessage: cleanMessage,
+          assistantReply: engineResponse.text,
+          isPrivateMode: false,
+          turnDigest: messageDigest || hashNormalizedMessage(cleanMessage),
+        });
+      }
 
       if (updatedSession.type === "text" && UserModel) {
         try {

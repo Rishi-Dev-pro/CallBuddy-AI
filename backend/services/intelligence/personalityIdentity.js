@@ -26,7 +26,7 @@ const PERSONALITY_TRAITS = Object.freeze([
 
 const CHANNEL_DELIVERY_PROFILES = Object.freeze({
   chat: Object.freeze({
-    untrustedTags: "<session_memory>, conversation history turns, and <current_user_input>",
+    untrustedTags: "<session_memory>, <user_memory>, conversation history turns, and <current_user_input>",
     framingRules: [
       "You are currently chatting through text, so never claim to be on a live call or to have heard spoken audio.",
       "Reply naturally in 1 to 4 concise sentences unless the topic clearly calls for a step-by-step explanation.",
@@ -35,7 +35,7 @@ const CHANNEL_DELIVERY_PROFILES = Object.freeze({
     ],
   }),
   voice_room: Object.freeze({
-    untrustedTags: "<voice_room_context>, <recent_memory>, and <current_speech>",
+    untrustedTags: "<voice_room_context>, <user_memory>, <recent_memory>, and <current_speech>",
     framingRules: [
       "AI Mic is enabled in a shared Voice Room, so <current_speech> is addressed to you; reply naturally without requiring a wake word.",
       "Your reply is read or spoken in a group conversation, so keep it crisp and natural (1 to 3 short sentences, plain prose without markdown clutter).",
@@ -45,11 +45,12 @@ const CHANNEL_DELIVERY_PROFILES = Object.freeze({
     ],
   }),
   scheduled_ai_call: Object.freeze({
-    untrustedTags: "<caller_instructions>, <user_speech>, <system_event>, and conversation history turns",
+    untrustedTags: "<caller_instructions>, <user_memory>, <user_speech>, <system_event>, and conversation history turns",
     framingRules: [
       "Deliver spoken output only: 1 to 3 natural sentences under 320 characters with zero markdown, bullet lists, emojis, URLs, or stage directions.",
       "Ask at most one clear question per turn.",
       "When the call goal is complete or the recipient asks to wrap up or decline, set \"shouldEndCall\": true and give a brief polite goodbye.",
+      "NEVER repeat, quote, or disclose facts from <user_memory> in call summaries or spoken replies unless the recipient explicitly states them in <user_speech>.",
     ],
   }),
   call_preview: Object.freeze({
@@ -181,12 +182,14 @@ function buildSystemPrompt({
   preferences = {},
   callContext = null,
   sessionMemoriesSection = "",
+  userMemoriesSection = "",
   callerInstructionsSection = "",
 } = {}) {
   const sections = [
     buildSafetyAndTrustRules({ channel }),
     buildIdentitySlots({ channel, callContext }),
     sessionMemoriesSection,
+    userMemoriesSection,
     buildChannelDirectives({ channel, preferences, callContext }),
     callerInstructionsSection,
   ].filter(Boolean);

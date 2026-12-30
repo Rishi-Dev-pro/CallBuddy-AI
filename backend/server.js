@@ -28,6 +28,8 @@ const Device = require("./models/Device");
 const CallSession = require("./models/CallSession");
 const ScheduledAiCall = require("./models/ScheduledAiCall");
 const AiCallPreferences = require("./models/AiCallPreferences");
+const UserMemory = require("./models/UserMemory");
+const UserMemoryPreferences = require("./models/UserMemoryPreferences");
 const { createSpeechProvider } = require("./services/speechProvider");
 const { createVoiceRoomAudioPipeline } = require("./services/voiceRoomAudioPipeline");
 const {
@@ -78,6 +80,9 @@ const {
 } = require("./services/aiCallScheduler");
 const { createAiCallWorker } = require("./services/aiCallWorker");
 const { createAiCallsRouter } = require("./routes/aiCalls");
+const { createMemoryRouter } = require("./routes/memory");
+const { createPersistentMemoryStore } = require("./services/memory/persistentMemoryStore");
+const { createMemoryExtractor } = require("./services/memory/memoryExtractor");
 const { createAiMediaBridge } = require("./services/aiMediaBridge");
 const { createAiMediaExecutor } = require("./services/aiMediaExecutor");
 const { createCentralIntelligence } = require("./services/intelligence");
@@ -265,7 +270,20 @@ const groq = new OpenAI({
 });
 
 const speechProvider = createSpeechProvider({ client: groq });
-const centralIntelligence = createCentralIntelligence({ groqClient: groq });
+const persistentMemoryStore = createPersistentMemoryStore({
+  UserMemoryModel: UserMemory,
+  UserMemoryPreferencesModel: UserMemoryPreferences,
+  UserModel: User,
+  SessionModel: Session,
+});
+const memoryExtractor = createMemoryExtractor({
+  groqClient: groq,
+  persistentMemoryStore,
+});
+const centralIntelligence = createCentralIntelligence({
+  groqClient: groq,
+  persistentMemoryStore,
+});
 let voiceRoomAudioPipeline = null;
 const apiRateLimits = new Map();
 const callInviteRateLimits = new Map();
@@ -2934,6 +2952,7 @@ const chatIntelligenceAdapter = createChatIntelligenceAdapter({
   SessionModel: Session,
   UserModel: User,
   resolveSessionSummary: getSessionSummary,
+  memoryExtractor,
   createSessionTitleFn: createSessionTitle,
 });
 
@@ -3235,6 +3254,15 @@ app.use(
   })
 );
 
+app.use(
+  "/api/memory",
+  createMemoryRouter({
+    authRequired,
+    createOperationRateLimit,
+    persistentMemoryStore,
+  })
+);
+
 /* =========================
    VOICE ARCHIVE
 ========================= */
@@ -3355,6 +3383,7 @@ if (require.main === module) {
     }
     try {
       chatIntelligenceAdapter.close();
+      await memoryExtractor.flushPendingExtractions();
       await aiCallWorker.stop();
       await aiMediaExecutor.shutdown();
     } catch (err) {
@@ -3384,6 +3413,8 @@ if (require.main === module) {
       await CallSession.createIndexes();
       await ScheduledAiCall.createIndexes();
       await AiCallPreferences.createIndexes();
+      await UserMemory.createIndexes();
+      await UserMemoryPreferences.createIndexes();
       await migrateLegacyDefaultAiPreferences();
       await sweepExpiredCallInvitations({ force: true });
       await recoverOrphanedAiCallsOnStartup();
@@ -3409,6 +3440,8 @@ if (require.main === module) {
 module.exports = {
   groq,
   centralIntelligence,
+  persistentMemoryStore,
+  memoryExtractor,
   chatIntelligenceAdapter,
   app,
   server,

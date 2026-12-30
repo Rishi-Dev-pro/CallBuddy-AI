@@ -65,6 +65,7 @@ function createAiConversationEngine({
   intelligenceEngine = null,
   callId = "",
   actorUserId = "",
+  subjectUserId = "",
   model = null,
   senderTag = "",
   recipientTag = "",
@@ -304,6 +305,7 @@ function createAiConversationEngine({
       const turn = await adapter.executeOpeningTurn({
         callId: effectiveCallId,
         actorUserId,
+        subjectUserId,
         history,
         signal,
         timeoutMs: effectiveTimeoutMs,
@@ -386,6 +388,7 @@ function createAiConversationEngine({
     const turn = await adapter.executeReplyTurn({
       callId: effectiveCallId,
       actorUserId,
+      subjectUserId,
       history,
       userSpeechText: cleanSpeech,
       isFinalAllowedTurn,

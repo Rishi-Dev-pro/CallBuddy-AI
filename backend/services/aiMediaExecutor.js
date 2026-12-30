@@ -698,6 +698,7 @@ function createAiMediaExecutor({
             intelligenceEngine,
             callId,
             actorUserId: scheduledDoc.senderId ? String(scheduledDoc.senderId) : "",
+            subjectUserId: scheduledDoc.recipientId ? String(scheduledDoc.recipientId) : "",
             senderTag: scheduledDoc.senderTagSnapshot || safeCall.onBehalfOf?.tag || "",
             recipientTag: scheduledDoc.recipientTagSnapshot || safeCall.callee?.tag || "",
             mode: scheduledDoc.aiAgent?.mode || "scripted_reminder",

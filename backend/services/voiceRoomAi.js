@@ -1,6 +1,7 @@
 const crypto = require("node:crypto");
 const { buildVoiceRoomMemory } = require("./voiceRoomMemory");
 const { getLlmModel } = require("./llmConfig");
+const { validateObjectId } = require("./aiCallLocks");
 const { createCentralIntelligence } = require("./intelligence");
 const { DEFAULT_CHANNEL_CONFIG } = require("./intelligence/contracts");
 const { buildSystemPrompt } = require("./intelligence/personalityIdentity");
@@ -50,6 +51,9 @@ async function createVoiceRoomAiReply({
   preferences = {},
   intelligenceEngine = null,
   isPrivateMode = false,
+  incognito = false,
+  actorUserId = null,
+  isGuest = true,
   participantId = null,
   signal = null,
 } = {}) {
@@ -75,14 +79,19 @@ async function createVoiceRoomAiReply({
       ? String(room.inviteCode)
       : "voice-room-ephemeral";
 
+  const verifiedSpeakerUserId =
+    isPrivateMode && !isGuest && !incognito ? validateObjectId(actorUserId) : null;
+
   const result = await engine.generateTurn({
     requestId: crypto.randomUUID(),
     channel: "voice_room",
     conversationId,
     auth: {
-      isGuest: true,
-      isPrivateMode: Boolean(isPrivateMode),
+      actorUserId: verifiedSpeakerUserId,
+      isGuest: !verifiedSpeakerUserId,
+      isPrivateMode: Boolean(incognito),
       allowMemoryRead: false,
+      allowPersistentMemoryRead: Boolean(verifiedSpeakerUserId && isPrivateMode && !incognito),
       participantId: participantId || currentLine?.participantId || null,
     },
     input: {
@@ -91,6 +100,7 @@ async function createVoiceRoomAiReply({
     },
     channelMetadata: {
       recentMemory: memory,
+      speakerVisibility: isPrivateMode ? "private" : "shared",
     },
     preferences: preferences && typeof preferences === "object" ? preferences : {},
     constraints: {

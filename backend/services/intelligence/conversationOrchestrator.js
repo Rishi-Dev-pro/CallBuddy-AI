@@ -5,12 +5,15 @@ const {
   buildErrorResponse,
   buildSuccessResponse,
 } = require("./contracts");
-const { resolveAuthorizedMemories } = require("./memoryManager");
+const {
+  resolveAuthorizedMemories,
+  resolvePersistentMemories,
+} = require("./memoryManager");
 const { prepareHistoryMessages } = require("./contextManager");
 const { assemblePromptMessages } = require("./promptAssembler");
 const { sanitizeUserInput, sanitizeOutputText } = require("./safetyGuard");
 
-function createConversationOrchestrator({ modelGateway }) {
+function createConversationOrchestrator({ modelGateway, persistentMemoryStore = null }) {
   async function executeTurn(rawRequest) {
     const check = normalizeIntelligenceRequest(rawRequest);
     if (!check.valid) {
@@ -52,7 +55,7 @@ function createConversationOrchestrator({ modelGateway }) {
           })
         : [];
 
-    const memories = resolveAuthorizedMemories(
+    const sessionMemories = resolveAuthorizedMemories(
       {
         auth: req.auth,
         channel: req.channel,
@@ -64,6 +67,16 @@ function createConversationOrchestrator({ modelGateway }) {
       { maxItems: DEFAULT_MEMORY_SNAPSHOT_LIMIT }
     );
 
+    const persistentResolved = await resolvePersistentMemories({
+      persistentMemoryStore,
+      auth: req.auth,
+      channel: req.channel,
+      channelMetadata: req.channelMetadata,
+      queryText: cleanInput,
+      history: historyMessages,
+    });
+    const persistentMemories = persistentResolved.items || [];
+
     const recentMemory =
       req.channel === "voice_room" && typeof req.channelMetadata?.recentMemory === "string"
         ? req.channelMetadata.recentMemory
@@ -74,9 +87,13 @@ function createConversationOrchestrator({ modelGateway }) {
       inputText: cleanInput,
       speakerName: req.input.speakerName,
       historyMessages,
-      memories,
+      memories: sessionMemories,
+      persistentMemories,
       recentMemory,
-      channelMetadata: req.channel === "scheduled_ai_call" ? req.channelMetadata : null,
+      channelMetadata:
+        req.channel === "scheduled_ai_call" || req.channel === "voice_room"
+          ? req.channelMetadata
+          : null,
       preferences: req.preferences,
       maxInputChars: req.constraints.maxInputChars,
     });
@@ -112,6 +129,15 @@ function createConversationOrchestrator({ modelGateway }) {
         ? sanitizedText
         : sanitizedText || "Sorry, I could not generate a reply.";
 
+    if (persistentMemories.length > 0 && persistentResolved.ownerId && persistentMemoryStore?.markMemoriesAccessed) {
+      Promise.resolve(
+        persistentMemoryStore.markMemoriesAccessed(
+          persistentResolved.ownerId,
+          persistentResolved.selectedIds
+        )
+      ).catch(() => {});
+    }
+
     return buildSuccessResponse({
       requestId: req.requestId,
       text: safeReply,
@@ -119,7 +145,9 @@ function createConversationOrchestrator({ modelGateway }) {
       finishReason: gatewayResult.finishReason,
       modelMeta: gatewayResult.modelMeta,
       memoryMeta: {
-        readCount: memories.length,
+        readCount: sessionMemories.length + persistentMemories.length,
+        sessionReadCount: sessionMemories.length,
+        persistentReadCount: persistentMemories.length,
       },
       concurrencyMeta: {
         expectedContextVersion: req.concurrency.expectedContextVersion,
