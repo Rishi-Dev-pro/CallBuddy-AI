@@ -1,6 +1,10 @@
 const { getLlmModel, formatLlmError } = require("../llmConfig");
 const { buildSafeError } = require("./contracts");
-const { redactSecrets } = require("./safetyGuard");
+const {
+  redactSecrets,
+  stripControlChars,
+  truncateUtf16Safe,
+} = require("./safetyGuard");
 
 function createGatewayAbortError(message, code) {
   const err = new Error(message);
@@ -69,17 +73,23 @@ function createModelGateway({
     temperature = 0.7,
     maxTokens = 150,
     responseFormat = "text",
+    tools = null,
+    toolChoice = "auto",
+    usedToolCallIds = null,
     timeoutMs = defaultTimeoutMs,
     signal: externalSignal = null,
     fallbackErrorMessage = "Something went wrong while talking to CallBuddy AI.",
   } = {}) {
     const resolvedModel = (typeof model === "string" && model.trim()) || defaultModelResolver();
     const startMs = Date.now();
+    const hasTools = Array.isArray(tools) && tools.length > 0;
 
     if (!groqClient || typeof groqClient.chat?.completions?.create !== "function") {
       return {
         ok: false,
         text: "",
+        toolCalls: [],
+        assistantMessage: null,
         finishReason: "error",
         modelMeta: { model: resolvedModel, provider: "groq", latencyMs: 0 },
         error: buildSafeError(
@@ -98,6 +108,8 @@ function createModelGateway({
       return {
         ok: false,
         text: "",
+        toolCalls: [],
+        assistantMessage: null,
         finishReason: "aborted",
         modelMeta: { model: resolvedModel, provider: "groq", latencyMs: 0 },
         error: buildSafeError("LLM_ABORTED", 499, "AI request was cancelled.", false),
@@ -111,6 +123,7 @@ function createModelGateway({
         temperature,
         max_tokens: maxTokens,
         ...(responseFormat === "json_object" ? { response_format: { type: "json_object" } } : {}),
+        ...(hasTools ? { tools, tool_choice: toolChoice || "auto" } : {}),
       };
       let completion;
       try {
@@ -123,9 +136,20 @@ function createModelGateway({
           errStatus === 400 &&
           (err?.error?.param === "response_format" || /response_format|json_object/i.test(errMsg)) &&
           !signal.aborted;
+        const isToolsUnsupported =
+          hasTools &&
+          errStatus === 400 &&
+          (err?.error?.param === "tools" || err?.error?.param === "tool_choice" || /tool_choice|tool calling|does not support tools/i.test(errMsg)) &&
+          !signal.aborted;
+
         if (isResponseFormatUnsupported) {
           const fallbackPayload = { ...requestPayload };
           delete fallbackPayload.response_format;
+          completion = await groqClient.chat.completions.create(fallbackPayload, { signal });
+        } else if (isToolsUnsupported) {
+          const fallbackPayload = { ...requestPayload };
+          delete fallbackPayload.tools;
+          delete fallbackPayload.tool_choice;
           completion = await groqClient.chat.completions.create(fallbackPayload, { signal });
         } else {
           throw err;
@@ -134,13 +158,93 @@ function createModelGateway({
 
       const latencyMs = Math.max(0, Date.now() - startMs);
       const choice = completion?.choices?.[0];
-      const rawText = choice?.message?.content || "";
+      const rawText = typeof choice?.message?.content === "string" ? choice.message.content : "";
+      const seenToolCallIds = usedToolCallIds instanceof Set ? usedToolCallIds : new Set();
+      const rawToolCalls = Array.isArray(choice?.message?.tool_calls)
+        ? choice.message.tool_calls
+            .slice(0, 8)
+            .filter(
+              (tc) =>
+                tc &&
+                tc.function &&
+                typeof tc.function.name === "string" &&
+                stripControlChars(tc.function.name, { preserveNewlines: false }).trim().length > 0
+            )
+            .map((tc, idx) => {
+              const cleanedId =
+                typeof tc.id === "string"
+                  ? truncateUtf16Safe(
+                      stripControlChars(tc.id, { preserveNewlines: false }).trim(),
+                      80
+                    )
+                  : "";
+              const baseId = cleanedId || `tc_${idx + 1}`;
+              let uniqueId = baseId;
+              if (seenToolCallIds.has(uniqueId)) {
+                const suffix = `_d${idx + 1}`;
+                uniqueId = `${truncateUtf16Safe(baseId, 80 - suffix.length)}${suffix}`;
+                let collisionCount = 2;
+                while (seenToolCallIds.has(uniqueId)) {
+                  const extra = `_${collisionCount}`;
+                  uniqueId = `${truncateUtf16Safe(baseId, 80 - suffix.length - extra.length)}${suffix}${extra}`;
+                  collisionCount += 1;
+                }
+              }
+              seenToolCallIds.add(uniqueId);
+              const cleanName = stripControlChars(tc.function.name, {
+                preserveNewlines: false,
+              })
+                .trim()
+                .slice(0, 64);
+              let serializedArgs = "{}";
+              if (tc.function.arguments !== undefined) {
+                if (typeof tc.function.arguments === "string") {
+                  serializedArgs = truncateUtf16Safe(tc.function.arguments, 8192);
+                } else {
+                  try {
+                    serializedArgs = truncateUtf16Safe(
+                      JSON.stringify(tc.function.arguments) || "{}",
+                      8192
+                    );
+                  } catch {
+                    serializedArgs = "__invalid_json_arguments__";
+                  }
+                }
+              }
+              return {
+                id: uniqueId,
+                name: cleanName,
+                arguments: serializedArgs,
+              };
+            })
+        : [];
+      const scrubbedAssistantContent =
+        rawText && rawToolCalls.length > 0
+          ? redactSecrets(stripControlChars(rawText, { preserveNewlines: true })).trim()
+          : "";
+      const assistantMessage =
+        rawToolCalls.length > 0
+          ? {
+              role: "assistant",
+              content: scrubbedAssistantContent || null,
+              tool_calls: rawToolCalls.map((tc) => ({
+                id: tc.id,
+                type: "function",
+                function: {
+                  name: tc.name,
+                  arguments: tc.arguments,
+                },
+              })),
+            }
+          : null;
       const finishReason = choice?.finish_reason === "length" ? "length" : "stop";
       const usage = completion?.usage || {};
 
       return {
         ok: true,
         text: rawText,
+        toolCalls: rawToolCalls,
+        assistantMessage,
         finishReason,
         modelMeta: {
           model: resolvedModel,
@@ -161,6 +265,8 @@ function createModelGateway({
         return {
           ok: false,
           text: "",
+          toolCalls: [],
+          assistantMessage: null,
           finishReason: "timeout",
           modelMeta: { model: resolvedModel, provider: "groq", latencyMs },
           error: buildSafeError(
@@ -176,6 +282,8 @@ function createModelGateway({
         return {
           ok: false,
           text: "",
+          toolCalls: [],
+          assistantMessage: null,
           finishReason: "aborted",
           modelMeta: { model: resolvedModel, provider: "groq", latencyMs },
           error: buildSafeError("LLM_ABORTED", 499, "AI request was cancelled.", false),
@@ -195,6 +303,8 @@ function createModelGateway({
       return {
         ok: false,
         text: "",
+        toolCalls: [],
+        assistantMessage: null,
         finishReason: "error",
         modelMeta: { model: resolvedModel, provider: "groq", latencyMs },
         error: buildSafeError(

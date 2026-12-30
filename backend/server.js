@@ -83,6 +83,15 @@ const { createAiCallsRouter } = require("./routes/aiCalls");
 const { createMemoryRouter } = require("./routes/memory");
 const { createPersistentMemoryStore } = require("./services/memory/persistentMemoryStore");
 const { createMemoryExtractor } = require("./services/memory/memoryExtractor");
+const { createToolRegistry } = require("./services/tools/toolRegistry");
+const {
+  createConfirmationService,
+  createToolPolicy,
+  resolveToolConfirmationSecret,
+} = require("./services/tools/toolPolicy");
+const { createToolAuditLogger } = require("./services/tools/toolAuditLogger");
+const { createToolOrchestrator } = require("./services/tools/toolOrchestrator");
+const { registerBuiltinTools } = require("./services/tools/builtinTools");
 const { createAiMediaBridge } = require("./services/aiMediaBridge");
 const { createAiMediaExecutor } = require("./services/aiMediaExecutor");
 const { createCentralIntelligence } = require("./services/intelligence");
@@ -280,9 +289,44 @@ const memoryExtractor = createMemoryExtractor({
   groqClient: groq,
   persistentMemoryStore,
 });
+const toolAuditLogger = createToolAuditLogger();
+let confirmationSigningSecret;
+try {
+  confirmationSigningSecret = resolveToolConfirmationSecret({
+    explicitSecret: process.env.TOOL_CONFIRMATION_SECRET,
+    jwtSecret: JWT_SECRET,
+    nodeEnv: process.env.NODE_ENV,
+  });
+} catch {
+  console.error("FATAL: Insecure TOOL_CONFIRMATION_SECRET configured in production.");
+  process.exit(1);
+}
+const confirmationService = createConfirmationService({
+  secret: confirmationSigningSecret,
+});
+const toolPolicy = createToolPolicy({
+  confirmationService,
+});
+const toolRegistry = createToolRegistry();
+registerBuiltinTools({
+  toolRegistry,
+  toolPolicy,
+  UserModel: User,
+  SessionModel: Session,
+  persistentMemoryStore,
+});
+toolRegistry.freeze();
+const toolOrchestrator = createToolOrchestrator({
+  toolRegistry,
+  toolPolicy,
+  auditLogger: toolAuditLogger,
+});
 const centralIntelligence = createCentralIntelligence({
   groqClient: groq,
   persistentMemoryStore,
+  toolRegistry,
+  toolPolicy,
+  toolOrchestrator,
 });
 let voiceRoomAudioPipeline = null;
 const apiRateLimits = new Map();
@@ -3443,6 +3487,10 @@ module.exports = {
   persistentMemoryStore,
   memoryExtractor,
   chatIntelligenceAdapter,
+  toolRegistry,
+  toolPolicy,
+  toolOrchestrator,
+  toolAuditLogger,
   app,
   server,
   io,

@@ -6,6 +6,10 @@ const { getLlmModel } = require("../llmConfig");
 function createCentralIntelligence({
   groqClient = null,
   persistentMemoryStore = null,
+  toolRegistry = null,
+  toolPolicy = null,
+  toolOrchestrator = null,
+  toolLimits = undefined,
   defaultModelResolver = getLlmModel,
   defaultTimeoutMs = 15_000,
 } = {}) {
@@ -17,6 +21,10 @@ function createCentralIntelligence({
   const orchestrator = createConversationOrchestrator({
     modelGateway,
     persistentMemoryStore,
+    toolRegistry,
+    toolPolicy,
+    toolOrchestrator,
+    toolLimits,
   });
   return createIntelligenceEngine({ orchestrator });
 }

@@ -153,6 +153,12 @@ const DEFAULT_CHANNEL_CONFIG = Object.freeze({
 });
 
 const DEFAULT_MEMORY_SNAPSHOT_LIMIT = 5;
+const VALID_PERMISSION_REGEX = /^[a-z][a-z0-9_.:-]{1,63}$/;
+const DEFAULT_TOOL_EXECUTION_LIMITS = Object.freeze({
+  maxToolCallsPerTurn: 4,
+  maxRounds: 3,
+  totalToolBudgetMs: 12_000,
+});
 
 function buildSafeError(code, httpStatus, message, retryable = false) {
   return {
@@ -198,9 +204,21 @@ function buildSuccessResponse({
   structured = null,
   finishReason = "stop",
   modelMeta = null,
+  toolResults = [],
   memoryMeta = { readCount: 0 },
   concurrencyMeta = {},
 } = {}) {
+  const safeToolResults = Array.isArray(toolResults)
+    ? toolResults.slice(0, 16).map((item) => ({
+        toolCallId: String(item?.toolCallId || ""),
+        toolName: String(item?.toolName || ""),
+        category: String(item?.category || ""),
+        riskLevel: String(item?.riskLevel || ""),
+        status: String(item?.status || ""),
+        durationMs: Math.max(0, Math.round(Number(item?.durationMs) || 0)),
+      }))
+    : [];
+
   return {
     ok: true,
     requestId: String(requestId || ""),
@@ -212,7 +230,7 @@ function buildSuccessResponse({
       provider: "groq",
       latencyMs: 0,
     },
-    toolResults: [],
+    toolResults: safeToolResults,
     memoryMeta: {
       readCount: Number(memoryMeta?.readCount || 0),
       sessionReadCount: Number(memoryMeta?.sessionReadCount || 0),
@@ -360,8 +378,8 @@ function normalizeIntelligenceRequest(rawRequest) {
 
   const rawConcurrency = isPlainObjectStrict(rawRequest.concurrency) ? rawRequest.concurrency : {};
 
-  // Code-enforced boundaries: only authenticated non-guest non-private Chat may read Session.memorySnapshot;
-  // persistent user memory requires explicit opt-in flag AND channel/consent gating in memoryManager.js; tools disabled.
+  // Code-enforced boundaries: only authenticated non-guest non-private Chat may read Session.memorySnapshot
+  // or invoke authorized tools; persistent user memory requires explicit opt-in & consent gating.
   const canReadMemory = Boolean(
     channel === "chat" && verifiedActorId && !isGuest && !rawAuth.isPrivateMode && rawAuth.allowMemoryRead !== false
   );
@@ -375,6 +393,32 @@ function normalizeIntelligenceRequest(rawRequest) {
         (channel === "voice_room" && rawMetadata?.speakerVisibility === "private") ||
         (channel === "scheduled_ai_call" && rawMetadata?.recordSummary === false))
   );
+  const canExecuteTools = Boolean(
+    channel === "chat" &&
+      verifiedActorId &&
+      !isGuest &&
+      !rawAuth.isPrivateMode &&
+      rawAuth.allowToolExecution === true
+  );
+  const safePermissions = canExecuteTools && Array.isArray(rawAuth.permissions)
+    ? [...new Set(
+        rawAuth.permissions
+          .filter((p) => typeof p === "string" && VALID_PERMISSION_REGEX.test(p.trim()))
+          .map((p) => p.trim())
+      )].slice(0, 32)
+    : [];
+  const rawConf = rawAuth.toolConfirmation;
+  const safeToolConfirmation =
+    canExecuteTools &&
+    isPlainObjectStrict(rawConf) &&
+    !hasUnsafeKeysRecursive(rawConf) &&
+    typeof rawConf.confirmationId === "string" &&
+    typeof rawConf.signature === "string"
+      ? {
+          confirmationId: rawConf.confirmationId.trim().slice(0, 80),
+          signature: rawConf.signature.trim().slice(0, 128),
+        }
+      : null;
 
   const normalizedActorTag =
     typeof rawAuth.actorTag === "string"
@@ -407,7 +451,9 @@ function normalizeIntelligenceRequest(rawRequest) {
         allowMemoryRead: canReadMemory,
         allowPersistentMemoryRead: canReadPersistentMemory,
         allowMemoryWrite: false,
-        allowToolExecution: false,
+        allowToolExecution: canExecuteTools,
+        permissions: safePermissions,
+        toolConfirmation: safeToolConfirmation,
       },
       preferences,
       concurrency: {
@@ -460,6 +506,7 @@ module.exports = {
   FINISH_REASONS,
   DEFAULT_CHANNEL_CONFIG,
   DEFAULT_MEMORY_SNAPSHOT_LIMIT,
+  DEFAULT_TOOL_EXECUTION_LIMITS,
   isPlainObjectStrict,
   hasUnsafeKeysRecursive,
   validateObjectId,

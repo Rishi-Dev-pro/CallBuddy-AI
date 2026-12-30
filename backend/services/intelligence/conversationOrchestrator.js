@@ -1,5 +1,6 @@
 const {
   DEFAULT_MEMORY_SNAPSHOT_LIMIT,
+  DEFAULT_TOOL_EXECUTION_LIMITS,
   normalizeIntelligenceRequest,
   buildSafeError,
   buildErrorResponse,
@@ -10,10 +11,39 @@ const {
   resolvePersistentMemories,
 } = require("./memoryManager");
 const { prepareHistoryMessages } = require("./contextManager");
-const { assemblePromptMessages } = require("./promptAssembler");
+const {
+  assemblePromptMessages,
+  formatToolResultMessage,
+} = require("./promptAssembler");
 const { sanitizeUserInput, sanitizeOutputText } = require("./safetyGuard");
 
-function createConversationOrchestrator({ modelGateway, persistentMemoryStore = null }) {
+function createConversationOrchestrator({
+  modelGateway,
+  persistentMemoryStore = null,
+  toolRegistry = null,
+  toolPolicy = null,
+  toolOrchestrator = null,
+  toolLimits = DEFAULT_TOOL_EXECUTION_LIMITS,
+}) {
+  const maxToolCallsPerTurn = Math.max(
+    1,
+    Math.min(
+      8,
+      Math.floor(Number(toolLimits?.maxToolCallsPerTurn) || DEFAULT_TOOL_EXECUTION_LIMITS.maxToolCallsPerTurn)
+    )
+  );
+  const maxRounds = Math.max(
+    1,
+    Math.min(5, Math.floor(Number(toolLimits?.maxRounds) || DEFAULT_TOOL_EXECUTION_LIMITS.maxRounds))
+  );
+  const totalToolBudgetMs = Math.max(
+    500,
+    Math.min(
+      30_000,
+      Math.floor(Number(toolLimits?.totalToolBudgetMs) || DEFAULT_TOOL_EXECUTION_LIMITS.totalToolBudgetMs)
+    )
+  );
+
   async function executeTurn(rawRequest) {
     const check = normalizeIntelligenceRequest(rawRequest);
     if (!check.valid) {
@@ -82,6 +112,22 @@ function createConversationOrchestrator({ modelGateway, persistentMemoryStore = 
         ? req.channelMetadata.recentMemory
         : "";
 
+    const permittedSpecs =
+      req.auth.allowToolExecution === true && toolRegistry && toolPolicy && toolOrchestrator
+        ? toolRegistry.buildModelToolSpecs(
+            toolPolicy
+              .getPermittedToolsForTurn(toolRegistry, {
+                auth: req.auth,
+                channel: req.channel,
+                conversationId: req.conversationId,
+                channelMetadata: req.channelMetadata,
+                sessionDoc: req.sessionDoc,
+              })
+              .map((t) => t.name)
+          )
+        : [];
+    const toolsEnabled = permittedSpecs.length > 0;
+
     const messages = assemblePromptMessages({
       channel: req.channel,
       inputText: cleanInput,
@@ -96,31 +142,155 @@ function createConversationOrchestrator({ modelGateway, persistentMemoryStore = 
           : null,
       preferences: req.preferences,
       maxInputChars: req.constraints.maxInputChars,
+      toolsEnabled,
     });
 
-    const gatewayResult = await modelGateway.complete({
-      ...(req.constraints.model ? { model: req.constraints.model } : {}),
-      messages,
-      temperature: req.constraints.temperature,
-      maxTokens: req.constraints.maxTokens,
-      responseFormat: req.constraints.format,
-      ...(req.constraints.timeoutMs !== null ? { timeoutMs: req.constraints.timeoutMs } : {}),
-      signal: req.signal,
-    });
+    const conversationMessages = [...messages];
+    const toolResultsSummary = [];
+    const executedCallKeys = new Set();
+    const turnToolCallIds = new Set();
+    let totalToolCallsExecuted = 0;
+    let toolTimeUsedMs = 0;
+    let finalGatewayResult = null;
 
-    if (!gatewayResult.ok) {
+    if (!toolsEnabled) {
+      finalGatewayResult = await modelGateway.complete({
+        ...(req.constraints.model ? { model: req.constraints.model } : {}),
+        messages: conversationMessages,
+        temperature: req.constraints.temperature,
+        maxTokens: req.constraints.maxTokens,
+        responseFormat: req.constraints.format,
+        ...(req.constraints.timeoutMs !== null ? { timeoutMs: req.constraints.timeoutMs } : {}),
+        signal: req.signal,
+      });
+    } else {
+      // Bounded multi-round tool execution loop: maxRounds tool rounds followed by final no-tools synthesis if needed
+      for (let round = 0; round <= maxRounds; round += 1) {
+        if (req.signal?.aborted) {
+          return buildErrorResponse({
+            requestId: req.requestId,
+            finishReason: "aborted",
+            error: buildSafeError("LLM_ABORTED", 499, "AI request was cancelled."),
+            concurrencyMeta: {
+              expectedContextVersion: req.concurrency.expectedContextVersion,
+            },
+          });
+        }
+
+        const allowToolsThisCall =
+          round < maxRounds &&
+          totalToolCallsExecuted < maxToolCallsPerTurn &&
+          toolTimeUsedMs < totalToolBudgetMs;
+        const roundGatewayResult = await modelGateway.complete({
+          ...(req.constraints.model ? { model: req.constraints.model } : {}),
+          messages: conversationMessages,
+          temperature: req.constraints.temperature,
+          maxTokens: req.constraints.maxTokens,
+          responseFormat: req.constraints.format,
+          ...(allowToolsThisCall
+            ? { tools: permittedSpecs, toolChoice: "auto", usedToolCallIds: turnToolCallIds }
+            : {}),
+          ...(req.constraints.timeoutMs !== null ? { timeoutMs: req.constraints.timeoutMs } : {}),
+          signal: req.signal,
+        });
+
+        finalGatewayResult = roundGatewayResult;
+        if (!roundGatewayResult.ok) {
+          break;
+        }
+
+        const modelToolCalls = Array.isArray(roundGatewayResult.toolCalls)
+          ? roundGatewayResult.toolCalls
+          : [];
+
+        // Model answered directly or tools were disabled on synthesis round
+        if (!allowToolsThisCall || modelToolCalls.length === 0) {
+          break;
+        }
+
+        if (roundGatewayResult.assistantMessage) {
+          conversationMessages.push(roundGatewayResult.assistantMessage);
+        }
+
+        for (const tc of modelToolCalls) {
+          if (req.signal?.aborted) {
+            return buildErrorResponse({
+              requestId: req.requestId,
+              finishReason: "aborted",
+              error: buildSafeError("LLM_ABORTED", 499, "AI request was cancelled."),
+              concurrencyMeta: {
+                expectedContextVersion: req.concurrency.expectedContextVersion,
+              },
+            });
+          }
+
+          const remainingBudgetMs = Math.max(0, totalToolBudgetMs - toolTimeUsedMs);
+          const execStartMs = Date.now();
+          const execResult = await toolOrchestrator.executeToolCall(tc, {
+            requestId: req.requestId,
+            channel: req.channel,
+            conversationId: req.conversationId,
+            auth: req.auth,
+            channelMetadata: req.channelMetadata,
+            sessionDoc: req.sessionDoc,
+            confirmation: req.auth.toolConfirmation,
+            turnToolCallsExecuted: totalToolCallsExecuted,
+            maxToolCallsPerTurn,
+            executedCallKeys,
+            remainingBudgetMs,
+            signal: req.signal,
+          });
+          toolTimeUsedMs += Math.max(0, Date.now() - execStartMs);
+          if (execResult.status !== "budget_exceeded") {
+            totalToolCallsExecuted += 1;
+          }
+
+          if (execResult.status === "aborted" || req.signal?.aborted) {
+            return buildErrorResponse({
+              requestId: req.requestId,
+              finishReason: "aborted",
+              error: buildSafeError("LLM_ABORTED", 499, "AI request was cancelled."),
+              concurrencyMeta: {
+                expectedContextVersion: req.concurrency.expectedContextVersion,
+              },
+            });
+          }
+
+          toolResultsSummary.push({
+            toolCallId: execResult.toolCallId,
+            toolName: execResult.toolName,
+            category: execResult.category,
+            riskLevel: execResult.riskLevel,
+            status: execResult.status,
+            durationMs: execResult.durationMs,
+          });
+
+          conversationMessages.push(
+            formatToolResultMessage({
+              toolCallId: execResult.toolCallId,
+              toolName: execResult.toolName,
+              status: execResult.status,
+              data: execResult.ok ? execResult.data : null,
+              error: execResult.ok ? null : execResult.error,
+            })
+          );
+        }
+      }
+    }
+
+    if (!finalGatewayResult || !finalGatewayResult.ok) {
       return buildErrorResponse({
         requestId: req.requestId,
-        finishReason: gatewayResult.finishReason,
-        error: gatewayResult.error,
-        modelMeta: gatewayResult.modelMeta,
+        finishReason: finalGatewayResult?.finishReason || "error",
+        error: finalGatewayResult?.error,
+        modelMeta: finalGatewayResult?.modelMeta,
         concurrencyMeta: {
           expectedContextVersion: req.concurrency.expectedContextVersion,
         },
       });
     }
 
-    const sanitizedText = sanitizeOutputText(gatewayResult.text, {
+    const sanitizedText = sanitizeOutputText(finalGatewayResult.text, {
       stripMarkdown: req.constraints.stripMarkdown,
       maxChars: req.constraints.maxSpokenChars,
     });
@@ -142,8 +312,9 @@ function createConversationOrchestrator({ modelGateway, persistentMemoryStore = 
       requestId: req.requestId,
       text: safeReply,
       structured: null,
-      finishReason: gatewayResult.finishReason,
-      modelMeta: gatewayResult.modelMeta,
+      finishReason: finalGatewayResult.finishReason,
+      modelMeta: finalGatewayResult.modelMeta,
+      toolResults: toolResultsSummary,
       memoryMeta: {
         readCount: sessionMemories.length + persistentMemories.length,
         sessionReadCount: sessionMemories.length,

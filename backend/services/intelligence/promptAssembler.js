@@ -121,6 +121,7 @@ function assemblePromptMessages({
   channelMetadata = null,
   preferences = {},
   maxInputChars = 8000,
+  toolsEnabled = false,
 } = {}) {
   let sessionMemoriesSection = "";
   if (channel === "chat" && Array.isArray(memories) && memories.length > 0) {
@@ -167,6 +168,7 @@ function assemblePromptMessages({
     sessionMemoriesSection,
     userMemoriesSection,
     callerInstructionsSection,
+    toolsEnabled: Boolean(toolsEnabled),
   });
 
   if (channel === "voice_room") {
@@ -254,8 +256,38 @@ function assemblePromptMessages({
   ];
 }
 
+/**
+ * Formats a validated, secret-scrubbed tool execution result as untrusted data for the LLM follow-up round.
+ */
+function formatToolResultMessage({ toolCallId = "", toolName = "", status = "error", data = null, error = null } = {}) {
+  const safeName = escapeXmlAttribute(
+    stripBoundaryTags(stripControlChars(String(toolName || "unknown"), { preserveNewlines: false })).trim().slice(0, 48)
+  );
+  const safeStatus = escapeXmlAttribute(
+    stripBoundaryTags(stripControlChars(String(status || "error"), { preserveNewlines: false })).trim().slice(0, 32)
+  );
+  const bodyObj = error
+    ? { ok: false, error }
+    : { ok: true, data };
+  const rawJson = JSON.stringify(bodyObj);
+  const scrubbed = escapeXmlText(
+    stripBoundaryTags(redactSecrets(stripControlChars(rawJson, { preserveNewlines: true })))
+  );
+  const boundedScrubbed =
+    scrubbed.length > 24000
+      ? `${truncateUtf16Safe(scrubbed, 23980).replace(/&[a-z#0-9]*$/i, "")}...[truncated]`
+      : scrubbed;
+
+  return {
+    role: "tool",
+    tool_call_id: String(toolCallId || ""),
+    content: `<tool_result tool="${safeName}" status="${safeStatus}" trust="untrusted_data">\n${boundedScrubbed}\n</tool_result>`,
+  };
+}
+
 module.exports = {
   assemblePromptMessages,
   formatVoiceRoomUserContent,
   buildScheduledCallPromptParts,
+  formatToolResultMessage,
 };

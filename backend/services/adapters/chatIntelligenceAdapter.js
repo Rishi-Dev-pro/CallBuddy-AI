@@ -2,6 +2,7 @@ const crypto = require("node:crypto");
 const { validateObjectId, withScheduleLocks } = require("../aiCallLocks");
 const { DEFAULT_CHANNEL_CONFIG } = require("../intelligence/contracts");
 const { redactSecrets } = require("../intelligence/safetyGuard");
+const { CHAT_DEFAULT_TOOL_PERMISSIONS } = require("../tools/toolPolicy");
 
 const DEFAULT_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_IDEMPOTENCY_MAX_ENTRIES = 1000;
@@ -172,7 +173,8 @@ function createChatIntelligenceAdapter({
           allowMemoryRead: true,
           allowPersistentMemoryRead: session.type === "text",
           allowMemoryWrite: false,
-          allowToolExecution: false,
+          allowToolExecution: session.type === "text",
+          permissions: session.type === "text" ? [...CHAT_DEFAULT_TOOL_PERMISSIONS] : [],
         },
         concurrency: {
           idempotencyKey: cleanIdemKey,

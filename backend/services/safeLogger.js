@@ -133,6 +133,7 @@ function logSafeError(label, error, context = {}, logger = console) {
 }
 
 module.exports = {
+  sanitizeLogToken,
   sanitizeLogError,
   logSafeError,
 };

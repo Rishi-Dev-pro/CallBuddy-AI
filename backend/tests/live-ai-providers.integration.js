@@ -268,4 +268,50 @@ test("Live Provider Integration Suite (opt-in RUN_LIVE_AI_TESTS=true)", { skip: 
     }
     assert.deepEqual(parseExtractionResponse("invalid"), []);
   });
+
+  await t.test("D1.7 Live Chat Tool Registry Integration via Groq LLM (fail-safe tool loop)", async () => {
+    const { createToolRegistry } = require("../services/tools/toolRegistry");
+    const { createToolPolicy } = require("../services/tools/toolPolicy");
+    const { createToolAuditLogger } = require("../services/tools/toolAuditLogger");
+    const { createToolOrchestrator } = require("../services/tools/toolOrchestrator");
+    const { registerBuiltinTools } = require("../services/tools/builtinTools");
+
+    const auditLogger = createToolAuditLogger();
+    const policy = createToolPolicy();
+    const registry = createToolRegistry();
+    registerBuiltinTools({ toolRegistry: registry, toolPolicy: policy });
+    registry.freeze();
+    const orchestrator = createToolOrchestrator({ toolRegistry: registry, toolPolicy: policy, auditLogger });
+
+    const toolEngine = createCentralIntelligence({
+      groqClient,
+      toolRegistry: registry,
+      toolPolicy: policy,
+      toolOrchestrator: orchestrator,
+    });
+
+    const res = await toolEngine.generateTurn({
+      requestId: "live-tool-1",
+      channel: "chat",
+      conversationId: "64b000000000000000000902",
+      auth: {
+        actorUserId: "64b000000000000000000903",
+        isGuest: false,
+        allowToolExecution: true,
+        permissions: ["system:capabilities.read"],
+      },
+      input: {
+        text: "Call the get_app_capabilities tool once and summarize the active model and modes in one sentence.",
+      },
+      preferences: { style: "concise" },
+    });
+
+    assert.equal(res.ok, true, `Live tool chat failed: ${res.error?.code} ${res.error?.message}`);
+    assert.ok(res.text.length > 0);
+    redactKeyLeakCheck(res.text, apiKey);
+    if (res.toolResults.length > 0) {
+      assert.equal(res.toolResults[0].toolName, "get_app_capabilities");
+      assert.equal(res.toolResults[0].status, "success");
+    }
+  });
 });
