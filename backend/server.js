@@ -3335,6 +3335,7 @@ if (require.main === module) {
     presenceRegistry,
     aiMediaBridge,
     groqClient: groq,
+    intelligenceEngine: centralIntelligence,
     speechProvider,
   });
   const aiCallWorker = createAiCallWorker({

@@ -1,6 +1,12 @@
+const crypto = require("node:crypto");
 const { EventEmitter } = require("node:events");
 const { createAiAudioInput } = require("./aiAudioInput");
 const { createAiAudioOutput } = require("./aiAudioOutput");
+const {
+  redactSecrets,
+  stripControlChars,
+  truncateUtf16Safe,
+} = require("./intelligence/safetyGuard");
 
 const DEFAULT_MAX_CALL_DURATION_MS = 300000; // 5 minutes
 const DEFAULT_MAX_SILENCE_PROMPTS = 2;
@@ -17,9 +23,44 @@ function isAbortLikeError(err) {
     err &&
       (err.name === "AbortError" ||
         err.code === "ABORT_ERR" ||
+        err.code === "LLM_ABORTED" ||
         err.code === "TTS_ABORTED" ||
         err.code === "STT_ABORTED")
   );
+}
+
+function sanitizeSafeErrorText(errOrMessage, maxChars = 200) {
+  const raw =
+    typeof errOrMessage === "string" ? errOrMessage : String(errOrMessage?.message || errOrMessage || "");
+  const boundedRaw = truncateUtf16Safe(raw, Math.max(maxChars * 4, 1600));
+  const clean = redactSecrets(stripControlChars(boundedRaw, { preserveNewlines: false }))
+    .replace(/\s+/g, " ")
+    .trim();
+  return truncateUtf16Safe(clean, maxChars).trim();
+}
+
+/**
+ * Maps internal session substates onto frontend-compatible `aiState` state tokens
+ * while preserving explicit granular `detailState` & `turnLifecycle` telemetry.
+ */
+function toPublicAiState(detailState) {
+  switch (detailState) {
+    case "speaking":
+    case "tts_synthesizing":
+      return "speaking";
+    case "thinking":
+    case "transcribing":
+      return "thinking";
+    case "ended":
+    case "ending":
+      return "ended";
+    case "interrupted":
+    case "listening":
+    case "idle":
+    case "connecting":
+    default:
+      return "listening";
+  }
 }
 
 /**
@@ -35,12 +76,15 @@ function createAiConversationSession({
   voiceId = "default",
   audioInput = null,
   audioOutput = null,
+  isCallActive = () => true,
   maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
   maxSilencePrompts = DEFAULT_MAX_SILENCE_PROMPTS,
   audioInputOptions = {},
   audioOutputOptions = {},
 } = {}) {
   const emitter = new EventEmitter();
+  const safeCallId =
+    stripControlChars(String(callId || ""), { preserveNewlines: false }).trim() || "unknown";
 
   const input =
     audioInput ||
@@ -54,7 +98,10 @@ function createAiConversationSession({
     audioOutput ||
     createAiAudioOutput({
       sendOpusFrame: (opusBuf, meta) => {
-        mediaPeer?.sendOpusFrame(opusBuf, meta);
+        if (!mediaPeer || typeof mediaPeer.sendOpusFrame !== "function") {
+          return false;
+        }
+        return mediaPeer.sendOpusFrame(opusBuf, meta) !== false;
       },
       ...audioOutputOptions,
     });
@@ -62,15 +109,57 @@ function createAiConversationSession({
   let closed = false;
   let started = false;
   let turnGeneration = 0;
-  let activeResponseAbort = null;
+  let activeTurn = null;
   let durationTimer = null;
   let silencePromptCount = 0;
   let startTimeMs = null;
+  let currentPublicState = "connecting";
+  let currentDetailState = "connecting";
+  let activeOutputFailureReason = null;
 
-  function emitAiState(state, extra = {}) {
+  function createTurnId() {
+    return `turn_${crypto.randomUUID()}`;
+  }
+
+  function emitTurnLifecycle(turnId, stage, extra = {}) {
+    emitter.emit("turnLifecycle", {
+      callId,
+      turnId,
+      stage,
+      timestamp: Date.now(),
+      ...extra,
+    });
+  }
+
+  function emitCancelledBeforePlayback(turnMeta, text, reason) {
+    if (!turnMeta || turnMeta.playbackStarted || turnMeta.cancelledRecorded) {
+      return false;
+    }
+    turnMeta.cancelledRecorded = true;
+    const recorded = conversationEngine?.recordCancelledTurn?.({
+      turnId: turnMeta.turnId,
+      role: "assistant",
+      content: text || "",
+      reason: reason || "cancelled_before_playback",
+    });
+    if (recorded !== false) {
+      emitTurnLifecycle(turnMeta.turnId, "cancelled_before_playback", {
+        reason: reason || "cancelled_before_playback",
+        playbackConfirmed: false,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  function emitAiState(detailState, extra = {}) {
+    const publicState = toPublicAiState(detailState);
+    currentPublicState = publicState;
+    currentDetailState = detailState;
     emitter.emit("aiState", {
       callId,
-      state, // "connecting" | "listening" | "thinking" | "speaking" | "ended"
+      state: publicState,
+      detailState,
       ...extra,
     });
   }
@@ -79,76 +168,257 @@ function createAiConversationSession({
     if (emitter.listenerCount("error") > 0) {
       emitter.emit("error", err);
     } else {
-      console.error(`AI conversation session error (${callId || "unknown"}):`, {
-        code: err?.code,
+      console.error(`AI conversation session error (${safeCallId}):`, {
+        code: err?.code
+          ? stripControlChars(String(err.code), { preserveNewlines: false }).slice(0, 64)
+          : undefined,
         status: err?.status,
-        message: String(err?.message || err || "")
-          .replace(/\b(gsk_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,})\b/gi, "[REDACTED_KEY]")
-          .slice(0, 200),
+        message: sanitizeSafeErrorText(err, 200),
       });
     }
   }
 
-  function cancelInFlightOutput(reason = "barge_in") {
-    turnGeneration += 1;
-    if (activeResponseAbort) {
-      activeResponseAbort.abort(createSessionAbortError(reason));
-      activeResponseAbort = null;
-    }
-    output.interrupt(reason);
-    input.setAssistantSpeaking(false);
+  function isTurnCurrent(gen, turnId, controller) {
+    return (
+      !closed &&
+      Boolean(isCallActive()) &&
+      gen === turnGeneration &&
+      activeTurn?.turnId === turnId &&
+      !controller?.signal?.aborted
+    );
   }
 
-  async function speakText(text, generationAtStart) {
-    if (closed || generationAtStart !== turnGeneration || !text) {
-      return { completed: false, interrupted: true };
+  function cancelInFlightOutput(reason = "barge_in") {
+    turnGeneration += 1;
+    const prevTurn = activeTurn;
+    activeTurn = null;
+
+    if (prevTurn) {
+      prevTurn.cancelledReason = reason;
+      if (prevTurn.controller && !prevTurn.controller.signal.aborted) {
+        prevTurn.controller.abort(createSessionAbortError(reason));
+      }
+      if (prevTurn.pendingReply && !prevTurn.playbackStarted) {
+        emitCancelledBeforePlayback(
+          prevTurn,
+          prevTurn.pendingReply.reply || "",
+          activeOutputFailureReason || "cancelled_before_playback"
+        );
+        prevTurn.pendingReply = null;
+      } else if (prevTurn.pendingReply && prevTurn.playbackStarted) {
+        const syncedFramesSent = Number(prevTurn.framesSent || 1);
+        const syncedTotalFrames = Number(prevTurn.totalFrames || syncedFramesSent);
+        const isOutputErr = Boolean(activeOutputFailureReason);
+        const nextStatus = isOutputErr ? "failed" : "playback_interrupted";
+        conversationEngine?.commitAssistantTurn?.({
+          turnId: prevTurn.turnId,
+          reply: prevTurn.pendingReply.reply || "",
+          shouldEndCall: Boolean(prevTurn.pendingReply.shouldEndCall),
+          outcomeStatus: prevTurn.pendingReply.outcomeStatus || "",
+          summary: prevTurn.pendingReply.summary || "",
+          deliveryStatus: nextStatus,
+          playbackConfirmed: false,
+          framesSent: syncedFramesSent,
+          totalFrames: syncedTotalFrames,
+        });
+        if (isOutputErr) {
+          emitTurnLifecycle(prevTurn.turnId, "failed", {
+            framesSent: syncedFramesSent,
+            totalFrames: syncedTotalFrames,
+            playbackConfirmed: false,
+          });
+        }
+        prevTurn.pendingReply = null;
+      }
     }
 
-    const controller = new AbortController();
-    activeResponseAbort = controller;
+    output.interrupt(reason, prevTurn?.turnId || null);
+    input.setAssistantSpeaking(false);
+    return Boolean(prevTurn);
+  }
+
+  async function speakText(turnMeta, { replyPayload, emitTranscript = true } = {}) {
+    const { turnId, gen, controller } = turnMeta;
+    const text = replyPayload?.reply || "";
+    if (!isTurnCurrent(gen, turnId, controller) || !text) {
+      if (text) {
+        emitCancelledBeforePlayback(turnMeta, text, "cancelled_before_playback");
+      }
+      return { completed: false, interrupted: true, cancelledBeforePlayback: true };
+    }
 
     try {
-      emitAiState("speaking", { textPreviewLength: text.length });
+      turnMeta.stage = "tts_synthesizing";
+      emitTurnLifecycle(turnId, "tts_synthesizing", { playbackConfirmed: false });
+      emitAiState("tts_synthesizing", { turnId, textPreviewLength: text.length });
+
       const synth = await textToSpeech.synthesizeSpeech(text, {
         voiceId,
         signal: controller.signal,
       });
 
-      if (closed || generationAtStart !== turnGeneration || controller.signal.aborted || !synth) {
-        return { completed: false, interrupted: true };
+      if (!isTurnCurrent(gen, turnId, controller) || !synth?.wavBuffer) {
+        emitCancelledBeforePlayback(
+          turnMeta,
+          text,
+          !isCallActive() ? "call_inactive_before_playback" : "cancelled_before_playback"
+        );
+        turnMeta.pendingReply = null;
+        return { completed: false, interrupted: true, cancelledBeforePlayback: true };
       }
 
+      turnMeta.stage = "speaking";
       input.setAssistantSpeaking(true);
-      const playback = await output.playWav(synth.wavBuffer);
-      if (!closed && generationAtStart === turnGeneration) {
+      emitAiState("speaking", { turnId, textPreviewLength: text.length });
+
+      const playback = await output.playWav(synth.wavBuffer, {
+        turnId,
+        signal: controller.signal,
+        onFrameSent: ({ framesSent, totalFrames }) => {
+          turnMeta.framesSent = framesSent;
+          turnMeta.totalFrames = totalFrames;
+        },
+        onFirstFrameSent: ({ totalFrames }) => {
+          turnMeta.playbackStarted = true;
+          turnMeta.framesSent = Math.max(1, Number(turnMeta.framesSent || 0));
+          turnMeta.totalFrames = totalFrames;
+          conversationEngine?.commitAssistantTurn?.({
+            turnId,
+            reply: text,
+            shouldEndCall: Boolean(replyPayload?.shouldEndCall),
+            outcomeStatus: replyPayload?.outcomeStatus || "",
+            summary: replyPayload?.summary || "",
+            deliveryStatus: "playback_started",
+            playbackConfirmed: false,
+            framesSent: 1,
+            totalFrames,
+          });
+          emitTurnLifecycle(turnId, "playback_started", {
+            totalFrames,
+            playbackConfirmed: false,
+          });
+        },
+      });
+
+      if (!closed && gen === turnGeneration) {
         input.setAssistantSpeaking(false);
-        if (!playback.interrupted && !playback.closed && !playback.error) {
-          emitAiState("listening");
-        }
+      }
+
+      const framesSent = Number(playback?.framesSent || 0);
+      const totalFrames = Number(playback?.totalFrames || 0);
+
+      if (framesSent === 0) {
+        emitCancelledBeforePlayback(
+          turnMeta,
+          text,
+          playback?.reason || "cancelled_before_playback"
+        );
+        turnMeta.pendingReply = null;
+        return {
+          completed: false,
+          interrupted: Boolean(playback?.interrupted),
+          cancelledBeforePlayback: true,
+          error: playback?.error || null,
+        };
+      }
+
+      const deliveryStatus = playback?.interrupted
+        ? "playback_interrupted"
+        : playback?.error
+        ? "failed"
+        : "playback_submitted";
+
+      const alreadyFinalizedOnError = Boolean(playback?.error && turnMeta.pendingReply === null);
+      conversationEngine?.commitAssistantTurn?.({
+        turnId,
+        reply: text,
+        shouldEndCall: Boolean(replyPayload?.shouldEndCall),
+        outcomeStatus: replyPayload?.outcomeStatus || "",
+        summary: replyPayload?.summary || "",
+        deliveryStatus,
+        playbackConfirmed: false,
+        framesSent,
+        totalFrames,
+      });
+      // Clear pendingReply BEFORE emitting synchronous events so downstream listeners cannot downgrade this turn
+      turnMeta.pendingReply = null;
+
+      if (!alreadyFinalizedOnError) {
+        emitTurnLifecycle(turnId, deliveryStatus, {
+          framesSent,
+          totalFrames,
+          playbackConfirmed: false,
+        });
+      }
+
+      if (
+        emitTranscript &&
+        !closed &&
+        (deliveryStatus === "playback_submitted" || deliveryStatus === "playback_interrupted")
+      ) {
+        emitter.emit("transcript", {
+          callId,
+          turnId,
+          speaker: "ai",
+          text,
+          deliveryStatus,
+          playbackConfirmed: false,
+          framesSent,
+          totalFrames,
+        });
+      }
+
+      if (!closed && gen === turnGeneration && !playback?.interrupted && !playback?.closed && !playback?.error) {
+        emitAiState("listening");
       }
 
       return {
-        completed: !playback.interrupted && !playback.closed && !playback.error,
-        interrupted: Boolean(playback.interrupted),
-        error: playback.error || null,
+        completed: !playback?.interrupted && !playback?.closed && !playback?.error,
+        interrupted: Boolean(playback?.interrupted),
+        cancelledBeforePlayback: false,
+        error: playback?.error || null,
       };
     } catch (err) {
-      if (generationAtStart === turnGeneration) {
+      if (gen === turnGeneration) {
         input.setAssistantSpeaking(false);
       }
-      if (isAbortLikeError(err) || generationAtStart !== turnGeneration) {
-        return { completed: false, interrupted: true };
+      if (isAbortLikeError(err) || !isTurnCurrent(gen, turnId, controller)) {
+        emitCancelledBeforePlayback(
+          turnMeta,
+          text,
+          !isCallActive() ? "call_inactive_before_playback" : "cancelled_before_playback"
+        );
+        turnMeta.pendingReply = null;
+        return { completed: false, interrupted: true, cancelledBeforePlayback: true };
       }
+      emitCancelledBeforePlayback(turnMeta, text, err?.code || "tts_failed");
+      turnMeta.pendingReply = null;
       throw err;
-    } finally {
-      if (activeResponseAbort === controller) {
-        activeResponseAbort = null;
-      }
     }
+  }
+
+  async function handleInactiveTerminationIfNeeded(turnMeta) {
+    if (!closed && !isCallActive()) {
+      if (turnMeta?.pendingReply && !turnMeta.playbackStarted) {
+        emitCancelledBeforePlayback(
+          turnMeta,
+          turnMeta.pendingReply.reply || "",
+          "call_inactive_before_playback"
+        );
+        turnMeta.pendingReply = null;
+      }
+      await finish("ended_inactive");
+      return true;
+    }
+    return false;
   }
 
   async function handleStart() {
     if (started || closed) return;
+    if (!isCallActive()) {
+      await finish("ended_inactive");
+      return;
+    }
     started = true;
     startTimeMs = Date.now();
 
@@ -162,17 +432,53 @@ function createAiConversationSession({
     }
 
     const gen = ++turnGeneration;
+    const turnId = createTurnId();
     const controller = new AbortController();
-    activeResponseAbort = controller;
+    const turnMeta = {
+      turnId,
+      gen,
+      controller,
+      stage: "thinking",
+      pendingReply: null,
+      playbackStarted: false,
+      cancelledRecorded: false,
+    };
+    activeTurn = turnMeta;
 
     try {
-      emitAiState("thinking");
+      emitAiState("thinking", { turnId });
       const opening = await conversationEngine.generateOpeningTurn({
         signal: controller.signal,
+        deferCommit: true,
+        turnId,
       });
-      if (closed || gen !== turnGeneration || !opening?.reply) return;
 
-      const spoken = await speakText(opening.reply, gen);
+      if (opening?.reply) {
+        turnMeta.pendingReply = opening;
+      }
+
+      if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+        return;
+      }
+
+      if (closed || gen !== turnGeneration || activeTurn !== turnMeta || !opening?.reply) {
+        if (opening?.reply) {
+          emitCancelledBeforePlayback(turnMeta, opening.reply, "cancelled_before_playback");
+          turnMeta.pendingReply = null;
+        }
+        return;
+      }
+
+      const spoken = await speakText(turnMeta, {
+        replyPayload: opening,
+        emitTranscript: false,
+      });
+      turnMeta.pendingReply = null;
+
+      if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+        return;
+      }
+
       if (spoken.error && !closed && gen === turnGeneration) {
         const audioErr = new Error(spoken.error);
         audioErr.code = "AI_MEDIA_FAILURE";
@@ -184,64 +490,111 @@ function createAiConversationSession({
         await finish("completed");
       }
     } catch (err) {
+      if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+        return;
+      }
       if (!closed && gen === turnGeneration && !isAbortLikeError(err)) {
         safeEmitSessionError(err);
         await finish("failed", err);
       }
     } finally {
-      if (activeResponseAbort === controller) {
-        activeResponseAbort = null;
+      if (activeTurn === turnMeta) {
+        activeTurn = null;
       }
     }
   }
 
   async function handleUtterance(utterance) {
-    if (closed) return;
+    if (closed || !isCallActive()) return;
     silencePromptCount = 0;
 
-    // Supersede any stale output/thinking turn when a fresh utterance is submitted
     cancelInFlightOutput("new_utterance");
     const gen = ++turnGeneration;
+    const turnId = createTurnId();
     const controller = new AbortController();
-    activeResponseAbort = controller;
+    const turnMeta = {
+      turnId,
+      gen,
+      controller,
+      stage: "transcribing",
+      pendingReply: null,
+      playbackStarted: false,
+      cancelledRecorded: false,
+    };
+    activeTurn = turnMeta;
 
     try {
-      emitAiState("thinking");
-      const stt = await speechRecognition.transcribeUtterance(utterance.wavBuffer, {
+      emitAiState("transcribing", { turnId });
+      const sttRaw = await speechRecognition.transcribeUtterance(utterance.wavBuffer, {
         signal: controller.signal,
       });
+      const stt = typeof sttRaw === "string" ? { text: sttRaw } : sttRaw;
 
-      if (closed || gen !== turnGeneration) return;
+      if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+        return;
+      }
+      if (closed || gen !== turnGeneration || activeTurn !== turnMeta || controller.signal.aborted) {
+        return;
+      }
 
-      if (!stt || !stt.text) {
+      if (!stt || !stt.text || !String(stt.text).trim()) {
         emitAiState("listening");
         return;
       }
 
-      emitter.emit("transcript", {
-        callId,
-        speaker: "human",
-        text: stt.text,
-      });
+      turnMeta.stage = "thinking";
+      emitAiState("thinking", { turnId });
 
-      const reply = await conversationEngine.generateReply(stt.text, {
+      const cleanSpeechText = String(stt.text).trim();
+      const reply = await conversationEngine.generateReply(cleanSpeechText, {
         signal: controller.signal,
+        deferCommit: true,
+        turnId,
+        commitUserOnGenerate: false,
       });
 
-      if (closed || gen !== turnGeneration || !reply) {
-        if (!closed && gen === turnGeneration) {
-          emitAiState("listening");
+      if (reply?.reply) {
+        turnMeta.pendingReply = reply;
+      }
+
+      if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+        return;
+      }
+
+      if (closed || gen !== turnGeneration || activeTurn !== turnMeta || controller.signal.aborted) {
+        if (reply?.reply) {
+          emitCancelledBeforePlayback(turnMeta, reply.reply, "cancelled_before_playback");
+          turnMeta.pendingReply = null;
         }
         return;
       }
 
-      emitter.emit("transcript", {
-        callId,
-        speaker: "ai",
-        text: reply.reply,
+      conversationEngine?.recordUserSpeechTurn?.(cleanSpeechText, {
+        turnId: `usr_${turnId}`,
       });
 
-      const playback = await speakText(reply.reply, gen);
+      emitter.emit("transcript", {
+        callId,
+        turnId,
+        speaker: "human",
+        text: cleanSpeechText,
+      });
+
+      if (!reply?.reply) {
+        emitAiState("listening");
+        return;
+      }
+
+      const playback = await speakText(turnMeta, {
+        replyPayload: reply,
+        emitTranscript: true,
+      });
+      turnMeta.pendingReply = null;
+
+      if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+        return;
+      }
+
       if (playback.error && !closed && gen === turnGeneration) {
         const audioErr = new Error(playback.error);
         audioErr.code = "AI_MEDIA_FAILURE";
@@ -253,11 +606,19 @@ function createAiConversationSession({
         await finish("completed");
       }
     } catch (err) {
+      if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+        return;
+      }
       if (!closed && gen === turnGeneration && !isAbortLikeError(err)) {
         safeEmitSessionError(err);
         const isFatalProviderError =
           err?.retryable === false &&
-          (String(err?.code || "").startsWith("TTS_") || err?.status === 401 || err?.status === 403);
+          (String(err?.code || "").startsWith("TTS_") ||
+            err?.code === "LLM_AUTH_FAILED" ||
+            err?.code === "UNAUTHENTICATED" ||
+            err?.code === "LLM_UNCONFIGURED" ||
+            err?.status === 401 ||
+            err?.status === 403);
         if (isFatalProviderError) {
           await finish("failed", err);
         } else {
@@ -265,53 +626,115 @@ function createAiConversationSession({
         }
       }
     } finally {
-      if (activeResponseAbort === controller) {
-        activeResponseAbort = null;
+      if (activeTurn === turnMeta) {
+        activeTurn = null;
       }
     }
   }
 
   async function handleSilenceTimeout() {
-    if (closed || output.isSpeaking() || activeResponseAbort) return;
+    if (closed || !started || !isCallActive() || output.isSpeaking() || activeTurn) return;
 
     silencePromptCount += 1;
     const gen = ++turnGeneration;
-
-    if (silencePromptCount >= maxSilencePrompts) {
-      try {
-        await speakText("Since I didn't hear back, I will end the call now. Goodbye.", gen);
-      } catch {
-        // Ignore TTS failure on timeout close
-      }
-      if (!closed && gen === turnGeneration) {
-        const stats = conversationEngine.getStats();
-        await finish(stats.userTurns > 0 ? "completed" : "unanswered");
-      }
-      return;
-    }
+    const turnId = createTurnId();
+    const controller = new AbortController();
+    const turnMeta = {
+      turnId,
+      gen,
+      controller,
+      stage: "tts_synthesizing",
+      pendingReply: null,
+      playbackStarted: false,
+      cancelledRecorded: false,
+    };
+    activeTurn = turnMeta;
 
     try {
-      await speakText("Hello, are you still there?", gen);
-    } catch {
-      // Ignore transient prompt failure
+      if (silencePromptCount >= maxSilencePrompts) {
+        const finalPayload = {
+          reply: "Since I didn't hear back, I will end the call now. Goodbye.",
+          shouldEndCall: true,
+        };
+        turnMeta.pendingReply = finalPayload;
+        try {
+          await speakText(turnMeta, {
+            replyPayload: finalPayload,
+            emitTranscript: false,
+          });
+        } catch {
+          // Ignore TTS failure on timeout close
+        }
+        turnMeta.pendingReply = null;
+        if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+          return;
+        }
+        if (!closed && gen === turnGeneration) {
+          const stats = conversationEngine.getStats();
+          await finish(stats.userTurns > 0 ? "completed" : "unanswered");
+        }
+        return;
+      }
+
+      const checkPayload = {
+        reply: "Hello, are you still there?",
+        shouldEndCall: false,
+      };
+      turnMeta.pendingReply = checkPayload;
+      try {
+        const promptPlayback = await speakText(turnMeta, {
+          replyPayload: checkPayload,
+          emitTranscript: false,
+        });
+        turnMeta.pendingReply = null;
+        if (await handleInactiveTerminationIfNeeded(turnMeta)) {
+          return;
+        }
+        if (promptPlayback?.error && !closed && gen === turnGeneration) {
+          const audioErr = new Error(promptPlayback.error);
+          audioErr.code = "AI_MEDIA_FAILURE";
+          safeEmitSessionError(audioErr);
+          await finish("failed", audioErr);
+        }
+      } catch {
+        // Ignore transient prompt failure
+      }
+    } finally {
+      if (activeTurn === turnMeta) {
+        activeTurn = null;
+      }
     }
   }
 
-  // Wire event listeners cleanly
   const onOpusPacket = ({ payload }) => {
+    if (closed) return;
     input.pushOpusPacket(payload);
   };
+  const onSpeechStart = () => {
+    if (closed) return;
+    if (
+      activeTurn &&
+      (activeTurn.stage === "thinking" || activeTurn.stage === "tts_synthesizing")
+    ) {
+      cancelInFlightOutput("speech_start_barge_in");
+      emitAiState("interrupted", { interrupted: true });
+    }
+  };
   const onBargeIn = () => {
+    if (closed) return;
     cancelInFlightOutput("barge_in");
-    emitAiState("listening", { interrupted: true });
+    emitAiState("interrupted", { interrupted: true });
   };
   const onUtterance = (utterance) => {
+    if (closed) return;
     void handleUtterance(utterance);
   };
   const onSilenceTimeout = () => {
+    if (closed) return;
     void handleSilenceTimeout();
   };
   const onPeerConnected = () => {
+    if (closed) return;
     void handleStart();
   };
   const onPeerFailed = () => {
@@ -326,7 +749,14 @@ function createAiConversationSession({
   };
   const onOutputError = (err) => {
     safeEmitSessionError(err);
-    void finish("failed", err);
+    activeOutputFailureReason =
+      stripControlChars(String(err?.code || "send_error"), { preserveNewlines: false }).slice(0, 64) ||
+      "send_error";
+    try {
+      void finish("failed", err);
+    } finally {
+      activeOutputFailureReason = null;
+    }
   };
   const onInputDecodeError = () => {
     // Non-fatal packet decode artifact; dropped individually by input pipeline
@@ -340,6 +770,7 @@ function createAiConversationSession({
 
   output.on("error", onOutputError);
 
+  input.on("speechStart", onSpeechStart);
   input.on("bargeIn", onBargeIn);
   input.on("utterance", onUtterance);
   input.on("silenceTimeout", onSilenceTimeout);
@@ -364,6 +795,7 @@ function createAiConversationSession({
 
     output.off?.("error", onOutputError);
 
+    input.off?.("speechStart", onSpeechStart);
     input.off?.("bargeIn", onBargeIn);
     input.off?.("utterance", onUtterance);
     input.off?.("silenceTimeout", onSilenceTimeout);
@@ -371,7 +803,11 @@ function createAiConversationSession({
 
     output.close();
     input.close();
-    await mediaPeer?.close?.();
+    try {
+      await mediaPeer?.close?.();
+    } catch {
+      // Ignore WebRTC close errors during teardown
+    }
 
     const durationMs = startTimeMs ? Math.max(0, Date.now() - startTimeMs) : 0;
     const outcome = conversationEngine.getOutcome({ terminatedReason: reason });
@@ -381,8 +817,10 @@ function createAiConversationSession({
       callId,
       reason,
       durationMs,
-      error: error ? String(error.message || error) : null,
-      errorCode: error?.code ? String(error.code) : "",
+      error: error ? sanitizeSafeErrorText(error, 200) : null,
+      errorCode: error?.code
+        ? stripControlChars(String(error.code), { preserveNewlines: false }).slice(0, 64)
+        : "",
       ...outcome,
     };
     emitter.emit("ended", result);
@@ -395,6 +833,16 @@ function createAiConversationSession({
     close: finish,
     interrupt: cancelInFlightOutput,
     isClosed: () => closed,
+    getState: () => ({
+      callId,
+      state: currentPublicState,
+      detailState: currentDetailState,
+      activeTurnId: activeTurn?.turnId || null,
+      activeTurnStage: activeTurn?.stage || null,
+      turnGeneration,
+      closed,
+      started,
+    }),
   });
 }
 

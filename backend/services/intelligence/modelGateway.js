@@ -68,6 +68,7 @@ function createModelGateway({
     messages = [],
     temperature = 0.7,
     maxTokens = 150,
+    responseFormat = "text",
     timeoutMs = defaultTimeoutMs,
     signal: externalSignal = null,
     fallbackErrorMessage = "Something went wrong while talking to CallBuddy AI.",
@@ -104,15 +105,32 @@ function createModelGateway({
     }
 
     try {
-      const completion = await groqClient.chat.completions.create(
-        {
-          model: resolvedModel,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-        },
-        { signal }
-      );
+      const requestPayload = {
+        model: resolvedModel,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        ...(responseFormat === "json_object" ? { response_format: { type: "json_object" } } : {}),
+      };
+      let completion;
+      try {
+        completion = await groqClient.chat.completions.create(requestPayload, { signal });
+      } catch (err) {
+        const errStatus = Number(err?.status || err?.statusCode || 0);
+        const errMsg = String(err?.error?.message || err?.message || "");
+        const isResponseFormatUnsupported =
+          responseFormat === "json_object" &&
+          errStatus === 400 &&
+          (err?.error?.param === "response_format" || /response_format|json_object/i.test(errMsg)) &&
+          !signal.aborted;
+        if (isResponseFormatUnsupported) {
+          const fallbackPayload = { ...requestPayload };
+          delete fallbackPayload.response_format;
+          completion = await groqClient.chat.completions.create(fallbackPayload, { signal });
+        } else {
+          throw err;
+        }
+      }
 
       const latencyMs = Math.max(0, Date.now() - startMs);
       const choice = completion?.choices?.[0];

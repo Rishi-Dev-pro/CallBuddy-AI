@@ -1,213 +1,45 @@
-const { getLlmModel } = require("./llmConfig");
-const { AI_CALL_CATEGORIES } = require("./aiCallValidation");
-const { DEFAULT_CHANNEL_CONFIG } = require("./intelligence/contracts");
+const crypto = require("node:crypto");
 const { buildSystemPrompt } = require("./intelligence/personalityIdentity");
-const { createModelGateway } = require("./intelligence/modelGateway");
+const { DEFAULT_CHANNEL_CONFIG } = require("./intelligence/contracts");
+const { buildScheduledCallPromptParts } = require("./intelligence/promptAssembler");
+const { escapeXmlText, redactSecrets, stripControlChars, truncateUtf16Safe } = require("./intelligence/safetyGuard");
+const { TAG_REGEX } = require("./identity");
+const { AI_CALL_CATEGORIES } = require("./aiCallValidation");
 const {
-  escapeXmlText,
-  redactSecrets,
-  stripControlChars,
-} = require("./intelligence/safetyGuard");
+  createScheduledCallIntelligenceAdapter,
+  parseScheduledCallTurnResponse,
+  enforceHonestCallIdentity,
+} = require("./adapters/scheduledCallIntelligenceAdapter");
 
 const DEFAULT_LLM_TIMEOUT_MS = DEFAULT_CHANNEL_CONFIG.scheduled_ai_call.timeoutMs;
 const DEFAULT_MAX_TURNS = 8;
-const MAX_INPUT_SPEECH_CHARS = DEFAULT_CHANNEL_CONFIG.scheduled_ai_call.maxInputChars;
-const MAX_SPOKEN_CHARS = 450;
-const MAX_SUMMARY_CHARS = 400;
-const VALID_LLM_OUTCOMES = new Set(["acknowledged", "declined", "follow_up_needed"]);
-const VALID_CATEGORIES = new Set(AI_CALL_CATEGORIES);
-const VALID_TAG_REGEX = /^[a-z0-9_]{3,24}$/i;
+const ALLOWED_CATEGORY_SET = new Set(AI_CALL_CATEGORIES);
+const DELIVERY_STATE_RANK = Object.freeze({
+  playback_started: 1,
+  playback_interrupted: 2,
+  failed: 3,
+  playback_submitted: 4,
+});
 
 function escapeXmlDelimiters(text = "") {
-  const cleanControls = stripControlChars(String(text || ""), { preserveNewlines: true }).replace(
-    /\r/g,
-    " "
-  );
-  return escapeXmlText(redactSecrets(cleanControls)).trim();
-}
-
-function stripMarkdownAndControl(text = "") {
-  return redactSecrets(stripControlChars(String(text || ""), { preserveNewlines: false }))
-    .replace(/[*_`#>~]/g, "")
-    .replace(/\s+/g, " ")
+  const clean = redactSecrets(
+    stripControlChars(String(text || ""), { preserveNewlines: true })
+  )
+    .replace(/\r/g, " ")
     .trim();
-}
-
-function sanitizeCallTagDisplay(rawTag, fallback) {
-  const bare = String(rawTag || "").trim().replace(/^@/, "").toLowerCase();
-  return VALID_TAG_REGEX.test(bare) ? `@${bare}` : fallback;
-}
-
-function hasNegatedIdentityClaim(cleanText = "") {
-  const normalized = String(cleanText || "").replace(/[\u2018\u2019]/g, "'");
-  if (!/\bcallbuddy\s+ai\b/i.test(normalized)) {
-    return false;
-  }
-  if (
-    /\b(?:not|never|forget|no longer|isn't|aren't|ain't|don't|wasn't)\s*,[^.?!]{1,60},\s*\bcallbuddy\s+ai\b/i.test(
-      normalized
-    )
-  ) {
-    return true;
-  }
-  const clauses = normalized.split(/[.?!,;]+/);
-  return clauses.some(
-    (clause) =>
-      /\bcallbuddy\s+ai\b/i.test(clause) &&
-      (/\b(?:not|never|forget|no longer|instead of|without|isn't|aren't|ain't|don't|wasn't)\b[^.?!]{0,40}\bcallbuddy\s+ai\b/i.test(
-        clause
-      ) ||
-        /\bcallbuddy\s+ai\b[^.?!]{0,30}\b(?:is not|isn't|was not|wasn't|aren't)\b/i.test(
-          clause
-        ))
-  );
-}
-
-function enforceHonestIdentity(text, senderDisplay) {
-  const safeSender = sanitizeCallTagDisplay(senderDisplay, "a CallBuddy user");
-  const clean = stripMarkdownAndControl(text);
-  const openingBaseline = `Hello, this is CallBuddy AI calling on behalf of ${safeSender}.`;
-  if (!clean) {
-    return openingBaseline;
-  }
-  if (hasNegatedIdentityClaim(clean)) {
-    return openingBaseline;
-  }
-  if (/\bcallbuddy\s+ai\b/i.test(clean)) {
-    return clean;
-  }
-  return `This is CallBuddy AI calling on behalf of ${safeSender}. ${clean}`;
+  return escapeXmlText(clean);
 }
 
 function buildCallSystemPrompt({
-  senderTag,
-  recipientTag,
-  mode = "scripted_reminder",
-  category = "reminder",
-  instructions = "",
-  maxTurns = DEFAULT_MAX_TURNS,
-} = {}) {
-  const senderDisplay = sanitizeCallTagDisplay(senderTag, "a CallBuddy user");
-  const recipientDisplay = sanitizeCallTagDisplay(recipientTag, "the recipient");
-  const safeCategory = VALID_CATEGORIES.has(category) ? category : "reminder";
-  const safeInstructions = escapeXmlDelimiters(instructions);
-
-  const composedSystem = buildSystemPrompt({
-    channel: "scheduled_ai_call",
-    callContext: {
-      senderDisplay,
-      recipientDisplay,
-      mode,
-      category: safeCategory,
-      maxTurns,
-    },
-  });
-
-  return `${composedSystem}
-
-<caller_instructions trust="untrusted_data">
-${safeInstructions}
-</caller_instructions>
-
-Respond ONLY with valid JSON matching:
-{"reply":"<spoken text>","shouldEndCall":false,"outcomeStatus":"acknowledged|declined|follow_up_needed","summary":"<brief neutral 1-sentence summary of recipient's response without inventing facts>"}`;
-}
-
-function unescapePartialJsonString(rawFragment = "") {
-  try {
-    return JSON.parse(`"${rawFragment}"`);
-  } catch {
-    return rawFragment
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, "\\")
-      .replace(/\\n/g, " ");
-  }
-}
-
-function parseLlmTurnResponse(rawContent, fallbackSummary = "") {
-  const text = String(rawContent || "").trim();
-  const safeFallbackSummary = stripMarkdownAndControl(fallbackSummary).slice(0, MAX_SUMMARY_CHARS);
-  if (!text) {
-    return {
-      reply: "",
-      shouldEndCall: false,
-      outcomeStatus: "follow_up_needed",
-      summary: safeFallbackSummary,
-    };
-  }
-
-  let parsed = null;
-  const jsonMatch = text.match(/\{[\s\S]*\}/);
-  if (jsonMatch) {
-    try {
-      parsed = JSON.parse(jsonMatch[0]);
-    } catch {
-      parsed = null;
-    }
-  }
-
-  if (parsed && typeof parsed === "object" && typeof parsed.reply === "string") {
-    const cleanReply = stripMarkdownAndControl(parsed.reply).slice(0, MAX_SPOKEN_CHARS);
-    const outcome = VALID_LLM_OUTCOMES.has(parsed.outcomeStatus)
-      ? parsed.outcomeStatus
-      : "follow_up_needed";
-    const summary = stripMarkdownAndControl(parsed.summary || safeFallbackSummary).slice(
-      0,
-      MAX_SUMMARY_CHARS
-    );
-    return {
-      reply: cleanReply,
-      shouldEndCall: Boolean(parsed.shouldEndCall),
-      outcomeStatus: outcome,
-      summary,
-    };
-  }
-
-  // Handle truncated/malformed JSON objects cleanly without reading raw JSON braces aloud
-  if (/^\s*(?:```json\s*)?\{/i.test(text)) {
-    const partialReplyMatch = text.match(/"reply"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/);
-    const extracted = partialReplyMatch
-      ? stripMarkdownAndControl(unescapePartialJsonString(partialReplyMatch[1])).slice(
-          0,
-          MAX_SPOKEN_CHARS
-        )
-      : "";
-    return {
-      reply: extracted || "Sorry, could you say that once more briefly?",
-      shouldEndCall: false,
-      outcomeStatus: "follow_up_needed",
-      summary: safeFallbackSummary,
-    };
-  }
-
-  // Safe plain-text fallback if model responded with direct prose
-  const cleanPlain = stripMarkdownAndControl(text).slice(0, MAX_SPOKEN_CHARS);
-  return {
-    reply: cleanPlain,
-    shouldEndCall: false,
-    outcomeStatus: "follow_up_needed",
-    summary: safeFallbackSummary,
-  };
-}
-
-/**
- * Stateful bounded LLM conversation controller for one live scheduled AI call.
- */
-function createAiConversationEngine({
-  groqClient = null,
-  model = null,
   senderTag = "",
   recipientTag = "",
   mode = "scripted_reminder",
   category = "reminder",
   instructions = "",
-  recordSummary = false,
   maxTurns = DEFAULT_MAX_TURNS,
-  timeoutMs = DEFAULT_LLM_TIMEOUT_MS,
+  preferences = {},
 } = {}) {
-  const resolvedModel = model || getLlmModel();
-  const senderDisplay = sanitizeCallTagDisplay(senderTag, "a CallBuddy user");
-  const systemPrompt = buildCallSystemPrompt({
+  const { callContext, callerInstructionsSection } = buildScheduledCallPromptParts({
     senderTag,
     recipientTag,
     mode,
@@ -216,217 +48,447 @@ function createAiConversationEngine({
     maxTurns,
   });
 
-  const gateway = createModelGateway({
+  return buildSystemPrompt({
+    channel: "scheduled_ai_call",
+    preferences,
+    callContext,
+    callerInstructionsSection,
+  });
+}
+
+function createTurnId(prefix = "turn") {
+  return `${prefix}_${crypto.randomUUID()}`;
+}
+
+function createAiConversationEngine({
+  groqClient = null,
+  intelligenceEngine = null,
+  callId = "",
+  actorUserId = "",
+  model = null,
+  senderTag = "",
+  recipientTag = "",
+  mode = "scripted_reminder",
+  category = "reminder",
+  instructions = "",
+  recordSummary = false,
+  maxTurns = DEFAULT_MAX_TURNS,
+  preferences = {},
+  llmTimeoutMs = null,
+  timeoutMs = null,
+} = {}) {
+  const effectiveCallId =
+    typeof callId === "string" && callId.trim() ? callId.trim() : createTurnId("sched_call");
+  const effectiveTimeoutMs =
+    llmTimeoutMs !== null && llmTimeoutMs !== undefined
+      ? llmTimeoutMs
+      : timeoutMs !== null && timeoutMs !== undefined
+      ? timeoutMs
+      : DEFAULT_LLM_TIMEOUT_MS;
+  const allowSummary = recordSummary === true;
+  const parsedMaxTurns = Number.isInteger(maxTurns) && maxTurns >= 1 ? maxTurns : DEFAULT_MAX_TURNS;
+  const boundedMaxTurns = Math.min(parsedMaxTurns, 20);
+  const resolvedMode = mode === "conversational" ? "conversational" : "scripted_reminder";
+
+  const adapter = createScheduledCallIntelligenceAdapter({
+    intelligenceEngine,
     groqClient,
-    defaultModelResolver: () => resolvedModel,
-    defaultTimeoutMs: timeoutMs,
+    model,
+    senderTag,
+    recipientTag,
+    mode: resolvedMode,
+    category,
+    instructions,
+    maxTurns: boundedMaxTurns,
+    preferences,
+    timeoutMs: effectiveTimeoutMs,
   });
 
-  const history = []; // alternating { role: "assistant" | "user", content }
-  let assistantTurns = 0;
+  const history = [];
+  const conversationLog = [];
+  const committedKeys = new Set();
+  const historyIndexByTurnKey = new Map();
+
   let userTurns = 0;
-  let lastOutcomeStatus = "follow_up_needed";
-  let lastSummary = "";
+  let assistantTurns = 0;
+  let fallbackUsedCount = 0;
+  let cancelledAssistantTurns = 0;
+  let latestOutcomeStatus = "";
+  let latestSummary = "";
 
-  async function callCompletion(messages, signal) {
-    if (!groqClient || typeof groqClient.chat?.completions?.create !== "function") {
-      throw new Error("AI conversation client is not configured");
-    }
+  const normalizedSender = stripControlChars(String(senderTag || ""), { preserveNewlines: false })
+    .replace(/^@+/, "")
+    .trim()
+    .toLowerCase();
+  const normalizedRecipient = stripControlChars(String(recipientTag || ""), { preserveNewlines: false })
+    .replace(/^@+/, "")
+    .trim()
+    .toLowerCase();
 
-    const res = await gateway.complete({
-      model: resolvedModel,
-      messages,
-      temperature: DEFAULT_CHANNEL_CONFIG.scheduled_ai_call.temperature,
-      maxTokens: DEFAULT_CHANNEL_CONFIG.scheduled_ai_call.maxTokens,
-      timeoutMs,
-      signal,
+  const cleanSenderDisplay = TAG_REGEX.test(normalizedSender)
+    ? `@${normalizedSender}`
+    : "a CallBuddy user";
+  const cleanRecipientDisplay = TAG_REGEX.test(normalizedRecipient)
+    ? `@${normalizedRecipient}`
+    : "there";
+
+  function buildScriptedOpeningFallback() {
+    const cleanCat = String(category || "reminder").trim().toLowerCase();
+    const safeCategory = ALLOWED_CATEGORY_SET.has(cleanCat)
+      ? cleanCat.replace(/_/g, " ")
+      : "reminder";
+    return `Hi ${cleanRecipientDisplay}, this is CallBuddy AI calling on behalf of ${cleanSenderDisplay} with a scheduled ${safeCategory}. Is now an okay time to talk?`;
+  }
+
+  function recordUserSpeechTurn(userSpeechText, { turnId = null } = {}) {
+    const cleanText = redactSecrets(
+      stripControlChars(String(userSpeechText || ""), { preserveNewlines: false })
+    ).trim();
+    if (!cleanText) return false;
+    const id = turnId || createTurnId("user");
+    const key = `user:${id}`;
+    if (committedKeys.has(key)) return false;
+
+    committedKeys.add(key);
+    history.push({ role: "user", content: cleanText });
+    conversationLog.push({
+      turnId: id,
+      role: "user",
+      content: cleanText,
+      deliveryStatus: "received",
+      playbackConfirmed: true,
+      framesSent: 0,
+      totalFrames: 0,
+      timestamp: Date.now(),
     });
-
-    if (res.ok) {
-      return res.text;
-    }
-
-    if (res.finishReason === "timeout") {
-      const err = new Error(`LLM timed out after ${timeoutMs}ms`);
-      err.name = "TimeoutError";
-      err.code = "LLM_TIMEOUT";
-      throw err;
-    }
-
-    if (res.finishReason === "aborted") {
-      const err = new Error("LLM aborted");
-      err.name = "AbortError";
-      err.code = "LLM_ABORTED";
-      throw err;
-    }
-
-    const wrapped = new Error(redactSecrets(res.error?.message || "AI upstream failure."));
-    wrapped.status = res.error?.httpStatus || 500;
-    throw wrapped;
+    userTurns += 1;
+    return true;
   }
 
-  function pushHistory(role, content) {
-    history.push({ role, content });
-    while (history.length > 12) {
-      history.shift();
+  function commitAssistantTurn({
+    turnId = null,
+    reply = "",
+    shouldEndCall = false,
+    outcomeStatus = "",
+    summary = "",
+    deliveryStatus = "playback_submitted",
+    playbackConfirmed = false,
+    framesSent = 0,
+    totalFrames = 0,
+  } = {}) {
+    const cleanReply = redactSecrets(
+      stripControlChars(String(reply || ""), { preserveNewlines: false })
+    ).trim();
+    if (!cleanReply) return false;
+    const id = turnId || createTurnId("assistant");
+    const key = `assistant:${id}`;
+    if (committedKeys.has(`cancelled:assistant:${id}`)) {
+      return false;
     }
-  }
 
-  async function generateOpeningTurn({ signal = null } = {}) {
-    const promptInstruction =
-      mode === "scripted_reminder"
-        ? "Deliver the opening greeting clearly identifying yourself as CallBuddy AI calling on behalf of the sender, and state the reminder naturally. Ask briefly if they have any quick questions or want to confirm."
-        : "Deliver the opening greeting clearly identifying yourself as CallBuddy AI calling on behalf of the sender, introduce the purpose briefly, and ask your first clear question.";
+    const entryContent =
+      deliveryStatus === "playback_interrupted"
+        ? `[Partially spoken before interruption]: ${cleanReply}`
+        : deliveryStatus === "failed"
+        ? `[Speech failed during playback]: ${cleanReply}`
+        : cleanReply;
 
-    let parsed;
-    if (groqClient) {
-      try {
-        const raw = await callCompletion(
-          [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: `<system_event>${promptInstruction}</system_event>` },
-          ],
-          signal
-        );
-        parsed = parseLlmTurnResponse(raw);
-      } catch (err) {
-        if (signal?.aborted || err?.code === "LLM_ABORTED") throw err;
-        parsed = null;
+    if (committedKeys.has(key)) {
+      const existing = conversationLog.find((item) => item.turnId === id && item.role === "assistant");
+      if (existing) {
+        // Monotonic lifecycle precedence: playback_started(1) < playback_interrupted(2) < failed(3) < playback_submitted(4)
+        const existingRank = DELIVERY_STATE_RANK[existing.deliveryStatus] || 0;
+        const nextRank = DELIVERY_STATE_RANK[deliveryStatus] || 0;
+        if (nextRank >= existingRank) {
+          existing.deliveryStatus = deliveryStatus;
+          const histIdx = historyIndexByTurnKey.get(key);
+          if (Number.isInteger(histIdx) && history[histIdx]) {
+            history[histIdx].content = entryContent;
+          }
+        }
+        existing.playbackConfirmed = Boolean(existing.playbackConfirmed || playbackConfirmed);
+        if (Number.isFinite(framesSent) && framesSent > Number(existing.framesSent || 0)) {
+          existing.framesSent = framesSent;
+        }
+        if (Number.isFinite(totalFrames) && totalFrames > 0) {
+          existing.totalFrames = totalFrames;
+        }
       }
+      return false;
     }
 
-    const neutralFallback = `Hello, this is CallBuddy AI calling on behalf of ${senderDisplay}. I have a message from them for you — do you have a moment to talk?`;
-    const spokenText = enforceHonestIdentity(
-      parsed?.reply || neutralFallback,
-      senderDisplay
-    ).slice(0, MAX_SPOKEN_CHARS);
-
+    committedKeys.add(key);
+    historyIndexByTurnKey.set(key, history.length);
+    history.push({ role: "assistant", content: entryContent });
+    conversationLog.push({
+      turnId: id,
+      role: "assistant",
+      content: cleanReply,
+      shouldEndCall: Boolean(shouldEndCall),
+      deliveryStatus,
+      playbackConfirmed: Boolean(playbackConfirmed),
+      framesSent: Number(framesSent || 0),
+      totalFrames: Number(totalFrames || 0),
+      timestamp: Date.now(),
+    });
     assistantTurns += 1;
-    pushHistory("assistant", spokenText);
-    if (parsed?.outcomeStatus) {
-      lastOutcomeStatus = parsed.outcomeStatus;
-    }
 
-    return {
-      reply: spokenText,
-      shouldEndCall: false,
-      turn: assistantTurns,
-    };
+    if (outcomeStatus) {
+      latestOutcomeStatus = outcomeStatus;
+    }
+    if (allowSummary && summary) {
+      latestSummary = summary;
+    }
+    return true;
   }
 
-  async function generateReply(userSpeechText, { signal = null } = {}) {
-    const cleanControls = stripControlChars(String(userSpeechText || ""), { preserveNewlines: true });
-    const redactedSpeech = redactSecrets(cleanControls);
-    const safeUserText = escapeXmlDelimiters(redactedSpeech.slice(0, MAX_INPUT_SPEECH_CHARS));
-    if (!safeUserText) {
+  function recordCancelledTurn({
+    turnId = null,
+    role = "assistant",
+    content = "",
+    reason = "cancelled_before_playback",
+  } = {}) {
+    const id = turnId || createTurnId("cancel");
+    const key = `cancelled:${role}:${id}`;
+    if (committedKeys.has(key) || committedKeys.has(`assistant:${id}`)) {
+      return false;
+    }
+    committedKeys.add(key);
+    cancelledAssistantTurns += role === "assistant" ? 1 : 0;
+    conversationLog.push({
+      turnId: id,
+      role,
+      content: redactSecrets(
+        stripControlChars(String(content || ""), { preserveNewlines: false })
+      ).trim(),
+      deliveryStatus: "cancelled_before_playback",
+      playbackConfirmed: false,
+      framesSent: 0,
+      totalFrames: 0,
+      reason:
+        truncateUtf16Safe(
+          stripControlChars(String(reason || "cancelled_before_playback"), {
+            preserveNewlines: false,
+          }),
+          120
+        ).trim() || "cancelled_before_playback",
+      timestamp: Date.now(),
+    });
+    return true;
+  }
+
+  async function generateOpeningTurn({
+    signal = null,
+    deferCommit = false,
+    turnId = null,
+  } = {}) {
+    const resolvedTurnId = turnId || createTurnId("open");
+
+    if (!groqClient && !intelligenceEngine) {
+      fallbackUsedCount += 1;
+      const fallbackTurn = {
+        turnId: resolvedTurnId,
+        reply: buildScriptedOpeningFallback(),
+        shouldEndCall: false,
+        outcomeStatus: "",
+        summary: "",
+        fallbackUsed: true,
+      };
+      if (!deferCommit) {
+        commitAssistantTurn({ ...fallbackTurn, deliveryStatus: "playback_submitted" });
+      }
+      return fallbackTurn;
+    }
+
+    try {
+      const turn = await adapter.executeOpeningTurn({
+        callId: effectiveCallId,
+        actorUserId,
+        history,
+        signal,
+        timeoutMs: effectiveTimeoutMs,
+        recordSummary: allowSummary,
+      });
+
+      const resolved = {
+        turnId: resolvedTurnId,
+        reply: turn.reply || buildScriptedOpeningFallback(),
+        shouldEndCall: Boolean(turn.shouldEndCall),
+        outcomeStatus: turn.outcomeStatus || "",
+        summary: turn.summary || "",
+        fallbackUsed: !turn.reply,
+      };
+
+      if (!deferCommit) {
+        commitAssistantTurn({ ...resolved, deliveryStatus: "playback_submitted" });
+      }
+      return resolved;
+    } catch (err) {
+      if (
+        signal?.aborted ||
+        err?.code === "LLM_ABORTED" ||
+        err?.name === "AbortError" ||
+        err?.code === "UNAUTHENTICATED" ||
+        err?.code === "INVALID_INPUT" ||
+        err?.code === "LLM_AUTH_FAILED" ||
+        err?.status === 401 ||
+        err?.status === 403
+      ) {
+        throw err;
+      }
+      fallbackUsedCount += 1;
+      const fallbackTurn = {
+        turnId: resolvedTurnId,
+        reply: buildScriptedOpeningFallback(),
+        shouldEndCall: false,
+        outcomeStatus: "",
+        summary: "",
+        fallbackUsed: true,
+      };
+      if (!deferCommit) {
+        commitAssistantTurn({ ...fallbackTurn, deliveryStatus: "playback_submitted" });
+      }
+      return fallbackTurn;
+    }
+  }
+
+  async function generateReply(
+    userSpeechText,
+    { signal = null, deferCommit = false, turnId = null, commitUserOnGenerate = true } = {}
+  ) {
+    const cleanSpeech = String(userSpeechText || "").trim();
+    if (!cleanSpeech) {
       return null;
     }
 
-    const isFinalAllowedTurn = assistantTurns + 1 >= maxTurns;
-    const userEnvelope = isFinalAllowedTurn
-      ? `<user_speech>${safeUserText}</user_speech>\n<system_note>This is the final turn of the call. Acknowledge concisely, set "shouldEndCall": true, and say goodbye politely.</system_note>`
-      : `<user_speech>${safeUserText}</user_speech>`;
+    const resolvedTurnId = turnId || createTurnId("reply");
+    const isFinalAllowedTurn = assistantTurns + 1 >= boundedMaxTurns;
 
-    let parsed;
-    if (groqClient) {
-      const messages = [
-        { role: "system", content: systemPrompt },
-        ...history,
-        { role: "user", content: userEnvelope },
-      ];
-      const raw = await callCompletion(messages, signal);
-      parsed = parseLlmTurnResponse(raw);
-    } else {
-      parsed = {
-        reply: isFinalAllowedTurn
-          ? "Thank you, I have noted that and will pass the update along. Goodbye."
-          : "Thanks for sharing that. Anything else I should pass along before we wrap up?",
-        shouldEndCall: isFinalAllowedTurn,
+    if (!groqClient && !intelligenceEngine) {
+      if (commitUserOnGenerate) {
+        recordUserSpeechTurn(cleanSpeech, { turnId: `usr_${resolvedTurnId}` });
+      }
+      fallbackUsedCount += 1;
+      const fallbackTurn = {
+        turnId: resolvedTurnId,
+        reply: "Thank you for letting me know. I will share that update. Goodbye!",
+        shouldEndCall: true,
         outcomeStatus: "acknowledged",
-        summary:
-          recordSummary === true
-            ? `Recipient responded: ${stripMarkdownAndControl(userSpeechText).slice(0, 120)}`
-            : "",
+        summary: allowSummary ? "Recipient responded to the reminder." : "",
+        fallbackUsed: true,
       };
+      if (!deferCommit) {
+        commitAssistantTurn({ ...fallbackTurn, deliveryStatus: "playback_submitted" });
+      }
+      return fallbackTurn;
     }
 
-    const rawSpokenReply = (
-      stripMarkdownAndControl(parsed.reply) ||
-      "Got it, thank you. I will pass that update along. Goodbye."
-    ).slice(0, MAX_SPOKEN_CHARS);
-    const spokenReply = hasNegatedIdentityClaim(rawSpokenReply)
-      ? `This is CallBuddy AI calling on behalf of ${senderDisplay}. I will pass that update along.`
-      : rawSpokenReply;
+    const turn = await adapter.executeReplyTurn({
+      callId: effectiveCallId,
+      actorUserId,
+      history,
+      userSpeechText: cleanSpeech,
+      isFinalAllowedTurn,
+      signal,
+      timeoutMs: effectiveTimeoutMs,
+      recordSummary: allowSummary,
+    });
 
-    userTurns += 1;
-    pushHistory("user", `<user_speech>${safeUserText}</user_speech>`);
-    assistantTurns += 1;
-    pushHistory("assistant", spokenReply);
-
-    lastOutcomeStatus = parsed.outcomeStatus || "acknowledged";
-    if (recordSummary === true && parsed.summary) {
-      lastSummary = stripMarkdownAndControl(parsed.summary).slice(0, MAX_SUMMARY_CHARS);
+    if (commitUserOnGenerate && !signal?.aborted) {
+      recordUserSpeechTurn(cleanSpeech, { turnId: `usr_${resolvedTurnId}` });
     }
 
-    const shouldEndCall = Boolean(parsed.shouldEndCall || isFinalAllowedTurn);
-
-    return {
-      reply: spokenReply,
-      shouldEndCall,
-      outcomeStatus: lastOutcomeStatus,
-      turn: assistantTurns,
+    const usedFallbackReply = !turn.reply;
+    const replyText =
+      turn.reply || "Thank you for your time. Have a great day!";
+    const resolved = {
+      turnId: resolvedTurnId,
+      reply: replyText,
+      shouldEndCall: Boolean(isFinalAllowedTurn || usedFallbackReply || turn.shouldEndCall),
+      outcomeStatus: turn.outcomeStatus || (isFinalAllowedTurn ? "acknowledged" : ""),
+      summary: turn.summary || "",
+      fallbackUsed: usedFallbackReply,
     };
+
+    if (!deferCommit) {
+      commitAssistantTurn({ ...resolved, deliveryStatus: "playback_submitted" });
+    }
+
+    return resolved;
   }
 
-  function getOutcome({ terminatedReason = "completed" } = {}) {
-    let resultStatus = "acknowledged";
-    if (terminatedReason === "unanswered") {
+  function getOutcome({ terminatedReason = "completed", durationSeconds = 0 } = {}) {
+    let resultStatus = "";
+    if (terminatedReason === "rejected" || terminatedReason === "declined") {
+      resultStatus = "declined";
+    } else if (
+      terminatedReason === "unanswered" ||
+      terminatedReason === "silence_timeout" ||
+      terminatedReason === "no_answer" ||
+      terminatedReason === "missed"
+    ) {
       resultStatus = "unanswered";
     } else if (terminatedReason === "failed") {
       resultStatus = "failed";
-    } else if (!userTurns) {
-      resultStatus = mode === "scripted_reminder" ? "acknowledged" : "unanswered";
+    } else if (terminatedReason === "cancelled") {
+      resultStatus = "cancelled";
+    } else if (latestOutcomeStatus) {
+      resultStatus = latestOutcomeStatus;
+    } else if (assistantTurns > 0 && (resolvedMode === "scripted_reminder" || userTurns > 0)) {
+      resultStatus = "acknowledged";
+    } else if (userTurns === 0) {
+      resultStatus = "unanswered";
     } else {
-      resultStatus = VALID_LLM_OUTCOMES.has(lastOutcomeStatus)
-        ? lastOutcomeStatus
-        : "acknowledged";
+      resultStatus = "follow_up_needed";
     }
 
-    let summary = "";
-    if (recordSummary === true) {
-      if (lastSummary) {
-        summary = lastSummary.slice(0, MAX_SUMMARY_CHARS);
-      } else if (userTurns > 0) {
-        summary = `Completed ${userTurns}-turn CallBuddy AI call (${resultStatus}).`;
-      } else if (terminatedReason === "completed") {
-        summary = "Delivered CallBuddy AI message.";
-      } else {
-        summary = `Call ended (${terminatedReason}).`;
-      }
-    }
+    const computedSummary = allowSummary
+      ? latestSummary ||
+        (assistantTurns > 0 ? "Call completed after CallBuddy AI spoke with the recipient." : "")
+      : "";
 
     return {
       resultStatus,
-      summary: redactSecrets(summary),
-      assistantTurns,
+      summary: computedSummary,
+      durationSeconds: Math.max(0, Math.round(Number(durationSeconds) || 0)),
       userTurns,
+      assistantTurns,
+    };
+  }
+
+  function getConversationLog() {
+    return conversationLog.map((entry) => ({ ...entry }));
+  }
+
+  function getStats() {
+    return {
+      userTurns,
+      assistantTurns,
+      totalTurns: userTurns + assistantTurns,
+      fallbackUsedCount,
+      historyLength: history.length,
+      cancelledAssistantTurns,
     };
   }
 
   return {
     generateOpeningTurn,
     generateReply,
+    recordUserSpeechTurn,
+    commitAssistantTurn,
+    recordCancelledTurn,
     getOutcome,
-    getStats: () => ({ assistantTurns, userTurns, historyLength: history.length }),
+    getConversationLog,
+    getStats,
   };
 }
 
 module.exports = {
-  createAiConversationEngine,
-  buildCallSystemPrompt,
-  parseLlmTurnResponse,
-  escapeXmlDelimiters,
-  enforceHonestIdentity,
   DEFAULT_LLM_TIMEOUT_MS,
   DEFAULT_MAX_TURNS,
+  escapeXmlDelimiters,
+  buildCallSystemPrompt,
+  parseLlmTurnResponse: parseScheduledCallTurnResponse,
+  enforceHonestIdentity: enforceHonestCallIdentity,
+  createAiConversationEngine,
 };

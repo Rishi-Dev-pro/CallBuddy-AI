@@ -1,5 +1,6 @@
 const { EventEmitter } = require("node:events");
 const OpusScript = require("opusscript");
+const { redactSecrets, stripControlChars } = require("./intelligence/safetyGuard");
 
 const OUTPUT_OPUS_SAMPLE_RATE = 48000;
 const OPUS_CHANNELS = 1;
@@ -138,74 +139,168 @@ function createAiAudioOutput({
   let activeGeneration = 0;
   let activeTimer = null;
   let activeResolve = null;
+  let activeTurnId = null;
+  let activeCleanupSignal = null;
+
+  function clearSignalListener() {
+    if (typeof activeCleanupSignal === "function") {
+      try {
+        activeCleanupSignal();
+      } catch {
+        // Ignore cleanup errors
+      }
+      activeCleanupSignal = null;
+    }
+  }
 
   function clearActivePlayback(outcome) {
+    clearSignalListener();
     if (activeTimer) {
       clearTimeout(activeTimer);
       activeTimer = null;
     }
     const resolve = activeResolve;
     activeResolve = null;
+    activeTurnId = null;
     speaking = false;
     if (resolve) {
       resolve(outcome);
     }
   }
 
-  function interrupt(reason = "barge_in") {
-    activeGeneration += 1;
-    if (!speaking && !activeTimer && !activeResolve) {
+  function interrupt(reason = "barge_in", expectedTurnId = null) {
+    if (expectedTurnId !== null && expectedTurnId !== activeTurnId) {
       return false;
     }
-    clearActivePlayback({ interrupted: true, reason, framesSent: 0 });
-    emitter.emit("interrupted", { reason });
+    activeGeneration += 1;
+    if (!speaking && !activeTimer && !activeResolve) {
+      clearSignalListener();
+      return false;
+    }
+    const turnId = activeTurnId;
+    clearActivePlayback({ interrupted: true, reason, turnId });
+    emitter.emit("interrupted", { reason, turnId });
     return true;
   }
 
   /**
    * Streams 48kHz mono Int16 PCM as 20ms Opus RTP packets until finished or interrupted.
    */
-  function playPcm48k(pcm48k) {
+  function playPcm48k(
+    pcm48k,
+    { turnId = null, signal = null, onFirstFrameSent = null, onFrameSent = null } = {}
+  ) {
     if (closed) {
-      return Promise.resolve({ closed: true, interrupted: false, framesSent: 0, totalFrames: 0 });
+      return Promise.resolve({
+        turnId,
+        closed: true,
+        interrupted: false,
+        framesSent: 0,
+        totalFrames: 0,
+        error: null,
+        reason: "closed",
+      });
+    }
+
+    if (signal?.aborted) {
+      return Promise.resolve({
+        turnId,
+        closed: false,
+        interrupted: true,
+        framesSent: 0,
+        totalFrames: 0,
+        error: null,
+        reason: "aborted",
+      });
     }
 
     if (speaking) {
+      const replaceGen = activeGeneration;
       interrupt("replaced");
+      // If an "interrupted" listener synchronously started/finished a newer turn, aborted this signal, or closed output, yield cleanly
+      if (
+        closed ||
+        speaking ||
+        activeResolve ||
+        signal?.aborted ||
+        activeGeneration !== replaceGen + 1
+      ) {
+        return Promise.resolve({
+          turnId,
+          closed: Boolean(closed),
+          interrupted: true,
+          framesSent: 0,
+          totalFrames: 0,
+          error: null,
+          reason: closed ? "closed" : signal?.aborted ? "aborted" : "superseded",
+        });
+      }
     }
 
     if (!pcm48k || pcm48k.length === 0) {
-      return Promise.resolve({ interrupted: false, framesSent: 0, totalFrames: 0 });
+      return Promise.resolve({
+        turnId,
+        closed: false,
+        interrupted: false,
+        framesSent: 0,
+        totalFrames: 0,
+        error: null,
+        reason: "empty",
+      });
     }
 
     const totalFrames = Math.ceil(pcm48k.length / FRAME_SAMPLES_48K);
     const generation = ++activeGeneration;
     speaking = true;
-    emitter.emit("speakingStart", { totalFrames });
+    activeTurnId = turnId;
 
     return new Promise((resolve) => {
       let frameIndex = 0;
       let framesSent = 0;
       const startTime = Date.now();
 
+      if (signal && typeof signal.addEventListener === "function") {
+        const onAbort = () => {
+          if (generation === activeGeneration) {
+            interrupt("aborted", turnId);
+          }
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        activeCleanupSignal = () => {
+          signal.removeEventListener("abort", onAbort);
+        };
+      }
+
       activeResolve = (outcome) => {
         resolve({
+          turnId,
           totalFrames,
           framesSent,
           interrupted: Boolean(outcome?.interrupted),
           closed: Boolean(outcome?.closed),
-          error: outcome?.error || null,
+          error: outcome?.error
+            ? redactSecrets(stripControlChars(String(outcome.error), { preserveNewlines: false }))
+            : null,
           reason: outcome?.reason || (outcome?.interrupted ? "interrupted" : "completed"),
         });
       };
+
+      emitter.emit("speakingStart", { totalFrames, turnId });
+      if (closed || generation !== activeGeneration) {
+        return;
+      }
 
       const pumpNext = () => {
         if (closed || generation !== activeGeneration) {
           return;
         }
+        if (signal?.aborted) {
+          interrupt("aborted", turnId);
+          return;
+        }
         if (frameIndex >= totalFrames) {
-          clearActivePlayback({ interrupted: false, reason: "completed" });
-          emitter.emit("speakingEnd", { totalFrames, framesSent });
+          clearActivePlayback({ interrupted: false, reason: "completed", turnId });
+          emitter.emit("speakingEnd", { totalFrames, framesSent, turnId });
           return;
         }
 
@@ -218,6 +313,7 @@ function createAiAudioOutput({
           framePcm.set(pcm48k.subarray(startSample));
         }
 
+        let sentOk = true;
         try {
           const opusPayload = encoder.encode(
             Buffer.from(framePcm.buffer, framePcm.byteOffset, framePcm.byteLength),
@@ -225,16 +321,22 @@ function createAiAudioOutput({
           );
 
           if (typeof sendOpusFrame === "function") {
-            sendOpusFrame(opusPayload, {
-              marker: frameIndex === 0,
-              durationSamples: FRAME_SAMPLES_48K,
-            });
+            sentOk =
+              sendOpusFrame(opusPayload, {
+                marker: frameIndex === 0,
+                durationSamples: FRAME_SAMPLES_48K,
+                turnId,
+              }) !== false;
           }
         } catch (err) {
+          if (closed || generation !== activeGeneration) {
+            return;
+          }
           clearActivePlayback({
             interrupted: false,
             error: String(err?.message || err),
             reason: "send_error",
+            turnId,
           });
           if (emitter.listenerCount("error") > 0) {
             emitter.emit("error", err);
@@ -242,31 +344,101 @@ function createAiAudioOutput({
           return;
         }
 
+        if (!sentOk) {
+          if (closed || generation !== activeGeneration) {
+            return;
+          }
+          clearActivePlayback({
+            interrupted: false,
+            error: "Media peer cannot send audio frames.",
+            reason: "peer_closed",
+            turnId,
+          });
+          return;
+        }
+
+        if (closed || generation !== activeGeneration || signal?.aborted) {
+          if (signal?.aborted && generation === activeGeneration) {
+            interrupt("aborted", turnId);
+          }
+          return;
+        }
+
         frameIndex += 1;
         framesSent += 1;
 
+        if (typeof onFrameSent === "function") {
+          try {
+            onFrameSent({ turnId, framesSent, totalFrames });
+          } catch {
+            // Ignore observer errors during audio streaming
+          }
+          if (closed || generation !== activeGeneration || signal?.aborted) {
+            if (signal?.aborted && generation === activeGeneration) {
+              interrupt("aborted", turnId);
+            }
+            return;
+          }
+        }
+
+        if (framesSent === 1 && typeof onFirstFrameSent === "function") {
+          try {
+            onFirstFrameSent({ turnId, totalFrames });
+          } catch {
+            // Ignore observer errors during audio streaming
+          }
+          if (closed || generation !== activeGeneration || signal?.aborted) {
+            if (signal?.aborted && generation === activeGeneration) {
+              interrupt("aborted", turnId);
+            }
+            return;
+          }
+        }
+
         if (frameIndex >= totalFrames) {
-          clearActivePlayback({ interrupted: false, reason: "completed" });
-          emitter.emit("speakingEnd", { totalFrames, framesSent });
+          clearActivePlayback({ interrupted: false, reason: "completed", turnId });
+          emitter.emit("speakingEnd", { totalFrames, framesSent, turnId });
           return;
         }
 
         const targetElapsed = frameIndex * frameIntervalMs;
         const delay = Math.max(1, startTime + targetElapsed - Date.now());
         activeTimer = setTimeout(pumpNext, delay);
+        if (typeof activeTimer.unref === "function") {
+          activeTimer.unref();
+        }
       };
 
       pumpNext();
     });
   }
 
-  function playWav(wavBuffer) {
+  function playWav(wavBuffer, options = {}) {
     if (closed) {
-      return Promise.resolve({ closed: true, interrupted: false, framesSent: 0, totalFrames: 0 });
+      return Promise.resolve({
+        turnId: options?.turnId || null,
+        closed: true,
+        interrupted: false,
+        framesSent: 0,
+        totalFrames: 0,
+        error: null,
+        reason: "closed",
+      });
+    }
+    if (options?.signal?.aborted) {
+      return Promise.resolve({
+        turnId: options?.turnId || null,
+        closed: false,
+        interrupted: true,
+        framesSent: 0,
+        totalFrames: 0,
+        error: null,
+        reason: "aborted",
+      });
     }
     const { sampleRate, samples } = decodeWavBuffer(wavBuffer);
     const pcm48k = resampleTo48k(samples, sampleRate, OUTPUT_OPUS_SAMPLE_RATE);
-    return playPcm48k(pcm48k);
+    return playPcm48k(pcm48k, options);
   }
 
   function isSpeaking() {

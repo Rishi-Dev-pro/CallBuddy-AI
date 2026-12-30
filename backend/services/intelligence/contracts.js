@@ -140,7 +140,7 @@ const DEFAULT_CHANNEL_CONFIG = Object.freeze({
     maxTokens: 350,
     temperature: 0.4,
     timeoutMs: 15000,
-    stripMarkdown: true,
+    stripMarkdown: false,
   }),
   call_preview: Object.freeze({
     maxHistoryTurns: 1,
@@ -304,6 +304,16 @@ function normalizeIntelligenceRequest(rawRequest) {
       error: buildSafeError("INVALID_INPUT", 400, "Invalid recentMemory metadata."),
     };
   }
+  if (
+    rawMetadata &&
+    rawMetadata.instructions !== undefined &&
+    (typeof rawMetadata.instructions !== "string" || rawMetadata.instructions.length > 8_000)
+  ) {
+    return {
+      valid: false,
+      error: buildSafeError("INVALID_INPUT", 400, "Invalid scheduled call instructions metadata."),
+    };
+  }
 
   const rawPreferences = rawRequest.preferences;
   if (
@@ -333,7 +343,7 @@ function normalizeIntelligenceRequest(rawRequest) {
       ? rawConstraints.temperature
       : channelDefaults.temperature;
   const timeoutMs =
-    Number.isInteger(rawConstraints.timeoutMs) && rawConstraints.timeoutMs >= 500 && rawConstraints.timeoutMs <= 60_000
+    Number.isInteger(rawConstraints.timeoutMs) && rawConstraints.timeoutMs >= 10 && rawConstraints.timeoutMs <= 60_000
       ? rawConstraints.timeoutMs
       : null;
 
@@ -428,6 +438,7 @@ module.exports = {
   DEFAULT_MEMORY_SNAPSHOT_LIMIT,
   isPlainObjectStrict,
   hasUnsafeKeysRecursive,
+  validateObjectId,
   normalizeIntelligenceRequest,
   buildSafeError,
   buildErrorResponse,

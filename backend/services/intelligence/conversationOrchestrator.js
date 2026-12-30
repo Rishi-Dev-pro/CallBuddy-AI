@@ -45,7 +45,7 @@ function createConversationOrchestrator({ modelGateway }) {
     }
 
     const historyMessages =
-      req.channel === "chat"
+      req.channel === "chat" || req.channel === "scheduled_ai_call"
         ? prepareHistoryMessages({
             history: req.history,
             maxTurns: req.constraints.maxHistoryTurns,
@@ -76,6 +76,7 @@ function createConversationOrchestrator({ modelGateway }) {
       historyMessages,
       memories,
       recentMemory,
+      channelMetadata: req.channel === "scheduled_ai_call" ? req.channelMetadata : null,
       preferences: req.preferences,
       maxInputChars: req.constraints.maxInputChars,
     });
@@ -85,6 +86,7 @@ function createConversationOrchestrator({ modelGateway }) {
       messages,
       temperature: req.constraints.temperature,
       maxTokens: req.constraints.maxTokens,
+      responseFormat: req.constraints.format,
       ...(req.constraints.timeoutMs !== null ? { timeoutMs: req.constraints.timeoutMs } : {}),
       signal: req.signal,
     });
@@ -101,11 +103,14 @@ function createConversationOrchestrator({ modelGateway }) {
       });
     }
 
+    const sanitizedText = sanitizeOutputText(gatewayResult.text, {
+      stripMarkdown: req.constraints.stripMarkdown,
+      maxChars: req.constraints.maxSpokenChars,
+    });
     const safeReply =
-      sanitizeOutputText(gatewayResult.text, {
-        stripMarkdown: req.constraints.stripMarkdown,
-        maxChars: req.constraints.maxSpokenChars,
-      }) || "Sorry, I could not generate a reply.";
+      req.constraints.format === "json_object"
+        ? sanitizedText
+        : sanitizedText || "Sorry, I could not generate a reply.";
 
     return buildSuccessResponse({
       requestId: req.requestId,

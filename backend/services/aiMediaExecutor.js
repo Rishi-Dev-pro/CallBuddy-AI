@@ -14,22 +14,22 @@ const { createAiSpeechRecognition } = require("./aiSpeechRecognition");
 const { createAiConversationEngine } = require("./aiConversationEngine");
 const { createAiTextToSpeech } = require("./aiTextToSpeech");
 const { createAiConversationSession } = require("./aiConversationSession");
+const {
+  redactSecrets,
+  stripControlChars,
+  truncateUtf16Safe,
+} = require("./intelligence/safetyGuard");
 
 const DEFAULT_MAX_CONCURRENT_MEDIA_SESSIONS = 5;
 const DEFAULT_RETRY_BACKOFF_MS = 30_000;
 const DEFAULT_MEDIA_CONNECT_TIMEOUT_MS = 20_000;
 
 function sanitizeFailureReason(raw, fallback = "Scheduled AI call execution failed.") {
-  const redacted = String(raw || fallback)
-    .replace(/\b(gsk_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,})\b/gi, "[REDACTED_KEY]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
-    .replace(/mongodb(?:\+srv)?:\/\/\S+/gi, "mongodb://[REDACTED]");
-  const clean = redacted
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001F\u007F]/g, " ")
+  const preBounded = truncateUtf16Safe(String(raw || fallback), 1600);
+  const redacted = redactSecrets(stripControlChars(preBounded, { preserveNewlines: false }))
     .replace(/\s+/g, " ")
     .trim();
-  return (clean || fallback).slice(0, 200);
+  return truncateUtf16Safe(redacted || fallback, 200).trim();
 }
 
 function resolveMaxConcurrentMediaSessions(overrideVal) {
@@ -51,6 +51,7 @@ function createAiMediaExecutor({
   presenceRegistry,
   aiMediaBridge,
   groqClient,
+  intelligenceEngine = null,
   speechProvider = null,
   textToSpeech = null,
   maxConcurrentSessions,
@@ -694,12 +695,15 @@ function createAiMediaExecutor({
           });
           const engine = createAiConversationEngine({
             groqClient,
+            intelligenceEngine,
+            callId,
+            actorUserId: scheduledDoc.senderId ? String(scheduledDoc.senderId) : "",
             senderTag: scheduledDoc.senderTagSnapshot || safeCall.onBehalfOf?.tag || "",
             recipientTag: scheduledDoc.recipientTagSnapshot || safeCall.callee?.tag || "",
             mode: scheduledDoc.aiAgent?.mode || "scripted_reminder",
             category: scheduledDoc.category || "reminder",
             instructions: scheduledDoc.instructions,
-            recordSummary: Boolean(prefs?.recordSummary),
+            recordSummary: prefs?.recordSummary === true,
             maxTurns: maxConversationTurns,
           });
 
@@ -710,6 +714,7 @@ function createAiMediaExecutor({
             conversationEngine: engine,
             textToSpeech: tts,
             voiceId: scheduledDoc.aiAgent?.voiceId || "default",
+            isCallActive: () => !finalized && !shutdownRequested && currentScheduledStatus === "active",
             maxCallDurationMs,
           });
 
@@ -791,7 +796,7 @@ function createAiMediaExecutor({
                   endResult.reason === "shutdown"
                 ) {
                   sessionEndReason = "server_shutdown";
-                } else if (endResult.reason === "hangup") {
+                } else if (endResult.reason === "hangup" || endResult.reason === "ended_inactive") {
                   sessionEndReason = "hangup";
                 }
 

@@ -45,7 +45,7 @@ const CHANNEL_DELIVERY_PROFILES = Object.freeze({
     ],
   }),
   scheduled_ai_call: Object.freeze({
-    untrustedTags: "<caller_instructions> and <user_speech>",
+    untrustedTags: "<caller_instructions>, <user_speech>, <system_event>, and conversation history turns",
     framingRules: [
       "Deliver spoken output only: 1 to 3 natural sentences under 320 characters with zero markdown, bullet lists, emojis, URLs, or stage directions.",
       "Ask at most one clear question per turn.",
@@ -181,12 +181,14 @@ function buildSystemPrompt({
   preferences = {},
   callContext = null,
   sessionMemoriesSection = "",
+  callerInstructionsSection = "",
 } = {}) {
   const sections = [
     buildSafetyAndTrustRules({ channel }),
     buildIdentitySlots({ channel, callContext }),
     sessionMemoriesSection,
     buildChannelDirectives({ channel, preferences, callContext }),
+    callerInstructionsSection,
   ].filter(Boolean);
 
   return sections.join("\n\n");
