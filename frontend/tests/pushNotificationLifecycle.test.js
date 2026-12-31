@@ -854,3 +854,864 @@ test("pushSubscriptionManager distinguishes 404 backend skew, unset VAPID, activ
   assert.equal(syncMgr.getState().backendOutdated, true);
   assert.match(syncMgr.getState().error, /missing \/api\/push routes/i);
 });
+
+function createLifecycleTestFixtures({
+  publicKeyBase64Url = "BEl6testKey",
+  origin = "https://call-buddy-ai.vercel.app",
+  swPath = "/sw.js",
+  swReadyTimeoutMs = 150,
+  setupNav,
+  setupSaveResponse,
+  logs = [],
+} = {}) {
+  const storage = createMemoryStorage();
+  const requests = [];
+
+  const mockNav = setupNav({ origin, swPath });
+  const mgr = createPushSubscriptionManager({
+    apiBaseUrl: "https://callbuddy-ai.duckdns.org",
+    getAuthToken: () => "tok_chrome_remediation",
+    getCurrentUser: () => ({ id: "507f1f77bcf86cd799439099" }),
+    storage,
+    nav: mockNav,
+    win: {
+      location: { origin },
+      PushManager: function PushManager() {},
+    },
+    swPath,
+    swReadyTimeoutMs,
+    logger: {
+      warn: (...args) => logs.push(args),
+    },
+    fetchFn: async (url, init = {}) => {
+      requests.push({ url, method: init.method || "GET", body: init.body });
+      if (url.endsWith("/api/push/vapid-public-key")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ configured: true, publicKey: publicKeyBase64Url }),
+        };
+      }
+      if (url.endsWith("/api/push/subscribe") && init.method === "POST") {
+        if (setupSaveResponse) return setupSaveResponse(init);
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({ ok: true, subscription: { deviceId: "dev_chrome" } }),
+        };
+      }
+      if (url.includes("/api/push/status")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            vapidConfigured: true,
+            activeSubscriptionCount: 1,
+            deviceSubscribed: true,
+            deliveryOperational: true,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  return { mgr, requests, mockNav };
+}
+
+test("Chrome Push Remediation 1: waits for first-visit SW ready + activated before subscribing and deduplicates concurrent enable calls", async () => {
+  const events = [];
+  let subscribeCalls = 0;
+  let stateChangeHandler = null;
+  const pubKeyBytes = urlBase64ToUint8Array("AQAB");
+
+  const activatingWorker = {
+    state: "activating",
+    scriptURL: "https://call-buddy-ai.vercel.app/sw.js",
+    addEventListener(ev, fn) {
+      if (ev === "statechange") stateChangeHandler = fn;
+    },
+    removeEventListener(ev, fn) {
+      if (ev === "statechange" && stateChangeHandler === fn) stateChangeHandler = null;
+    },
+  };
+
+  let resolveReady;
+  const readyPromise = new Promise((r) => {
+    resolveReady = r;
+  });
+
+  const activeReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    installing: null,
+    waiting: null,
+    active: activatingWorker,
+    pushManager: {
+      async getSubscription() {
+        events.push(`getSubscription:${activatingWorker.state}`);
+        return null;
+      },
+      async subscribe({ applicationServerKey }) {
+        subscribeCalls += 1;
+        events.push(`subscribe:${activatingWorker.state}`);
+        assert.deepEqual(Array.from(applicationServerKey), Array.from(pubKeyBytes));
+        return {
+          endpoint: "https://fcm.googleapis.com/fcm/send/first-visit-sub",
+          options: { applicationServerKey: pubKeyBytes.buffer },
+          toJSON: () => ({
+            endpoint: "https://fcm.googleapis.com/fcm/send/first-visit-sub",
+            keys: { p256dh: "p256dh_val_1", auth: "auth_val_1" },
+          }),
+        };
+      },
+    },
+    async update() {},
+  };
+
+  const { mgr, requests } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/134.0.0.0 Safari/537.36",
+      serviceWorker: {
+        async register() {
+          events.push("register:installing");
+          return {
+            scope: "https://call-buddy-ai.vercel.app/",
+            installing: { state: "installing", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+            waiting: null,
+            active: null,
+            pushManager: {
+              async getSubscription() {
+                throw new Error("Must not subscribe while installing");
+              },
+              async subscribe() {
+                throw new Error("Subscription failed - no active Service Worker");
+              },
+            },
+          };
+        },
+        get ready() {
+          return readyPromise;
+        },
+      },
+    }),
+  });
+
+  const enableA = mgr.enablePushNotifications();
+  const enableB = mgr.enablePushNotifications();
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(subscribeCalls, 0);
+  resolveReady(activeReg);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(subscribeCalls, 0, "must wait for activating -> activated transition before subscribing");
+
+  activatingWorker.state = "activated";
+  stateChangeHandler?.();
+
+  const [resA, resB] = await Promise.all([enableA, enableB]);
+  assert.equal(resA.ok, true);
+  assert.equal(resB.ok, true);
+  assert.equal(subscribeCalls, 1, "concurrent enable calls must coalesce to one PushManager.subscribe()");
+  assert.equal(stateChangeHandler, null, "statechange listener must be removed after activation");
+  assert.deepEqual(events, ["register:installing", "getSubscription:activated", "subscribe:activated"]);
+  assert.equal(mgr.getState().subscribed, true);
+  assert.equal(requests.filter((r) => r.url.endsWith("/api/push/subscribe")).length, 1);
+});
+
+test("Chrome Push Remediation 2: reuses existing activated SW immediately when already active", async () => {
+  let registerCalls = 0;
+  let subscribeCalls = 0;
+
+  const readyReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    installing: null,
+    waiting: null,
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        subscribeCalls += 1;
+        return {
+          endpoint: "https://fcm.googleapis.com/fcm/send/already-active",
+          toJSON: () => ({
+            endpoint: "https://fcm.googleapis.com/fcm/send/already-active",
+            keys: { p256dh: "p256dh_val_2", auth: "auth_val_2" },
+          }),
+        };
+      },
+    },
+    async update() {},
+  };
+
+  const { mgr } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          registerCalls += 1;
+          return readyReg;
+        },
+        ready: Promise.resolve(readyReg),
+      },
+    }),
+  });
+
+  const res = await mgr.enablePushNotifications();
+  assert.equal(res.ok, true);
+  assert.equal(registerCalls, 1);
+  assert.equal(subscribeCalls, 1);
+  assert.equal(mgr.getState().subscribed, true);
+
+  // Subsequent call reuses cached SW registration without calling register() again
+  const res2 = await mgr.enablePushNotifications();
+  assert.equal(res2.ok, true);
+  assert.equal(registerCalls, 1);
+});
+
+test("Chrome Push Remediation 3: reuses existing subscription when applicationServerKey matches without re-subscribing", async () => {
+  const keyBytes = urlBase64ToUint8Array("AQAB");
+  let subscribeCalls = 0;
+  let unsubscribeCalls = 0;
+
+  const existingSub = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/existing-matching",
+    options: { applicationServerKey: keyBytes.buffer },
+    toJSON: () => ({
+      endpoint: "https://fcm.googleapis.com/fcm/send/existing-matching",
+      keys: { p256dh: "p256dh_val_3", auth: "auth_val_3" },
+    }),
+    async unsubscribe() {
+      unsubscribeCalls += 1;
+      return true;
+    },
+  };
+
+  const readyReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return existingSub;
+      },
+      async subscribe() {
+        subscribeCalls += 1;
+        throw new Error("Should not subscribe when existing matching subscription exists");
+      },
+    },
+  };
+
+  const { mgr, requests } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return readyReg;
+        },
+        ready: Promise.resolve(readyReg),
+      },
+    }),
+  });
+
+  const res = await mgr.enablePushNotifications();
+  assert.equal(res.ok, true);
+  assert.equal(subscribeCalls, 0);
+  assert.equal(unsubscribeCalls, 0);
+  assert.equal(mgr.getState().subscribed, true);
+  assert.equal(requests.some((r) => r.method === "POST" && r.url.endsWith("/api/push/subscribe")), true);
+
+  // Existing subscription without options.applicationServerKey must NOT be unnecessarily unsubscribed
+  const opaqueSub = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/existing-opaque",
+    toJSON: () => ({
+      endpoint: "https://fcm.googleapis.com/fcm/send/existing-opaque",
+      keys: { p256dh: "p256dh_val_3b", auth: "auth_val_3b" },
+    }),
+    async unsubscribe() {
+      unsubscribeCalls += 1;
+      return true;
+    },
+  };
+  const opaqueReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return opaqueSub;
+      },
+      async subscribe() {
+        subscribeCalls += 1;
+        throw new Error("Should not unsubscribe opaque existing subscription");
+      },
+    },
+  };
+  const { mgr: opaqueMgr } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return opaqueReg;
+        },
+        ready: Promise.resolve(opaqueReg),
+      },
+    }),
+  });
+  const opaqueRes = await opaqueMgr.enablePushNotifications();
+  assert.equal(opaqueRes.ok, true);
+  assert.equal(unsubscribeCalls, 0);
+  assert.equal(subscribeCalls, 0);
+});
+
+test("Chrome Push Remediation 4: unsubscribes and replaces only when existing subscription applicationServerKey is demonstrably mismatched", async () => {
+  const oldKey = new Uint8Array([9, 9, 9]);
+  const newKey = urlBase64ToUint8Array("AQAB");
+  let oldUnsubscribed = false;
+  let subscribeCalls = 0;
+
+  const staleSub = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/stale-key-sub",
+    options: { applicationServerKey: oldKey.buffer },
+    async unsubscribe() {
+      oldUnsubscribed = true;
+      return true;
+    },
+  };
+
+  const freshSub = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/rotated-key-sub",
+    options: { applicationServerKey: newKey.buffer },
+    toJSON: () => ({
+      endpoint: "https://fcm.googleapis.com/fcm/send/rotated-key-sub",
+      keys: { p256dh: "p256dh_val_4", auth: "auth_val_4" },
+    }),
+  };
+
+  const readyReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return staleSub;
+      },
+      async subscribe({ applicationServerKey }) {
+        subscribeCalls += 1;
+        assert.deepEqual(Array.from(applicationServerKey), Array.from(newKey));
+        return freshSub;
+      },
+    },
+  };
+
+  const { mgr, requests } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return readyReg;
+        },
+        ready: Promise.resolve(readyReg),
+      },
+    }),
+  });
+
+  const res = await mgr.enablePushNotifications();
+  assert.equal(res.ok, true);
+  assert.equal(oldUnsubscribed, true);
+  assert.equal(subscribeCalls, 1);
+  assert.equal(mgr.getState().subscribed, true);
+  const saveReq = requests.find((r) => r.method === "POST" && r.url.endsWith("/api/push/subscribe"));
+  assert.match(saveReq.body, /rotated-key-sub/);
+});
+
+test("Chrome Push Remediation 5: maps Chrome push-service AbortError to actionable guidance without leaking secrets", async () => {
+  const logs = [];
+  const abortErr = new DOMException(
+    "Push service error for https://fcm.googleapis.com/fcm/send/secret_ep Bearer superSecretTok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig " +
+      "x".repeat(200),
+    "AbortError"
+  );
+  const readyReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        throw abortErr;
+      },
+    },
+  };
+
+  const { mgr, requests } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    logs,
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return readyReg;
+        },
+        ready: Promise.resolve(readyReg),
+      },
+    }),
+  });
+
+  const res = await mgr.enablePushNotifications();
+  assert.equal(res.ok, false);
+  assert.equal(mgr.getState().subscribed, false);
+  assert.equal(mgr.getState().deviceSubscribed, false);
+  assert.equal(mgr.getState().deliveryOperational, false);
+  assert.match(mgr.getState().error, /push service \(FCM\)/i);
+  assert.match(mgr.getState().error, /fcm\.googleapis\.com/i);
+  assert.equal(requests.some((r) => r.url.endsWith("/api/push/subscribe")), false);
+  assert.equal(logs.length, 1);
+  const serializedLog = JSON.stringify(logs[0]);
+  assert.equal(serializedLog.includes("secret_ep"), false);
+  assert.equal(serializedLog.includes("superSecretTok"), false);
+  assert.equal(serializedLog.includes("eyJhbGci"), false);
+  assert.ok(logs[0][1].message.length <= 160);
+});
+
+test("Chrome Push Remediation 6: maps NotAllowedError permission denial to Chrome site-settings guidance", async () => {
+  const deniedErr = new DOMException("Registration failed - permission denied", "NotAllowedError");
+  const readyReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        throw deniedErr;
+      },
+    },
+  };
+
+  const { mgr, requests } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return readyReg;
+        },
+        ready: Promise.resolve(readyReg),
+      },
+    }),
+  });
+
+  const res = await mgr.enablePushNotifications();
+  assert.equal(res.ok, false);
+  assert.equal(mgr.getState().subscribed, false);
+  assert.match(mgr.getState().error, /notification permission is blocked/i);
+  assert.match(mgr.getState().error, /Notifications to Allow/i);
+  assert.equal(requests.some((r) => r.url.endsWith("/api/push/subscribe")), false);
+});
+
+test("Chrome Push Remediation 7: fails with SW_READY_TIMEOUT on stalled ready promise and clears registrationPromise for retry", async () => {
+  let attempt = 0;
+  let subscribeCalls = 0;
+  const neverResolves = new Promise(() => {});
+  const readyReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        subscribeCalls += 1;
+        return {
+          endpoint: "https://fcm.googleapis.com/fcm/send/retry-after-timeout",
+          toJSON: () => ({
+            endpoint: "https://fcm.googleapis.com/fcm/send/retry-after-timeout",
+            keys: { p256dh: "p256dh_val_7", auth: "auth_val_7" },
+          }),
+        };
+      },
+    },
+  };
+
+  const { mgr, requests } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    swReadyTimeoutMs: 25,
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          attempt += 1;
+          return attempt === 1
+            ? {
+                scope: "https://call-buddy-ai.vercel.app/",
+                installing: { state: "installing", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+                active: null,
+                pushManager: readyReg.pushManager,
+              }
+            : readyReg;
+        },
+        get ready() {
+          return attempt === 1 ? neverResolves : Promise.resolve(readyReg);
+        },
+      },
+    }),
+  });
+
+  const timedOut = await mgr.enablePushNotifications();
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.code, "SW_READY_TIMEOUT");
+  assert.equal(subscribeCalls, 0);
+  assert.equal(mgr.getState().swRegistered, false);
+  assert.equal(mgr.getState().subscribed, false);
+  assert.match(mgr.getState().error, /timed out while activating/i);
+  assert.equal(requests.some((r) => r.url.endsWith("/api/push/subscribe")), false);
+
+  // Retry succeeds because failed registrationPromise was cleared
+  const retried = await mgr.enablePushNotifications();
+  assert.equal(retried.ok, true);
+  assert.equal(attempt, 2);
+  assert.equal(subscribeCalls, 1);
+  assert.equal(mgr.getState().subscribed, true);
+});
+
+test("Chrome Push Remediation 8: never reports PUSH ACTIVE when POST /api/push/subscribe fails", async () => {
+  const readyReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        return {
+          endpoint: "https://fcm.googleapis.com/fcm/send/backend-save-fail",
+          toJSON: () => ({
+            endpoint: "https://fcm.googleapis.com/fcm/send/backend-save-fail",
+            keys: { p256dh: "p256dh_val_8", auth: "auth_val_8" },
+          }),
+        };
+      },
+    },
+  };
+
+  const { mgr } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return readyReg;
+        },
+        ready: Promise.resolve(readyReg),
+      },
+    }),
+    setupSaveResponse: async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: "Database temporarily unavailable." }),
+    }),
+  });
+
+  const res = await mgr.enablePushNotifications();
+  assert.equal(res.ok, false);
+  assert.equal(mgr.getState().busy, false);
+  assert.equal(mgr.getState().subscribed, false);
+  assert.equal(mgr.getState().deviceSubscribed, false);
+  assert.equal(mgr.getState().deliveryOperational, false);
+  assert.equal(mgr.getState().error, "Database temporarily unavailable.");
+});
+
+test("Chrome Push Remediation 9: rejects mismatched SW scope/scriptURL and handles InvalidStateError recovery cleanly", async () => {
+  const wrongScopeReg = {
+    scope: "https://call-buddy-ai.vercel.app/other/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        throw new Error("Should not subscribe on wrong scope");
+      },
+    },
+  };
+  const { mgr: wrongScopeMgr } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return wrongScopeReg;
+        },
+        ready: Promise.resolve(wrongScopeReg),
+      },
+    }),
+  });
+  const scopeRes = await wrongScopeMgr.enablePushNotifications();
+  assert.equal(scopeRes.ok, false);
+  assert.equal(scopeRes.code, "SW_SCOPE_MISMATCH");
+  assert.equal(wrongScopeMgr.getState().subscribed, false);
+  assert.match(wrongScopeMgr.getState().error, /scope or script mismatch/i);
+
+  const wrongScriptReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://evil.example/sw.js" },
+    pushManager: wrongScopeReg.pushManager,
+  };
+  const { mgr: wrongScriptMgr } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return wrongScriptReg;
+        },
+        ready: Promise.resolve(wrongScriptReg),
+      },
+    }),
+  });
+  const scriptRes = await wrongScriptMgr.enablePushNotifications();
+  assert.equal(scriptRes.ok, false);
+  assert.equal(scriptRes.code, "SW_SCRIPT_MISMATCH");
+
+  let staleLookups = 0;
+  let subscribeCalls = 0;
+  let staleUnsubscribed = false;
+  const staleNoKeySub = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/legacy-stale",
+    async unsubscribe() {
+      staleUnsubscribed = true;
+      return true;
+    },
+  };
+  const invalidStateReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        staleLookups += 1;
+        return staleLookups === 1 ? null : staleNoKeySub;
+      },
+      async subscribe() {
+        subscribeCalls += 1;
+        if (subscribeCalls === 1) {
+          throw new DOMException(
+            "Registration failed - A subscription with a different applicationServerKey already exists",
+            "InvalidStateError"
+          );
+        }
+        return {
+          endpoint: "https://fcm.googleapis.com/fcm/send/recovered-after-invalid-state",
+          toJSON: () => ({
+            endpoint: "https://fcm.googleapis.com/fcm/send/recovered-after-invalid-state",
+            keys: { p256dh: "p256dh_val_9", auth: "auth_val_9" },
+          }),
+        };
+      },
+    },
+  };
+  const { mgr: invalidStateMgr } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return invalidStateReg;
+        },
+        ready: Promise.resolve(invalidStateReg),
+      },
+    }),
+  });
+  const recovered = await invalidStateMgr.enablePushNotifications();
+  assert.equal(recovered.ok, true);
+  assert.equal(staleUnsubscribed, true);
+  assert.equal(subscribeCalls, 2);
+  assert.equal(invalidStateMgr.getState().subscribed, true);
+
+  // Unrecovered InvalidStateError must map to conflicting-key guidance (NOT FCM/VPN guidance)
+  // and must NOT unsubscribe when existing subscription key already matches
+  const matchedBytes = urlBase64ToUint8Array("AQAB");
+  let matchedUnsubCalled = false;
+  let unrecoveredSubscribeCalls = 0;
+  const matchedSub = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/matched-sub",
+    options: { applicationServerKey: matchedBytes.buffer },
+    async unsubscribe() {
+      matchedUnsubCalled = true;
+      return true;
+    },
+  };
+  let unrecoveredLookup = 0;
+  const unrecoveredReg = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" },
+    pushManager: {
+      async getSubscription() {
+        unrecoveredLookup += 1;
+        return unrecoveredLookup === 1 ? null : matchedSub;
+      },
+      async subscribe() {
+        unrecoveredSubscribeCalls += 1;
+        throw new DOMException(
+          "Registration failed - A subscription with a different applicationServerKey already exists",
+          "InvalidStateError"
+        );
+      },
+    },
+  };
+  const { mgr: unrecoveredMgr } = createLifecycleTestFixtures({
+    publicKeyBase64Url: "AQAB",
+    setupNav: () => ({
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          return unrecoveredReg;
+        },
+        ready: Promise.resolve(unrecoveredReg),
+      },
+    }),
+  });
+  const unrecoveredRes = await unrecoveredMgr.enablePushNotifications();
+  assert.equal(unrecoveredRes.ok, false);
+  assert.equal(unrecoveredSubscribeCalls, 1);
+  assert.equal(matchedUnsubCalled, false);
+  assert.match(unrecoveredMgr.getState().error, /conflicting push key registration/i);
+  assert.doesNotMatch(unrecoveredMgr.getState().error, /VPN|fcm\.googleapis\.com/i);
+});
+
+test("Chrome Push Remediation 10: handles stale/redundant SW re-registration, SW_REGISTER_FAILED retry, and diagnostics epoch isolation", async () => {
+  let registerAttempt = 0;
+  const workerObj = { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" };
+  const activeRegA = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: workerObj,
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        return {
+          endpoint: "https://fcm.googleapis.com/fcm/send/sub-a",
+          toJSON: () => ({
+            endpoint: "https://fcm.googleapis.com/fcm/send/sub-a",
+            keys: { p256dh: "p256dh_a", auth: "auth_a" },
+          }),
+        };
+      },
+    },
+  };
+  const freshWorker = { state: "activated", scriptURL: "https://call-buddy-ai.vercel.app/sw.js" };
+  const activeRegB = {
+    scope: "https://call-buddy-ai.vercel.app/",
+    active: freshWorker,
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        return {
+          endpoint: "https://fcm.googleapis.com/fcm/send/sub-b",
+          toJSON: () => ({
+            endpoint: "https://fcm.googleapis.com/fcm/send/sub-b",
+            keys: { p256dh: "p256dh_b", auth: "auth_b" },
+          }),
+        };
+      },
+    },
+  };
+
+  let resolveDelayedDiag;
+  let diagDelayedPromise = new Promise((r) => {
+    resolveDelayedDiag = r;
+  });
+  let saveShouldFail = false;
+
+  const storage = createMemoryStorage();
+  const mgr = createPushSubscriptionManager({
+    apiBaseUrl: "https://callbuddy-ai.duckdns.org",
+    getAuthToken: () => "tok_epoch",
+    getCurrentUser: () => ({ id: "507f1f77bcf86cd799439099" }),
+    storage,
+    win: {
+      location: { origin: "https://call-buddy-ai.vercel.app" },
+      PushManager: function PushManager() {},
+    },
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/134",
+      serviceWorker: {
+        async register() {
+          registerAttempt += 1;
+          if (registerAttempt === 1) {
+            throw new DOMException("Network error loading sw.js", "NetworkError");
+          }
+          return registerAttempt === 2 ? activeRegA : activeRegB;
+        },
+        get ready() {
+          return Promise.resolve(registerAttempt <= 2 ? activeRegA : activeRegB);
+        },
+      },
+    },
+    fetchFn: async (url) => {
+      if (url.includes("/api/push/status")) {
+        return diagDelayedPromise;
+      }
+      if (url.endsWith("/api/push/vapid-public-key")) {
+        return { ok: true, status: 200, json: async () => ({ configured: true, publicKey: "AQAB" }) };
+      }
+      if (url.endsWith("/api/push/subscribe")) {
+        return saveShouldFail
+          ? { ok: false, status: 500, json: async () => ({ error: "Save failed" }) }
+          : { ok: true, status: 201, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  // SW_REGISTER_FAILED clears registrationPromise so retry succeeds
+  const regFail = await mgr.enablePushNotifications();
+  assert.equal(regFail.ok, false);
+  assert.equal(regFail.code, "SW_REGISTER_FAILED");
+  assert.equal(mgr.getState().swRegistered, false);
+
+  const retryOk = await mgr.enablePushNotifications();
+  assert.equal(retryOk.ok, true);
+  assert.equal(registerAttempt, 2);
+
+  // Worker later turns redundant: next enable re-registers instead of using stale registration
+  workerObj.state = "redundant";
+  const staleRedundantOk = await mgr.enablePushNotifications();
+  assert.equal(staleRedundantOk.ok, true);
+  assert.equal(registerAttempt, 3);
+
+  // In-flight diagnostics started before failed enable cannot overwrite deviceSubscribed/deliveryOperational
+  diagDelayedPromise = new Promise((r) => {
+    resolveDelayedDiag = r;
+  });
+  const pendingDiag = mgr.fetchPushDiagnostics();
+  saveShouldFail = true;
+  const failedSave = await mgr.enablePushNotifications();
+  assert.equal(failedSave.ok, false);
+  assert.equal(mgr.getState().subscribed, false);
+
+  resolveDelayedDiag({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      vapidConfigured: true,
+      activeSubscriptionCount: 1,
+      deviceSubscribed: true,
+      deliveryOperational: true,
+    }),
+  });
+  const diagRes = await pendingDiag;
+  assert.equal(diagRes.reason, "stale");
+  assert.equal(mgr.getState().subscribed, false);
+  assert.equal(mgr.getState().deviceSubscribed, false);
+  assert.equal(mgr.getState().deliveryOperational, false);
+});

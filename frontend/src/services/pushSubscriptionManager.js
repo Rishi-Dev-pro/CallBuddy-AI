@@ -19,6 +19,207 @@ export function detectDevicePlatform(nav = typeof navigator !== "undefined" ? na
   return "web";
 }
 
+function createPushError(code, message, extra = {}) {
+  const error = new Error(message);
+  error.code = code;
+  if (extra.stage) error.stage = extra.stage;
+  if (extra.causeName) error.causeName = extra.causeName;
+  return error;
+}
+
+function sanitizeDiagnosticText(raw) {
+  const str = String(raw || "")
+    .replace(/https?:\/\/[^\s]+/gi, "[url-redacted]")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?/g, "[jwt-redacted]")
+    .trim();
+  return str.slice(0, 160);
+}
+
+function toUint8ArrayView(value) {
+  if (!value) return null;
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return null;
+}
+
+function compareApplicationServerKeys(existingKeyRaw, expectedBytes) {
+  const existingBytes = toUint8ArrayView(existingKeyRaw);
+  if (!existingBytes || existingBytes.length === 0) return null;
+  if (!expectedBytes || existingBytes.length !== expectedBytes.length) return false;
+  for (let i = 0; i < existingBytes.length; i += 1) {
+    if (existingBytes[i] !== expectedBytes[i]) return false;
+  }
+  return true;
+}
+
+async function awaitWithTimeout(promise, timeoutMs, timeoutCode, timeoutMessage, stage) {
+  const boundedMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 8000;
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(createPushError(timeoutCode, timeoutMessage, { stage }));
+        }, boundedMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+async function waitForWorkerActivated(worker, timeoutMs) {
+  if (!worker) return false;
+  if (worker.state === "activated") return true;
+  if (worker.state === "redundant") return false;
+  if (typeof worker.addEventListener !== "function") {
+    return worker.state !== "installing" && worker.state !== "activating";
+  }
+
+  const boundedMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 8000;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer !== null) clearTimeout(timer);
+      if (typeof worker.removeEventListener === "function") {
+        worker.removeEventListener("statechange", onStateChange);
+      }
+    };
+    const onStateChange = () => {
+      if (settled) return;
+      if (worker.state === "activated") {
+        settled = true;
+        cleanup();
+        resolve(true);
+      } else if (worker.state === "redundant") {
+        settled = true;
+        cleanup();
+        resolve(false);
+      }
+    };
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        createPushError(
+          "SW_READY_TIMEOUT",
+          "Service Worker activation timed out.",
+          { stage: "sw_activation" }
+        )
+      );
+    }, boundedMs);
+    worker.addEventListener("statechange", onStateChange);
+    onStateChange();
+  });
+}
+
+function parseHttpUrl(raw, base) {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    return base ? new URL(raw, base) : new URL(raw);
+  } catch {
+    return null;
+  }
+}
+
+function validateServiceWorkerRegistration(reg, { win, swPath, requireStrict }) {
+  if (!reg || !reg.pushManager) {
+    throw createPushError("SW_UNAVAILABLE", "Service Worker registration unavailable.", {
+      stage: "sw_registration",
+    });
+  }
+  if (!requireStrict) return;
+
+  if (!reg.active) {
+    throw createPushError("SW_INACTIVE", "No active Service Worker is controlling this scope.", {
+      stage: "sw_activation",
+    });
+  }
+  if (reg.active.state !== "activated") {
+    throw createPushError(
+      "SW_INACTIVE",
+      `Service Worker is in '${reg.active.state || "unknown"}' state instead of 'activated'.`,
+      { stage: "sw_activation" }
+    );
+  }
+
+  const rawOrigin = win?.location?.origin;
+  if (rawOrigin) {
+    const parsedOriginUrl = parseHttpUrl(rawOrigin);
+    if (!parsedOriginUrl) {
+      throw createPushError("SW_SCOPE_MISMATCH", "Invalid application origin for Service Worker.", {
+        stage: "sw_validation",
+      });
+    }
+    const expectedOrigin = parsedOriginUrl.origin;
+    const expectedScriptUrl = parseHttpUrl(swPath || "/sw.js", expectedOrigin);
+    if (!expectedScriptUrl) {
+      throw createPushError("SW_SCRIPT_MISMATCH", "Invalid Service Worker path.", {
+        stage: "sw_validation",
+      });
+    }
+
+    const parsedScope = parseHttpUrl(reg.scope);
+    if (!parsedScope || parsedScope.origin !== expectedOrigin || parsedScope.pathname !== "/") {
+      throw createPushError("SW_SCOPE_MISMATCH", "Service Worker scope mismatch.", {
+        stage: "sw_validation",
+      });
+    }
+
+    const parsedScript = parseHttpUrl(reg.active.scriptURL);
+    if (
+      !parsedScript ||
+      parsedScript.origin !== expectedOrigin ||
+      parsedScript.pathname !== expectedScriptUrl.pathname
+    ) {
+      throw createPushError("SW_SCRIPT_MISMATCH", "Active Service Worker scriptURL mismatch.", {
+        stage: "sw_validation",
+      });
+    }
+  }
+}
+
+export function formatPushEnableError(err) {
+  const code = String(err?.code || "");
+  const name = String(err?.name || "");
+  const msg = String(err?.message || "");
+  const lower = msg.toLowerCase();
+
+  if (code === "SW_READY_TIMEOUT") {
+    return "Background notification worker timed out while activating. Reload the page once and click Enable Background Alerts again.";
+  }
+  if (code === "SW_SCOPE_MISMATCH" || code === "SW_SCRIPT_MISMATCH") {
+    return "Service Worker scope or script mismatch for this origin. Reload the page or clear site data for this site and try again.";
+  }
+  if (code === "SW_INACTIVE" || code === "SW_UNAVAILABLE" || code === "SW_REGISTER_FAILED") {
+    return "Background Service Worker did not finish activating. Reload the page once and try Enable Background Alerts again.";
+  }
+  if (name === "NotAllowedError" || lower.includes("permission denied")) {
+    return "Chrome notification permission is blocked for this site. Click the site settings icon in the address bar, set Notifications to Allow, and try again.";
+  }
+  if (lower.includes("no active service worker")) {
+    return "Service Worker is still activating. Wait a moment or reload once, then click Enable Background Alerts again.";
+  }
+  if (name === "InvalidStateError" || lower.includes("different applicationserverkey")) {
+    return "This browser has a conflicting push key registration. Reset notification permission in Chrome site settings for this site and try again.";
+  }
+  if (
+    name === "AbortError" ||
+    lower.includes("push service error") ||
+    lower.includes("registration failed")
+  ) {
+    return "Chrome could not connect to the push service (FCM) to register this device. Check VPN, firewall, ad-blockers, or Chrome site/network settings blocking Google push messaging (fcm.googleapis.com / mtalk.google.com), and test outside Incognito. In-app banners and ringtones still work while CallBuddy is open.";
+  }
+  return sanitizeDiagnosticText(msg) || "Could not enable Web Push notifications.";
+}
+
 export function createPushSubscriptionManager({
   apiBaseUrl = "",
   getAuthToken,
@@ -28,6 +229,9 @@ export function createPushSubscriptionManager({
   win = typeof window !== "undefined" ? window : null,
   fetchFn = (...args) => globalThis.fetch(...args),
   swPath = "/sw.js",
+  swReadyTimeoutMs = 8000,
+  requireActivatedWorker = true,
+  logger = typeof console !== "undefined" ? console : null,
 } = {}) {
   let state = {
     swRegistered: false,
@@ -47,6 +251,8 @@ export function createPushSubscriptionManager({
   };
   const listeners = new Set();
   let registrationPromise = null;
+  let enableInFlightPromise = null;
+  let diagnosticsEpoch = 0;
 
   function emitState() {
     const snap = { ...state };
@@ -73,27 +279,133 @@ export function createPushSubscriptionManager({
     };
   }
 
+  function logSanitizedFailure(stage, err) {
+    if (typeof logger?.warn !== "function") return;
+    logger.warn("[CallBuddy Push]", {
+      stage: err?.stage || stage,
+      code: err?.code || null,
+      name: err?.causeName || err?.name || "Error",
+      message: sanitizeDiagnosticText(err?.message),
+    });
+  }
+
+  function clearRegistrationIfMatches(targetPromise) {
+    if (!targetPromise || registrationPromise === targetPromise) {
+      registrationPromise = null;
+    }
+  }
+
+  async function resolveReadyServiceWorkerRegistration() {
+    if (!nav || !("serviceWorker" in nav) || typeof nav.serviceWorker?.register !== "function") {
+      throw createPushError("SW_UNAVAILABLE", "Service Worker API unavailable.", {
+        stage: "sw_registration",
+      });
+    }
+
+    if (registrationPromise) {
+      const existing = await registrationPromise;
+      const hasCachedLifecycleSurface = Boolean(
+        nav.serviceWorker.ready ||
+          (existing && ("active" in existing || "installing" in existing || "waiting" in existing)) ||
+          win?.location?.origin
+      );
+      const cachedStrict = Boolean(requireActivatedWorker && hasCachedLifecycleSurface);
+      if (!cachedStrict || (existing?.active && existing.active.state === "activated")) {
+        return existing;
+      }
+      registrationPromise = null;
+    }
+
+    const totalBudgetMs =
+      Number.isFinite(Number(swReadyTimeoutMs)) && Number(swReadyTimeoutMs) > 0
+        ? Number(swReadyTimeoutMs)
+        : 8000;
+    const startedAt = Date.now();
+    const pending = (async () => {
+      let reg;
+      try {
+        reg = await awaitWithTimeout(
+          nav.serviceWorker.register(swPath, { scope: "/" }),
+          totalBudgetMs,
+          "SW_READY_TIMEOUT",
+          "Timed out waiting for Service Worker registration.",
+          "sw_registration"
+        );
+      } catch (err) {
+        if (err?.code === "SW_READY_TIMEOUT") throw err;
+        throw createPushError(
+          "SW_REGISTER_FAILED",
+          err?.message || "Service Worker registration failed.",
+          { stage: "sw_registration", causeName: err?.name }
+        );
+      }
+
+      if (!reg) {
+        throw createPushError("SW_UNAVAILABLE", "Service Worker registration unavailable.", {
+          stage: "sw_registration",
+        });
+      }
+
+      const hasLifecycleSurface = Boolean(
+        nav.serviceWorker.ready ||
+          "active" in reg ||
+          "installing" in reg ||
+          "waiting" in reg ||
+          win?.location?.origin
+      );
+
+      let activeReg = reg;
+      if (nav.serviceWorker.ready && typeof nav.serviceWorker.ready.then === "function") {
+        const readyBudgetMs = Math.max(1, totalBudgetMs - (Date.now() - startedAt));
+        activeReg = await awaitWithTimeout(
+          nav.serviceWorker.ready,
+          readyBudgetMs,
+          "SW_READY_TIMEOUT",
+          "Timed out waiting for navigator.serviceWorker.ready.",
+          "sw_ready"
+        );
+      }
+
+      if (activeReg?.active && activeReg.active.state && activeReg.active.state !== "activated") {
+        const activateBudgetMs = Math.max(1, totalBudgetMs - (Date.now() - startedAt));
+        const becameActivated = await waitForWorkerActivated(activeReg.active, activateBudgetMs);
+        if (!becameActivated) {
+          throw createPushError("SW_INACTIVE", "Service Worker became redundant before activation.", {
+            stage: "sw_activation",
+          });
+        }
+      }
+
+      const strictRequired = Boolean(requireActivatedWorker && hasLifecycleSurface);
+      validateServiceWorkerRegistration(activeReg, {
+        win,
+        swPath,
+        requireStrict: strictRequired,
+      });
+
+      updateState({ swRegistered: true });
+      if (typeof activeReg.update === "function") {
+        void activeReg.update().catch(() => {});
+      }
+      return activeReg;
+    })();
+
+    registrationPromise = pending;
+    try {
+      return await pending;
+    } catch (err) {
+      clearRegistrationIfMatches(pending);
+      updateState({ swRegistered: false });
+      throw err;
+    }
+  }
+
   async function ensureServiceWorkerRegistration() {
-    if (!nav || !("serviceWorker" in nav)) {
+    try {
+      return await resolveReadyServiceWorkerRegistration();
+    } catch {
       return null;
     }
-    if (!registrationPromise) {
-      registrationPromise = nav.serviceWorker
-        .register(swPath, { scope: "/" })
-        .then((reg) => {
-          updateState({ swRegistered: true });
-          if (typeof reg.update === "function") {
-            void reg.update().catch(() => {});
-          }
-          return reg;
-        })
-        .catch(() => {
-          registrationPromise = null;
-          updateState({ swRegistered: false });
-          return null;
-        });
-    }
-    return registrationPromise;
   }
 
   async function syncExistingSubscription() {
@@ -131,17 +443,27 @@ export function createPushSubscriptionManager({
         }),
       });
       if (res.status === 404) {
+        diagnosticsEpoch += 1;
         updateState({
           backendOutdated: true,
           vapidConfigured: null,
+          subscribed: false,
+          deviceSubscribed: false,
+          deliveryOperational: false,
           error:
             "This backend server does not support background Web Push yet (missing /api/push routes).",
         });
         return { ok: false, backendOutdated: true, reason: "backend_outdated" };
       }
       if (!res.ok) {
+        diagnosticsEpoch += 1;
         const errBody = await res.json().catch(() => ({}));
-        updateState({ error: errBody?.error || state.error || "" });
+        updateState({
+          subscribed: false,
+          deviceSubscribed: false,
+          deliveryOperational: false,
+          error: errBody?.error || state.error || "",
+        });
         return { ok: false, reason: "server_rejected" };
       }
       updateState({
@@ -152,6 +474,12 @@ export function createPushSubscriptionManager({
       await fetchPushDiagnostics();
       return { ok: true, subscribed: true };
     } catch {
+      diagnosticsEpoch += 1;
+      updateState({
+        subscribed: false,
+        deviceSubscribed: false,
+        deliveryOperational: false,
+      });
       return { ok: false, reason: "sync_failed" };
     }
   }
@@ -162,6 +490,7 @@ export function createPushSubscriptionManager({
     if (!token || !userId) {
       return { ok: false, reason: "unauthenticated" };
     }
+    const reqEpoch = ++diagnosticsEpoch;
     const deviceId = getOrCreateWebDeviceId(userId, storage);
     const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : "";
     try {
@@ -170,6 +499,9 @@ export function createPushSubscriptionManager({
         cache: "no-store",
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (reqEpoch !== diagnosticsEpoch) {
+        return { ok: false, reason: "stale" };
+      }
       if (res.status === 404) {
         updateState({
           backendOutdated: true,
@@ -181,6 +513,9 @@ export function createPushSubscriptionManager({
         return { ok: false, backendOutdated: true, status: 404 };
       }
       const data = await res.json().catch(() => ({}));
+      if (reqEpoch !== diagnosticsEpoch) {
+        return { ok: false, reason: "stale" };
+      }
       if (!res.ok) {
         return { ok: false, status: res.status, error: data?.error || "Failed to load push status." };
       }
@@ -214,14 +549,74 @@ export function createPushSubscriptionManager({
     }
   }
 
-  async function enablePushNotifications() {
+  async function subscribeWithKeyVerification(reg, publicKey) {
+    const expectedKeyBytes = urlBase64ToUint8Array(publicKey);
+    const existingSub = await reg.pushManager.getSubscription();
+    if (existingSub) {
+      const keyMatches = compareApplicationServerKeys(
+        existingSub.options?.applicationServerKey,
+        expectedKeyBytes
+      );
+      if (keyMatches !== false) {
+        return existingSub;
+      }
+      if (typeof existingSub.unsubscribe === "function") {
+        await existingSub.unsubscribe().catch(() => {});
+      }
+    }
+
+    try {
+      return await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: expectedKeyBytes,
+      });
+    } catch (err) {
+      const msgLower = String(err?.message || "").toLowerCase();
+      if (err?.name === "InvalidStateError" || msgLower.includes("different applicationserverkey")) {
+        const staleSub = await reg.pushManager.getSubscription().catch(() => null);
+        if (staleSub) {
+          const staleKeyMatches = compareApplicationServerKeys(
+            staleSub.options?.applicationServerKey,
+            expectedKeyBytes
+          );
+          if (
+            (staleKeyMatches === false ||
+              (staleKeyMatches === null && msgLower.includes("different applicationserverkey"))) &&
+            typeof staleSub.unsubscribe === "function"
+          ) {
+            await staleSub.unsubscribe().catch(() => {});
+            return await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: expectedKeyBytes,
+            });
+          }
+        }
+      }
+      throw err;
+    }
+  }
+
+  async function runEnablePushNotifications() {
     const token = getAuthToken?.();
     const userId = getCurrentUser?.()?.id;
     if (!token || !userId) {
+      diagnosticsEpoch += 1;
+      updateState({
+        subscribed: false,
+        deviceSubscribed: false,
+        deliveryOperational: false,
+      });
       return { ok: false, error: "Authentication required." };
     }
     if (!state.pushSupported) {
-      updateState({ error: "Web Push notifications are not supported in this browser." });
+      diagnosticsEpoch += 1;
+      const msg = "Web Push notifications are not supported in this browser.";
+      updateState({
+        subscribed: false,
+        deviceSubscribed: false,
+        deliveryOperational: false,
+        error: msg,
+      });
       return { ok: false, error: "Web Push is unsupported." };
     }
 
@@ -232,48 +627,52 @@ export function createPushSubscriptionManager({
         headers: { Authorization: `Bearer ${token}` },
       });
       if (keyRes.status === 404) {
+        diagnosticsEpoch += 1;
         const msg =
           "Backend server needs to be updated before background push notifications can be enabled (push API unavailable).";
         updateState({
           busy: false,
           backendOutdated: true,
           vapidConfigured: null,
+          subscribed: false,
+          deviceSubscribed: false,
+          deliveryOperational: false,
           error: msg,
         });
         return { ok: false, backendOutdated: true, error: msg };
       }
       const keyData = await keyRes.json().catch(() => ({}));
       if (!keyRes.ok) {
+        diagnosticsEpoch += 1;
         const msg = keyData?.error || `Server error (${keyRes.status}) checking push configuration.`;
-        updateState({ busy: false, error: msg });
+        updateState({
+          busy: false,
+          subscribed: false,
+          deviceSubscribed: false,
+          deliveryOperational: false,
+          error: msg,
+        });
         return { ok: false, error: msg };
       }
       if (!keyData?.configured || !keyData?.publicKey) {
+        diagnosticsEpoch += 1;
         const msg =
           "Web Push is disabled on the backend server because VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY are not configured yet (in-app alerts only).";
         updateState({
           busy: false,
           backendOutdated: false,
           vapidConfigured: false,
+          subscribed: false,
+          deviceSubscribed: false,
+          deliveryOperational: false,
           error: msg,
         });
         return { ok: false, error: "VAPID not configured on server." };
       }
 
       updateState({ vapidConfigured: true });
-      const reg = await ensureServiceWorkerRegistration();
-      if (!reg?.pushManager) {
-        updateState({ busy: false, error: "Service Worker registration unavailable." });
-        return { ok: false, error: "Service Worker unavailable." };
-      }
-
-      let sub = await reg.pushManager.getSubscription();
-      if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(keyData.publicKey),
-        });
-      }
+      const reg = await resolveReadyServiceWorkerRegistration();
+      const sub = await subscribeWithKeyVerification(reg, keyData.publicKey);
 
       const deviceId = getOrCreateWebDeviceId(userId, storage);
       const saveRes = await fetchFn(`${apiBaseUrl}/api/push/subscribe`, {
@@ -290,8 +689,15 @@ export function createPushSubscriptionManager({
       });
       const saveBody = await saveRes.json().catch(() => ({}));
       if (!saveRes.ok) {
+        diagnosticsEpoch += 1;
         const errMsg = saveBody?.error || "Could not save push subscription.";
-        updateState({ busy: false, subscribed: false, error: errMsg });
+        updateState({
+          busy: false,
+          subscribed: false,
+          deviceSubscribed: false,
+          deliveryOperational: false,
+          error: errMsg,
+        });
         return { ok: false, error: errMsg };
       }
 
@@ -306,9 +712,45 @@ export function createPushSubscriptionManager({
       void fetchPushDiagnostics();
       return { ok: true, subscription: saveBody.subscription };
     } catch (err) {
-      const errMsg = err?.message || "Could not enable Web Push notifications.";
-      updateState({ busy: false, error: errMsg });
-      return { ok: false, error: errMsg };
+      diagnosticsEpoch += 1;
+      const errMsgLower = String(err?.message || "").toLowerCase();
+      if (err?.code === "SW_INACTIVE" || errMsgLower.includes("no active service worker")) {
+        registrationPromise = null;
+      }
+      logSanitizedFailure("enable_push", err);
+      const errMsg = formatPushEnableError(err);
+      updateState({
+        busy: false,
+        subscribed: false,
+        deviceSubscribed: false,
+        deliveryOperational: false,
+        error: errMsg,
+      });
+      return { ok: false, error: errMsg, code: err?.code || err?.name || "PUSH_ENABLE_FAILED" };
+    }
+  }
+
+  async function enablePushNotifications() {
+    if (enableInFlightPromise) {
+      return enableInFlightPromise;
+    }
+    let settleInFlight;
+    const gatePromise = new Promise((resolve) => {
+      settleInFlight = resolve;
+    });
+    enableInFlightPromise = gatePromise;
+    try {
+      const result = await runEnablePushNotifications();
+      settleInFlight(result);
+      return result;
+    } catch (err) {
+      const fallback = { ok: false, error: formatPushEnableError(err) };
+      settleInFlight(fallback);
+      throw err;
+    } finally {
+      if (enableInFlightPromise === gatePromise) {
+        enableInFlightPromise = null;
+      }
     }
   }
 
@@ -400,6 +842,7 @@ export function createPushSubscriptionManager({
       }
     }
 
+    diagnosticsEpoch += 1;
     updateState({
       busy: false,
       subscribed: false,
