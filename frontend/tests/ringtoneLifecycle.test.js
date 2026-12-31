@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULT_RINGTONE_PREFERENCES,
+  ensureRingtonePreferencesInitialized,
   getRingtonePreferencesStorageKey,
   loadRingtonePreferences,
   saveRingtonePreferences,
@@ -283,6 +284,20 @@ test("ringtonePreferences isolates per user, clamps volume, and handles malforme
   // Explicit null disables storage fallback cleanly while omitted uses fallback cleanly when window absent
   assert.deepEqual(loadRingtonePreferences("user_1", null), DEFAULT_RINGTONE_PREFERENCES);
   assert.deepEqual(loadRingtonePreferences("user_1"), DEFAULT_RINGTONE_PREFERENCES);
+
+  // Bug 5: New user records initialize enabled by default; returning explicit disabled preferences remain preserved
+  const freshUserPrefs = ensureRingtonePreferencesInitialized("brand_new_user", storage);
+  assert.deepEqual(freshUserPrefs, { enabled: true, aiDistinctCadence: true, volume: 0.7 });
+  assert.deepEqual(
+    JSON.parse(storage.getItem("callbuddy_ringtone_prefs_brand_new_user")),
+    DEFAULT_RINGTONE_PREFERENCES
+  );
+
+  saveRingtonePreferences("brand_new_user", { enabled: false, volume: 0.3 }, storage);
+  const returningPrefs = ensureRingtonePreferencesInitialized("brand_new_user", storage);
+  assert.equal(returningPrefs.enabled, false);
+  assert.equal(returningPrefs.volume, 0.3);
+  assert.equal(returningPrefs.aiDistinctCadence, true);
 });
 
 test("titleAlertManager restores original title and respects prefers-reduced-motion", () => {
@@ -345,19 +360,19 @@ test("ringtoneManager uses human vs distinct AI cadences, is idempotent, and swa
   assert.equal(rm.getState().playbackStatus, RINGTONE_STATUS.PLAYING);
   const humanOscs = [...ctx.getCreatedOscillators()];
   const humanFreqs = humanOscs.map((o) => o.frequency.value);
-  assert.ok(humanFreqs.includes(440) && humanFreqs.includes(480));
+  assert.ok(humanFreqs.includes(349.23) && humanFreqs.includes(440) && humanFreqs.includes(523.25));
   const countBeforeDup = humanOscs.length;
 
   // Duplicate startIncoming for same callId is idempotent
   await rm.startIncoming({ callId: "call_h1", callerType: "human" });
   assert.equal(ctx.getCreatedOscillators().length, countBeforeDup);
 
-  // Overlapping incoming AI call stops ALL previous oscillators cleanly before starting AI cadence
+  // Overlapping incoming AI call stops ALL previous oscillators cleanly before starting AI shimmer variation
   await rm.startIncoming({ callId: "call_ai2", callerType: "ai" });
   assert.equal(rm.getState().activeCallId, "call_ai2");
   assert.ok(humanOscs.every((o) => o.disconnected === true));
   const allFreqs = ctx.getCreatedOscillators().map((o) => o.frequency.value);
-  assert.ok(allFreqs.includes(523.25) && allFreqs.includes(659.25) && allFreqs.includes(783.99));
+  assert.ok(allFreqs.includes(659.25) && allFreqs.includes(698.46));
 
   rm.stop();
   assert.equal(rm.getState().playbackStatus, RINGTONE_STATUS.IDLE);
@@ -388,8 +403,8 @@ test("ringtoneSynth fades out playing nodes without premature disconnect and sto
   const oscs = ctx.getCreatedOscillators();
   const playingOscs = oscs.filter((o) => o.startedAt <= ctx.currentTime);
   const futureOscs = oscs.filter((o) => o.startedAt > ctx.currentTime);
-  assert.equal(playingOscs.length, 2);
-  assert.equal(futureOscs.length, 2);
+  assert.ok(playingOscs.length >= 2);
+  assert.ok(futureOscs.length >= 2);
 
   // Non-immediate stop ramps playing nodes down and defers disconnect until onended
   rm.stop({ immediate: false });
@@ -397,7 +412,7 @@ test("ringtoneSynth fades out playing nodes without premature disconnect and sto
   assert.ok(futureOscs.every((o) => o.disconnected === true && o.stoppedAt === ctx.currentTime));
 
   // Verify fade-out ramp values were scheduled
-  const playingGains = ctx.getCreatedGains().slice(1, 3);
+  const playingGains = ctx.getCreatedGains().slice(1, 1 + playingOscs.length);
   assert.ok(playingGains.every((g) => g.gain.ramps.some((r) => r.v === 0.0001)));
 
   // Trigger onended completes deferred disconnect cleanly
@@ -405,8 +420,9 @@ test("ringtoneSynth fades out playing nodes without premature disconnect and sto
   assert.ok(playingOscs.every((o) => o.disconnected === true));
 
   // Verify 80ms fallback cleanup timer disconnects nodes when onended never fires
+  const beforeFallbackCount = ctx.getCreatedOscillators().length;
   rm.startIncoming({ callId: "call_fade_fallback", callerType: "human" });
-  const fallbackOscs = ctx.getCreatedOscillators().slice(4);
+  const fallbackOscs = ctx.getCreatedOscillators().slice(beforeFallbackCount);
   const fallbackPlaying = fallbackOscs.filter((o) => o.startedAt <= ctx.currentTime);
   rm.stop({ immediate: false });
   assert.ok(fallbackPlaying.every((o) => o.disconnected === false));

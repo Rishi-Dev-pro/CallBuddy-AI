@@ -77,6 +77,11 @@ class MockRTCPeerConnection {
     this.connectionState = state;
     this.onconnectionstatechange?.();
   }
+
+  simulateIceState(iceState) {
+    this.iceConnectionState = iceState;
+    this.oniceconnectionstatechange?.();
+  }
 }
 
 test("oneToOneCallRtcClient handles mic permission, duplicate prevention, ICE buffering, and cleanup", async (t) => {
@@ -430,5 +435,70 @@ test("oneToOneCallRtcClient handles mic permission, duplicate prevention, ICE bu
       ),
       true
     );
+  });
+
+  await t.test("iceConnectionState 'completed' fallback notifies connected once without duplicate emits, and failed state never reports connected", async () => {
+    const socket = createMockSocket();
+    let activePc = null;
+    const states = [];
+
+    const client = createOneToOneCallRtcClient({
+      apiBaseUrl: "http://localhost:5000",
+      getAuthToken: () => "jwt_token_123",
+      socket,
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({ mode: "stun-only", iceServers: [] }),
+      }),
+      PeerConnectionClass: (cfg) => {
+        activePc = new MockRTCPeerConnection(cfg);
+        return activePc;
+      },
+      getMediaDevices: () => ({
+        getUserMedia: async () => ({ getTracks: () => [{ kind: "audio", stop: () => {} }] }),
+      }),
+      onConnectionStateChange: ({ state }) => states.push(state),
+    });
+
+    await client.startCall({ callId: "call_ice_completed", isCaller: true });
+    socket.trigger("call:signal:answer", {
+      callId: "call_ice_completed",
+      description: { type: "answer", sdp: "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n" },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    activePc.simulateIceState("completed");
+    activePc.simulateState("connected");
+    assert.deepEqual(
+      states.filter((s) => s === "connected"),
+      ["connected"]
+    );
+    client.cleanup();
+
+    const failSocket = createMockSocket();
+    let failPc = null;
+    const failStates = [];
+    const failClient = createOneToOneCallRtcClient({
+      apiBaseUrl: "http://localhost:5000",
+      getAuthToken: () => "jwt_token_123",
+      socket: failSocket,
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({ mode: "stun-only", iceServers: [] }),
+      }),
+      PeerConnectionClass: (cfg) => {
+        failPc = new MockRTCPeerConnection(cfg);
+        return failPc;
+      },
+      getMediaDevices: () => ({
+        getUserMedia: async () => ({ getTracks: () => [{ kind: "audio", stop: () => {} }] }),
+      }),
+      onConnectionStateChange: ({ state }) => failStates.push(state),
+    });
+
+    await failClient.startCall({ callId: "call_ice_failed_no_timer", isCaller: true });
+    failPc.simulateIceState("failed");
+    assert.equal(failStates.includes("connected"), false);
+    assert.equal(failStates.includes("failed"), true);
+    failClient.cleanup();
   });
 });

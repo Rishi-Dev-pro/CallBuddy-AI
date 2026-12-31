@@ -4376,3 +4376,47 @@ textarea:focus-visible {
     animation: none;
   }
 }
+
+.ringtone-notification-card {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(222, 229, 211, 0.12);
+}
+
+.ringtone-notification-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #edf4e6;
+  font: 11px "DM Mono", monospace;
+}
+
+.ringtone-perm-badge {
+  padding: 2px 7px;
+  border: 1px solid rgba(183, 255, 54, 0.35);
+  background: rgba(183, 255, 54, 0.08);
+  color: var(--lime);
+  font: 9px "DM Mono", monospace;
+}
+
+.call-output-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  min-height: 38px;
+  border: 1px solid rgba(129, 199, 255, 0.4);
+  background: rgba(58, 157, 255, 0.1);
+  color: #9bd3ff;
+}
+
+.call-output-select-wrap select {
+  border: 0;
+  background: transparent;
+  color: #eef4e9;
+  font: 9px "DM Mono", monospace;
+  max-width: 150px;
+  outline: 0;
+}

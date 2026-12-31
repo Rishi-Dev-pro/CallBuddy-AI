@@ -157,6 +157,8 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
         allowedCategories: ["reminder", "check_in"],
         maxCallsPerDay: 4,
         recordSummary: true,
+        recordTranscript: true,
+        shareTranscriptWithSender: false,
         quietHours: {
           enabled: true,
           startTime: "22:30",
@@ -172,12 +174,70 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
     assert.equal(updated.data.preferences.timezone, "Asia/Kolkata");
     assert.equal(updated.data.preferences.maxCallsPerDay, 4);
     assert.equal(updated.data.preferences.recordSummary, true);
+    assert.equal(updated.data.preferences.recordTranscript, true);
+    assert.equal(updated.data.preferences.shareTranscriptWithSender, false);
     assert.equal(updated.data.preferences.quietHours.startMinute, 22 * 60 + 30);
     assert.equal(updated.data.preferences.quietHours.endMinute, 7 * 60 + 15);
     assert.deepEqual(updated.data.preferences.allowedSenderIds, [String(rishi._id)]);
     assert.deepEqual(updated.data.preferences.blockedSenderIds, [String(stranger._id)]);
     assert.equal(updated.data.preferences.allowedSenders[0].displayTag, `@rp_${runId}`);
     assert.equal(updated.data.preferences.blockedSenders[0].displayTag, `@sp_${runId}`);
+
+    // Non-boolean consent values must be rejected explicitly (fail-closed validation)
+    for (const badField of ["recordSummary", "recordTranscript", "shareTranscriptWithSender"]) {
+      const badConsentRes = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+        method: "PATCH",
+        token: alexToken,
+        body: { [badField]: "yes" },
+      });
+      assert.equal(badConsentRes.status, 400);
+    }
+
+    // Independent governance: shareTranscriptWithSender can be updated independently without forcing recordTranscript
+    const shareOnlyRes = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      method: "PATCH",
+      token: alexToken,
+      body: {
+        recordTranscript: false,
+        shareTranscriptWithSender: true,
+      },
+    });
+    assert.equal(shareOnlyRes.status, 200);
+    assert.equal(shareOnlyRes.data.preferences.recordTranscript, false);
+    assert.equal(shareOnlyRes.data.preferences.shareTranscriptWithSender, true);
+    assert.equal(shareOnlyRes.data.preferences.recordSummary, true);
+
+    // Legacy AiCallPreferences doc without H2 consent fields hydrates cleanly with false defaults & accepts full H3 patch
+    await AiCallPreferences.collection.insertOne({
+      userId: stranger._id,
+      aiCallsEnabled: true,
+      permissionMode: "anyone",
+      timezone: "UTC",
+      maxCallsPerDay: 3,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const strangerGet = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      token: createToken(stranger._id),
+    });
+    assert.equal(strangerGet.status, 200);
+    assert.equal(strangerGet.data.preferences.recordSummary, false);
+    assert.equal(strangerGet.data.preferences.recordTranscript, false);
+    assert.equal(strangerGet.data.preferences.shareTranscriptWithSender, false);
+
+    const strangerUpgrade = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      method: "PATCH",
+      token: createToken(stranger._id),
+      body: {
+        recordSummary: true,
+        recordTranscript: true,
+        shareTranscriptWithSender: true,
+      },
+    });
+    assert.equal(strangerUpgrade.status, 200);
+    assert.equal(strangerUpgrade.data.preferences.recordSummary, true);
+    assert.equal(strangerUpgrade.data.preferences.recordTranscript, true);
+    assert.equal(strangerUpgrade.data.preferences.shareTranscriptWithSender, true);
 
     // Rishi sees only Rishi's own isolated preferences (never Alex's)
     const rishiGet = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
@@ -187,6 +247,8 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
     assert.equal(rishiGet.data.preferences.userId, String(rishi._id));
     assert.equal(rishiGet.data.preferences.aiCallsEnabled, false);
     assert.equal(rishiGet.data.preferences.recordSummary, false);
+    assert.equal(rishiGet.data.preferences.recordTranscript, false);
+    assert.equal(rishiGet.data.preferences.shareTranscriptWithSender, false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     if (createdUserIds.length) {

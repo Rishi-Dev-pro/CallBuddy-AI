@@ -32,6 +32,7 @@ const AiCallTranscript = require("./models/AiCallTranscript");
 const UserMemory = require("./models/UserMemory");
 const UserMemoryPreferences = require("./models/UserMemoryPreferences");
 const AiAction = require("./models/AiAction");
+const PushSubscription = require("./models/PushSubscription");
 const { createSpeechProvider } = require("./services/speechProvider");
 const { createVoiceRoomAudioPipeline } = require("./services/voiceRoomAudioPipeline");
 const {
@@ -66,6 +67,10 @@ const {
   recoverOrphanedAcceptedCallSessions,
   renewAcceptedCallLeases,
   createCallInvitation,
+  confirmCallMediaConnected,
+  findRingingSessionsForUser,
+  getPendingIncomingCallsForUser,
+  abandonRingingSessionByDisconnect,
   acceptCallInvitation,
   rejectCallInvitation,
   cancelCallInvitation,
@@ -88,6 +93,8 @@ const { createAiCallWorker } = require("./services/aiCallWorker");
 const { createAiCallsRouter } = require("./routes/aiCalls");
 const { createMemoryRouter } = require("./routes/memory");
 const { createActionsRouter } = require("./routes/actions");
+const { createPushRouter } = require("./routes/push");
+const { createWebPushService } = require("./services/webPushService");
 const { createPersistentMemoryStore } = require("./services/memory/persistentMemoryStore");
 const { createMemoryExtractor } = require("./services/memory/memoryExtractor");
 const { createToolRegistry } = require("./services/tools/toolRegistry");
@@ -103,6 +110,7 @@ const { registerBuiltinTools } = require("./services/tools/builtinTools");
 const { createActionLifecycleService } = require("./services/tools/actionLifecycleService");
 const { createAiMediaBridge } = require("./services/aiMediaBridge");
 const { createAiMediaExecutor } = require("./services/aiMediaExecutor");
+const { createCallLifecycleRuntime } = require("./services/callLifecycleRuntime");
 const { createCentralIntelligence } = require("./services/intelligence");
 const { createChatIntelligenceAdapter } = require("./services/adapters/chatIntelligenceAdapter");
 const { buildInitialGreeting } = require("./services/intelligence/personalityIdentity");
@@ -360,6 +368,64 @@ const SERVER_INSTANCE_ID = `cb_srv_${process.pid}_${crypto.randomBytes(4).toStri
 const ownedAcceptedCallSessions = new Map();
 const presenceRegistry = createPresenceRegistry();
 const aiMediaBridge = createAiMediaBridge();
+const webPushService = createWebPushService({
+  verifyDeviceOwnedByUser: async ({ userId, deviceId }) => {
+    const owned = await Device.findOne({ deviceId, userId, isActive: true }).select("_id").lean();
+    return Boolean(owned);
+  },
+});
+const callNotificationHooks = {
+  onIncomingCall: ({ call }) => {
+    void webPushService.sendIncomingCallPush({ call }).catch((err) => {
+      logSafeError("Incoming call push dispatch error", err, {
+        component: "server",
+        operation: "pushIncomingCall",
+      });
+    });
+  },
+  onTerminalCall: ({ call, status, reason }) => {
+    if (call?.id && status !== "accepted") {
+      callLifecycleRuntime?.clearCallRuntime?.(call.id);
+    }
+    void webPushService.sendTerminalCallPush({ call, status, reason }).catch((err) => {
+      logSafeError("Terminal call push dispatch error", err, {
+        component: "server",
+        operation: "pushTerminalCall",
+      });
+    });
+  },
+};
+
+function emitTerminalCallLifecycleEvent(eventName, evtPayload) {
+  const safeCall = evtPayload?.call;
+  if (!safeCall?.id) return;
+  untrackAcceptedCallSession(safeCall.id);
+  if (safeCall.callerType === "ai") {
+    if (eventName === "call:cancelled") {
+      aiMediaBridge.notifyCancelled(evtPayload);
+    } else if (eventName === "call:rejected") {
+      aiMediaBridge.notifyRejected(evtPayload);
+    } else {
+      aiMediaBridge.notifyEnded(evtPayload);
+    }
+  }
+  if (safeCall.callerId) {
+    io.to(`user:${safeCall.callerId}`).emit(eventName, evtPayload);
+  }
+  if (safeCall.calleeId) {
+    io.to(`user:${safeCall.calleeId}`).emit(eventName, evtPayload);
+  }
+  callNotificationHooks.onTerminalCall(evtPayload);
+}
+
+const callLifecycleRuntime = createCallLifecycleRuntime({
+  presenceRegistry,
+  findRingingSessionsForUser,
+  abandonRingingSessionByDisconnect,
+  getSafeCallSession,
+  emitTerminalCallEvent: emitTerminalCallLifecycleEvent,
+  isSocketConnected: (socketId) => Boolean(io?.sockets?.sockets?.has?.(socketId)),
+});
 
 function trackAcceptedCallSession(session) {
   if (!session?._id || session.status !== "accepted") return;
@@ -385,6 +451,7 @@ function emitExpiredCallSessions(expiredSessions = []) {
       reason: safeCall.endReason || "timeout",
     };
     untrackAcceptedCallSession(safeCall.id);
+    callLifecycleRuntime.clearCallRuntime(safeCall.id);
     if (safeCall.callerType === "ai") {
       aiMediaBridge.notifyEnded(payload);
     }
@@ -394,6 +461,7 @@ function emitExpiredCallSessions(expiredSessions = []) {
     if (safeCall.calleeId) {
       io.to(`user:${safeCall.calleeId}`).emit("call:ended", payload);
     }
+    callNotificationHooks.onTerminalCall(payload);
   }
 }
 
@@ -406,6 +474,7 @@ function emitRecoveredAcceptedCallSessions(recoveredSessions = []) {
       reason: safeCall.endReason || "server_interrupted",
     };
     untrackAcceptedCallSession(safeCall.id);
+    callLifecycleRuntime.clearCallRuntime(safeCall.id);
     if (safeCall.callerType === "ai") {
       aiMediaBridge.notifyEnded(payload);
     }
@@ -415,6 +484,7 @@ function emitRecoveredAcceptedCallSessions(recoveredSessions = []) {
     if (safeCall.calleeId) {
       io.to(`user:${safeCall.calleeId}`).emit("call:ended", payload);
     }
+    callNotificationHooks.onTerminalCall(payload);
   }
 }
 
@@ -815,6 +885,7 @@ function handleSocketConnection(socket) {
         device.deviceId,
         device.platform
       );
+      callLifecycleRuntime.markCalleeConnected(socket.data.userId);
       const snapshot = presenceRegistry.getUserPresence(socket.data.userId);
       return respond({
         ok: Boolean(reg),
@@ -1106,6 +1177,13 @@ function handleSocketConnection(socket) {
         { $set: { lastSeenAt: new Date() } }
       ).catch(() => {});
     }
+    if (unregistered?.userId) {
+      void callLifecycleRuntime.handleSocketDisconnected({
+        userId: unregistered.userId,
+        socketId: socket.id,
+        deviceId: unregistered.deviceId || "",
+      });
+    }
   });
 
   function respondCallError(socketTarget, callback, { callId = null, code, error }) {
@@ -1161,6 +1239,38 @@ function handleSocketConnection(socket) {
     return true;
   }
 
+  socket.on("call:reconcile", async (payload, callback) => {
+    const respond = typeof callback === "function" ? callback : () => {};
+    if (!requireAuthenticatedCallSocket(socket, respond)) return;
+
+    const activeOutgoingCallId =
+      typeof payload?.activeOutgoingCallId === "string" &&
+      mongoose.Types.ObjectId.isValid(payload.activeOutgoingCallId.trim())
+        ? payload.activeOutgoingCallId.trim()
+        : null;
+    const tabId =
+      typeof payload?.tabId === "string" ? payload.tabId.trim().slice(0, 64) : "";
+
+    callLifecycleRuntime.markCalleeConnected(socket.data.userId);
+    callLifecycleRuntime.markCallerReconciled({
+      socketId: socket.id,
+      callerId: socket.data.userId,
+      callerDeviceId: socket.data.deviceId || "",
+      activeOutgoingCallId,
+      tabId,
+    });
+
+    try {
+      const pending = await getPendingIncomingCallsForUser({ userId: socket.data.userId });
+      if (pending.expiredTransitions?.length) {
+        emitExpiredCallSessions(pending.expiredTransitions);
+      }
+      respond({ ok: true, pendingCalls: pending.calls || [] });
+    } catch {
+      respond({ ok: true, pendingCalls: [] });
+    }
+  });
+
   socket.on("call:invite", async (payload, callback) => {
     if (!requireAuthenticatedCallSocket(socket, callback)) return;
 
@@ -1201,8 +1311,18 @@ function handleSocketConnection(socket) {
       }
 
       const safeCall = getSafeCallSession(result.session);
+      callLifecycleRuntime.registerOutgoingCallerSocket({
+        callId: safeCall.id,
+        socketId: socket.id,
+        callerId: safeCall.callerId,
+        callerDeviceId: socket.data.deviceId || "",
+        tabId: typeof payload?.tabId === "string" ? payload.tabId.trim().slice(0, 64) : "",
+      });
       io.to(`user:${safeCall.callerId}`).emit("call:outgoing", { call: safeCall });
       io.to(`user:${safeCall.calleeId}`).emit("call:incoming", { call: safeCall });
+      if (!result.deduplicated) {
+        callNotificationHooks.onIncomingCall({ call: safeCall });
+      }
 
       if (typeof callback === "function") {
         callback({ ok: true, deduplicated: Boolean(result.deduplicated), call: safeCall });
@@ -1250,6 +1370,8 @@ function handleSocketConnection(socket) {
 
       trackAcceptedCallSession(result.session);
       const safeCall = getSafeCallSession(result.session);
+      callLifecycleRuntime.clearGraceTimer(safeCall.id, "caller");
+      callLifecycleRuntime.clearGraceTimer(safeCall.id, "callee");
       const evtPayload = {
         call: safeCall,
         status: "accepted",
@@ -1259,6 +1381,7 @@ function handleSocketConnection(socket) {
         io.to(`user:${safeCall.callerId}`).emit("call:accepted", evtPayload);
       }
       io.to(`user:${safeCall.calleeId}`).emit("call:accepted", evtPayload);
+      callNotificationHooks.onTerminalCall(evtPayload);
 
       // Acknowledge accept before triggering AI offer emission so callee listeners bind first
       if (typeof callback === "function") {
@@ -1308,6 +1431,7 @@ function handleSocketConnection(socket) {
       }
 
       const safeCall = getSafeCallSession(result.session);
+      callLifecycleRuntime.clearCallRuntime(safeCall.id);
       const evtPayload = {
         call: safeCall,
         status: "rejected",
@@ -1320,6 +1444,7 @@ function handleSocketConnection(socket) {
         io.to(`user:${safeCall.callerId}`).emit("call:rejected", evtPayload);
       }
       io.to(`user:${safeCall.calleeId}`).emit("call:rejected", evtPayload);
+      callNotificationHooks.onTerminalCall(evtPayload);
 
       if (typeof callback === "function") {
         callback({ ok: true, call: safeCall });
@@ -1364,6 +1489,7 @@ function handleSocketConnection(socket) {
       }
 
       const safeCall = getSafeCallSession(result.session);
+      callLifecycleRuntime.clearCallRuntime(safeCall.id);
       const evtPayload = {
         call: safeCall,
         status: "cancelled",
@@ -1373,6 +1499,7 @@ function handleSocketConnection(socket) {
         io.to(`user:${safeCall.callerId}`).emit("call:cancelled", evtPayload);
       }
       io.to(`user:${safeCall.calleeId}`).emit("call:cancelled", evtPayload);
+      callNotificationHooks.onTerminalCall(evtPayload);
 
       if (typeof callback === "function") {
         callback({ ok: true, call: safeCall });
@@ -1422,6 +1549,12 @@ function handleSocketConnection(socket) {
           error: auth.error,
         });
       }
+
+      callLifecycleRuntime.recordSdpSignal(
+        validation.value.callId,
+        expectedType,
+        auth.senderUserId
+      );
 
       if (auth.targetIsAi) {
         const dispatched = aiMediaBridge.dispatchSignal(validation.value.callId, {
@@ -1535,6 +1668,71 @@ function handleSocketConnection(socket) {
     }
   });
 
+  socket.on("call:media-connected", async (payload, callback) => {
+    if (!requireAuthenticatedCallSocket(socket, callback, { applySocketBurstLimit: false })) {
+      return;
+    }
+    if (!checkSignalingRate()) {
+      return respondCallError(socket, callback, {
+        callId: typeof payload?.callId === "string" ? payload.callId : null,
+        code: "RATE_LIMITED",
+        error: "Too many realtime requests. Please wait a moment.",
+      });
+    }
+
+    const validation = validateCallActionPayload(payload, false);
+    if (!validation.valid) {
+      return respondCallError(socket, callback, {
+        callId: typeof payload?.callId === "string" ? payload.callId : null,
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    try {
+      const result = await confirmCallMediaConnected({
+        callId: validation.value.callId,
+        userId: socket.data.userId,
+        socketDeviceId: socket.data.deviceId || "",
+        signalingVerified: callLifecycleRuntime.hasVerifiedSignaling(validation.value.callId),
+      });
+
+      if (!result.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      const safeCall = getSafeCallSession(result.session);
+      const connectedPayload = {
+        call: safeCall,
+        connectedAt: safeCall.connectedAt,
+      };
+      if (!result.idempotent) {
+        if (safeCall.callerId) {
+          io.to(`user:${safeCall.callerId}`).emit("call:connected", connectedPayload);
+        }
+        io.to(`user:${safeCall.calleeId}`).emit("call:connected", connectedPayload);
+      }
+
+      if (typeof callback === "function") {
+        callback({ ok: true, connectedAt: safeCall.connectedAt, call: safeCall });
+      }
+    } catch (error) {
+      logSafeError("Call media-connected error", error, {
+        component: "server",
+        operation: "call:media-connected",
+      });
+      respondCallError(socket, callback, {
+        callId: validation.value.callId,
+        code: "INVALID_CALL_STATE",
+        error: "Could not confirm call media connection.",
+      });
+    }
+  });
+
   socket.on("call:hangup", async (payload, callback) => {
     if (!requireAuthenticatedCallSocket(socket, callback, { applySocketBurstLimit: false })) {
       return;
@@ -1567,6 +1765,7 @@ function handleSocketConnection(socket) {
 
       const safeCall = getSafeCallSession(result.session);
       untrackAcceptedCallSession(safeCall.id);
+      callLifecycleRuntime.clearCallRuntime(safeCall.id);
       if (!result.idempotent) {
         const evtPayload = {
           call: safeCall,
@@ -1581,6 +1780,7 @@ function handleSocketConnection(socket) {
           io.to(`user:${safeCall.callerId}`).emit("call:ended", evtPayload);
         }
         io.to(`user:${safeCall.calleeId}`).emit("call:ended", evtPayload);
+        callNotificationHooks.onTerminalCall(evtPayload);
       }
 
       if (typeof callback === "function") {
@@ -2099,7 +2299,275 @@ const callHistoryRateLimit = createOperationRateLimit({
   message: "Too many call history requests. Please wait a moment.",
 });
 
-// /api/calls/history MUST remain registered before /api/calls/:id so "history" is never parsed as an ID.
+const callHttpActionRateLimit = createOperationRateLimit({
+  windowMs: 60000,
+  max: 30,
+  message: "Too many call action requests. Please slow down.",
+});
+
+function mapCallActionErrorHttpStatus(code) {
+  switch (code) {
+    case "UNAUTHENTICATED":
+      return 401;
+    case "NOT_CALL_PARTICIPANT":
+      return 403;
+    case "CALL_NOT_FOUND":
+      return 404;
+    case "CALL_EXPIRED":
+      return 410;
+    default:
+      return 409;
+  }
+}
+
+// /api/calls/history and /api/calls/pending MUST remain registered before /api/calls/:id
+app.get("/api/calls/pending", authRequired, callHistoryRateLimit, async (req, res) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+      return res.status(401).json({ error: "Invalid user token." });
+    }
+    const result = await getPendingIncomingCallsForUser({ userId: req.userId });
+    if (result.expiredTransitions?.length) {
+      emitExpiredCallSessions(result.expiredTransitions);
+    }
+    return res.json({ calls: result.calls || [] });
+  } catch (error) {
+    logSafeError("Pending calls fetch error", error, { component: "server", operation: "pendingCalls" });
+    return res.status(500).json({ error: "Could not load pending calls." });
+  }
+});
+
+app.post("/api/calls/:id/accept", authRequired, callHttpActionRateLimit, async (req, res) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+      return res.status(401).json({ ok: false, code: "UNAUTHENTICATED", error: "Invalid user token." });
+    }
+    const rawDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
+    if (!isValidDeviceId(rawDeviceId)) {
+      return res.status(400).json({
+        ok: false,
+        code: "INVALID_DEVICE_ID",
+        error: "Valid deviceId is required to accept calls.",
+      });
+    }
+    const ownedDevice = await Device.findOne({
+      deviceId: rawDeviceId,
+      userId: req.userId,
+      isActive: true,
+    })
+      .select("_id")
+      .lean();
+    if (!ownedDevice) {
+      return res.status(403).json({
+        ok: false,
+        code: "DEVICE_NOT_REGISTERED",
+        error: "Device is not actively registered to this account.",
+      });
+    }
+
+    const result = await acceptCallInvitation({
+      callId: req.params.id,
+      userId: req.userId,
+      calleeDeviceId: rawDeviceId,
+      ownerId: SERVER_INSTANCE_ID,
+      leaseDurationMs: DEFAULT_ACCEPTED_CALL_LEASE_MS,
+    });
+
+    if (result.expiredSession) {
+      emitExpiredCallSessions([result.expiredSession]);
+    }
+
+    if (!result.ok) {
+      if (result.code === "INVALID_CALL_STATE" && mongoose.Types.ObjectId.isValid(req.params.id)) {
+        const existing = await CallSession.findById(req.params.id);
+        if (
+          existing &&
+          existing.status === "accepted" &&
+          String(existing.calleeId) === String(req.userId)
+        ) {
+          if (rawDeviceId && existing.calleeDeviceId === rawDeviceId) {
+            return res.json({
+              ok: true,
+              idempotent: true,
+              call: getSafeCallSession(existing),
+            });
+          }
+          return res.status(409).json({
+            ok: false,
+            code: "ALREADY_ACCEPTED_ON_OTHER_DEVICE",
+            error: "This call was already accepted on another device.",
+          });
+        }
+      }
+      return res.status(mapCallActionErrorHttpStatus(result.code)).json({
+        ok: false,
+        code: result.code,
+        error: result.error,
+      });
+    }
+
+    trackAcceptedCallSession(result.session);
+    const safeCall = getSafeCallSession(result.session);
+    callLifecycleRuntime.clearGraceTimer(safeCall.id, "caller");
+    callLifecycleRuntime.clearGraceTimer(safeCall.id, "callee");
+    const evtPayload = {
+      call: safeCall,
+      status: "accepted",
+      acceptedByUserId: safeCall.calleeId,
+    };
+    if (safeCall.callerId) {
+      io.to(`user:${safeCall.callerId}`).emit("call:accepted", evtPayload);
+    }
+    io.to(`user:${safeCall.calleeId}`).emit("call:accepted", evtPayload);
+    if (safeCall.callerType === "ai") {
+      aiMediaBridge.notifyAccepted(evtPayload);
+    }
+    callNotificationHooks.onTerminalCall(evtPayload);
+
+    return res.json({ ok: true, idempotent: false, call: safeCall });
+  } catch (error) {
+    logSafeError("Call accept route error", error, { component: "server", operation: "httpAcceptCall" });
+    return res.status(500).json({ ok: false, error: "Could not accept call." });
+  }
+});
+
+app.post("/api/calls/:id/reject", authRequired, callHttpActionRateLimit, async (req, res) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+      return res.status(401).json({ ok: false, code: "UNAUTHENTICATED", error: "Invalid user token." });
+    }
+
+    const validation = validateCallActionPayload(
+      { callId: req.params.id, reason: req.body?.reason },
+      true
+    );
+    if (!validation.valid) {
+      return res.status(validation.code === "CALL_NOT_FOUND" ? 404 : 400).json({
+        ok: false,
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+
+    const result = await rejectCallInvitation({
+      callId: validation.value.callId,
+      userId: req.userId,
+      reason: validation.value.reason,
+    });
+
+    if (result.expiredSession) {
+      emitExpiredCallSessions([result.expiredSession]);
+    }
+
+    if (!result.ok) {
+      if (result.code === "INVALID_CALL_STATE") {
+        const existing = await CallSession.findById(validation.value.callId);
+        if (
+          existing &&
+          existing.status === "rejected" &&
+          String(existing.calleeId) === String(req.userId)
+        ) {
+          return res.json({
+            ok: true,
+            idempotent: true,
+            call: getSafeCallSession(existing),
+          });
+        }
+      }
+      return res.status(mapCallActionErrorHttpStatus(result.code)).json({
+        ok: false,
+        code: result.code,
+        error: result.error,
+      });
+    }
+
+    const safeCall = getSafeCallSession(result.session);
+    callLifecycleRuntime.clearCallRuntime(safeCall.id);
+    const evtPayload = {
+      call: safeCall,
+      status: "rejected",
+      reason: safeCall.endReason || "declined",
+    };
+    if (safeCall.callerType === "ai") {
+      aiMediaBridge.notifyRejected(evtPayload);
+    }
+    if (safeCall.callerId) {
+      io.to(`user:${safeCall.callerId}`).emit("call:rejected", evtPayload);
+    }
+    io.to(`user:${safeCall.calleeId}`).emit("call:rejected", evtPayload);
+    callNotificationHooks.onTerminalCall(evtPayload);
+
+    return res.json({ ok: true, idempotent: false, call: safeCall });
+  } catch (error) {
+    logSafeError("Call reject route error", error, { component: "server", operation: "httpRejectCall" });
+    return res.status(500).json({ ok: false, error: "Could not reject call." });
+  }
+});
+
+app.post("/api/calls/:id/cancel", authRequired, callHttpActionRateLimit, async (req, res) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+      return res.status(401).json({ ok: false, code: "UNAUTHENTICATED", error: "Invalid user token." });
+    }
+    const validation = validateCallActionPayload({ callId: req.params.id }, false);
+    if (!validation.valid) {
+      return res.status(validation.code === "CALL_NOT_FOUND" ? 404 : 400).json({
+        ok: false,
+        code: validation.code,
+        error: validation.error,
+      });
+    }
+    const result = await cancelCallInvitation({
+      callId: validation.value.callId,
+      userId: req.userId,
+    });
+    if (result.expiredSession) {
+      emitExpiredCallSessions([result.expiredSession]);
+    }
+    if (!result.ok) {
+      if (result.code === "INVALID_CALL_STATE") {
+        const existing = await CallSession.findById(validation.value.callId);
+        if (
+          existing &&
+          existing.status === "cancelled" &&
+          String(existing.callerId) === String(req.userId)
+        ) {
+          return res.json({
+            ok: true,
+            idempotent: true,
+            call: getSafeCallSession(existing),
+          });
+        }
+      }
+      return res.status(mapCallActionErrorHttpStatus(result.code)).json({
+        ok: false,
+        code: result.code,
+        error: result.error,
+      });
+    }
+    const safeCall = getSafeCallSession(result.session);
+    callLifecycleRuntime.clearCallRuntime(safeCall.id);
+    const evtPayload = {
+      call: safeCall,
+      status: "cancelled",
+      reason: safeCall.endReason || "caller_cancelled",
+    };
+    if (safeCall.callerId) {
+      io.to(`user:${safeCall.callerId}`).emit("call:cancelled", evtPayload);
+    }
+    io.to(`user:${safeCall.calleeId}`).emit("call:cancelled", evtPayload);
+    callNotificationHooks.onTerminalCall(evtPayload);
+    return res.json({ ok: true, call: safeCall });
+  } catch (error) {
+    logSafeError("Call cancel route error", error, { component: "server", operation: "httpCancelCall" });
+    return res.status(500).json({ ok: false, error: "Could not cancel call." });
+  }
+});
+
 app.get("/api/calls/history", authRequired, callHistoryRateLimit, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.userId)) {
@@ -3477,6 +3945,8 @@ async function handleScheduledAiCallCancelled(scheduledCallDoc) {
   if (safeCall.calleeId) {
     io.to(`user:${safeCall.calleeId}`).emit("call:cancelled", evtPayload);
   }
+  callLifecycleRuntime.clearCallRuntime(safeCall.id);
+  callNotificationHooks.onTerminalCall(evtPayload);
 }
 
 app.use(
@@ -3503,6 +3973,15 @@ app.use(
     authRequired,
     createOperationRateLimit,
     actionLifecycleService,
+  })
+);
+
+app.use(
+  "/api/push",
+  createPushRouter({
+    authRequired,
+    createOperationRateLimit,
+    webPushService,
   })
 );
 
@@ -3608,6 +4087,8 @@ if (require.main === module) {
     groqClient: groq,
     intelligenceEngine: centralIntelligence,
     speechProvider,
+    onIncomingCallCreated: ({ call }) => callNotificationHooks.onIncomingCall({ call }),
+    onIncomingCallTerminated: (evtPayload) => callNotificationHooks.onTerminalCall(evtPayload),
   });
   const aiCallWorker = createAiCallWorker({
     aiMediaExecutor,
@@ -3625,6 +4106,7 @@ if (require.main === module) {
       forceExitTimer.unref();
     }
     try {
+      callLifecycleRuntime.destroy();
       chatIntelligenceAdapter.close();
       await memoryExtractor.flushPendingExtractions();
       await aiCallWorker.stop();
@@ -3653,6 +4135,7 @@ if (require.main === module) {
     .then(async () => {
       await User.createIndexes();
       await Device.createIndexes();
+      await PushSubscription.createIndexes();
       await CallSession.createIndexes();
       await ScheduledAiCall.createIndexes();
       await AiCallPreferences.createIndexes();
@@ -3708,6 +4191,9 @@ module.exports = {
   getSafeDevice,
   presenceRegistry,
   aiMediaBridge,
+  callLifecycleRuntime,
+  callNotificationHooks,
+  webPushService,
   handleScheduledAiCallCancelled,
   socketAuthMiddleware,
   handleSocketConnection,

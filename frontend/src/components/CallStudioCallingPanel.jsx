@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  Bell,
   Bot,
   Check,
   Mic,
@@ -249,6 +250,12 @@ export function CallStudioCallingPanel({
   onHangup,
   onDismissError,
   onUnlockAudio,
+  notificationCapabilities = null,
+  pushState = null,
+  onEnableNotifications = null,
+  audioOutputs = [],
+  selectedAudioOutputId = "",
+  onSelectAudioOutput = null,
 }) {
   const {
     callState,
@@ -297,6 +304,23 @@ export function CallStudioCallingPanel({
           <span className={`socket-pill ${socketConnected ? "is-online" : "is-offline"}`}>
             {socketConnected ? "SIGNAL READY" : "SIGNAL CONNECTING"}
           </span>
+          {notificationCapabilities?.notificationSupported &&
+            (notificationCapabilities.permission === "default" ||
+              (notificationCapabilities.permission === "granted" &&
+                pushState?.pushSupported &&
+                pushState?.vapidConfigured !== false &&
+                !pushState?.subscribed)) &&
+            typeof onEnableNotifications === "function" && (
+              <button
+                type="button"
+                className="ringtone-enable-audio-btn"
+                disabled={Boolean(pushState?.busy)}
+                onClick={onEnableNotifications}
+              >
+                <Bell size={12} />
+                {pushState?.busy ? "ENABLING..." : "ENABLE BACKGROUND ALERTS"}
+              </button>
+            )}
         </div>
       </div>
 
@@ -437,9 +461,11 @@ export function CallStudioCallingPanel({
                 <span className="ai-call-pill">SPONSOR {peer.sponsorTag}</span>
               )}
               {aiLabel && <span className="ai-call-pill is-live">{aiLabel}</span>}
-              <span className="call-duration-readout" aria-label="Call duration">
-                {formatCallDuration(durationSeconds)}
-              </span>
+              {callState === CALL_STATES.CONNECTED && (
+                <span className="call-duration-readout" aria-label="Call duration">
+                  {formatCallDuration(durationSeconds)}
+                </span>
+              )}
               <span className={`call-mic-badge ${isMuted ? "is-muted" : ""}`}>
                 {isMuted ? "MIC MUTED" : "MIC LIVE"}
               </span>
@@ -447,6 +473,24 @@ export function CallStudioCallingPanel({
           </div>
 
           <div className="call-stage-actions">
+            {Array.isArray(audioOutputs) &&
+              audioOutputs.length > 1 &&
+              typeof onSelectAudioOutput === "function" && (
+                <label className="call-output-select-wrap">
+                  <Volume2 size={13} aria-hidden="true" />
+                  <select
+                    aria-label="Audio output speaker"
+                    value={selectedAudioOutputId}
+                    onChange={(event) => onSelectAudioOutput(event.target.value)}
+                  >
+                    {audioOutputs.map((dev, index) => (
+                      <option key={dev.deviceId || index} value={dev.deviceId}>
+                        {dev.label || `Speaker ${index + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
             <button
               type="button"
               className={`call-btn-mute ${isMuted ? "is-muted" : ""}`}

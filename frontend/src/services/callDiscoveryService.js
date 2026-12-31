@@ -190,3 +190,71 @@ export function createTagSearchManager({
     destroy,
   };
 }
+
+export async function fetchPendingIncomingCalls({
+  apiBaseUrl = "",
+  fetchFn = (...args) => globalThis.fetch(...args),
+  token,
+}) {
+  if (!token) return [];
+  try {
+    const res = await fetchFn(`${apiBaseUrl}/api/calls/pending`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      cache: "no-store",
+    });
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => null);
+    return Array.isArray(data?.calls) ? data.calls : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function postCallNotificationActionRequest({
+  apiBaseUrl = "",
+  fetchFn = (...args) => globalThis.fetch(...args),
+  token,
+  callId,
+  action,
+  deviceId = "",
+}) {
+  if (!token || !callId || (action !== "accept" && action !== "reject")) {
+    return { ok: false, error: "Invalid call notification action." };
+  }
+  try {
+    const res = await fetchFn(
+      `${apiBaseUrl}/api/calls/${encodeURIComponent(String(callId))}/${action}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(
+          action === "accept"
+            ? { ...(deviceId ? { deviceId } : {}) }
+            : { reason: "declined" }
+        ),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        code: data?.code || "INVALID_CALL_STATE",
+        error: data?.error || "Could not complete call action.",
+      };
+    }
+    return {
+      ok: true,
+      idempotent: Boolean(data.idempotent),
+      call: data.call || null,
+    };
+  } catch {
+    return { ok: false, code: "NETWORK_ERROR", error: "Network error contacting server." };
+  }
+}

@@ -452,12 +452,23 @@ test("WebRTC integration & Active call: duration after connected, mute/unmute, r
   activePc.ontrack({ streams: [fakeRemoteStream] });
   assert.equal(controller.getState().remoteStream, fakeRemoteStream);
 
-  // Still 0s before connected; starts counting ONLY once connected
+  // Still 0s before connected & before server acknowledgement of media connection
   assert.equal(controller.getState().durationSeconds, 0);
   activePc.simulateState("connected");
+  const mediaAckEmit = socket.emitted.find((e) => e.event === "call:media-connected");
+  assert.ok(mediaAckEmit, "expected client to request call:media-connected verification");
+  assert.equal(controller.getState().callState, CALL_STATES.CONNECTING);
+  assert.equal(controller.getState().durationSeconds, 0);
+
+  // Authoritative server acknowledgement transitions to CONNECTED and anchors timer to connectedAt
+  mediaAckEmit.callback({
+    ok: true,
+    connectedAt: new Date(Date.now() - 150).toISOString(),
+    call: { ...callObj, status: "accepted" },
+  });
   assert.equal(controller.getState().callState, CALL_STATES.CONNECTED);
 
-  await new Promise((r) => setTimeout(r, 1150));
+  await new Promise((r) => setTimeout(r, 1100));
   assert.equal(controller.getState().durationSeconds >= 1, true);
 
   // Duplicate call blocked during active call

@@ -33,6 +33,11 @@ import { createCallHistoryController } from "./services/callHistoryController.js
 import { createRingtoneManager, RINGTONE_STATUS } from "./services/ringtoneManager.js";
 import { loadRingtonePreferences } from "./services/ringtonePreferences.js";
 import { createIncomingCallTitleManager } from "./services/titleAlertManager.js";
+import {
+  createNotificationAdapter,
+  detectNotificationCapabilities,
+} from "./services/notificationAdapter.js";
+import { createPushSubscriptionManager } from "./services/pushSubscriptionManager.js";
 import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
 import { CallHistoryDrawer } from "./components/CallHistoryDrawer.jsx";
 import { ScheduledAiCallPanel } from "./components/ScheduledAiCallPanel.jsx";
@@ -176,7 +181,23 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const callControllerRef = useRef(null);
   const ringtoneManagerRef = useRef(null);
   const titleManagerRef = useRef(null);
+  const notificationAdapterRef = useRef(null);
+  const pushManagerRef = useRef(null);
   const historyControllerRef = useRef(null);
+  const [notificationCapabilities, setNotificationCapabilities] = useState(() =>
+    detectNotificationCapabilities()
+  );
+  const [pushState, setPushState] = useState(() => ({
+    swRegistered: false,
+    pushSupported: false,
+    vapidConfigured: null,
+    subscribed: false,
+    busy: false,
+    error: "",
+  }));
+  const [audioOutputs, setAudioOutputs] = useState([]);
+  const [selectedAudioOutputId, setSelectedAudioOutputId] = useState("");
+  const selectedAudioOutputIdRef = useRef("");
   const remoteCallAudioRef = useRef(null);
   const tokenRef = useRef(token);
   const currentUserRef = useRef(currentUser);
@@ -274,8 +295,30 @@ function App({ token, currentUser, initialSession, onLogout }) {
       storage: window.localStorage,
     });
     const titleManager = createIncomingCallTitleManager();
+    const notificationAdapter = createNotificationAdapter({
+      onNotificationSelect: ({ callId, action }) => {
+        setActiveView("calls");
+        void callControllerRef.current?.handleNotificationAction?.({ callId, action });
+      },
+      onStateChange: (caps) => {
+        setNotificationCapabilities(caps);
+      },
+    });
+    const pushManager = createPushSubscriptionManager({
+      apiBaseUrl: API_URL,
+      getAuthToken: () => tokenRef.current,
+      getCurrentUser: () => currentUserRef.current,
+      storage: window.localStorage,
+    });
+
     ringtoneManagerRef.current = ringtoneManager;
     titleManagerRef.current = titleManager;
+    notificationAdapterRef.current = notificationAdapter;
+    pushManagerRef.current = pushManager;
+
+    const unsubscribePush = pushManager.subscribeState((nextPush) => {
+      setPushState(nextPush);
+    });
 
     const socket = io(API_URL, {
       auth: { token },
@@ -290,6 +333,7 @@ function App({ token, currentUser, initialSession, onLogout }) {
       storage: window.localStorage,
       ringtoneManager,
       titleManager,
+      notificationAdapter,
       onStateChange: (nextState) => {
         setCallStateData(nextState);
       },
@@ -297,6 +341,66 @@ function App({ token, currentUser, initialSession, onLogout }) {
 
     callControllerRef.current = controller;
     setCallStateData(controller.getState());
+
+    void controller.reconcilePendingCalls();
+    void pushManager.ensureServiceWorkerRegistration().then(() => {
+      const caps = notificationAdapter.getCapabilities();
+      setNotificationCapabilities(caps);
+      if (caps.permission === "granted") {
+        void pushManager.syncExistingSubscription();
+      }
+    });
+
+    // URL query deep-links are focus-only (never auto-accept/reject from untrusted URL parameters)
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const deepView = params.get("view");
+      const incomingCallId = params.get("incomingCallId");
+      if (deepView === "calls" || incomingCallId) {
+        setActiveView("calls");
+      }
+      if (incomingCallId && /^[a-f0-9]{24}$/i.test(incomingCallId.trim())) {
+        void controller.handleNotificationAction({
+          callId: incomingCallId.trim(),
+          action: "focus",
+        });
+      }
+      if (params.has("incomingCallId") || params.has("callAction")) {
+        params.delete("incomingCallId");
+        params.delete("callAction");
+        const cleanQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}${window.location.hash || ""}`;
+        window.history.replaceState({}, "", nextUrl);
+      }
+    } catch {
+      // Ignore query parse failures cleanly
+    }
+
+    const handleServiceWorkerMessage = (event) => {
+      if (event?.origin && event.origin !== window.location.origin) {
+        return;
+      }
+      const msg = event?.data;
+      if (!msg || typeof msg !== "object" || msg.type !== "callbuddy:notification-action") {
+        return;
+      }
+      const rawCallId = typeof msg.callId === "string" ? msg.callId.trim() : "";
+      if (!/^[a-f0-9]{24}$/i.test(rawCallId)) return;
+      const safeAction =
+        msg.action === "accept" || msg.action === "reject" || msg.action === "focus"
+          ? msg.action
+          : "focus";
+      if (safeAction !== "reject") {
+        setActiveView("calls");
+      }
+      void controller.handleNotificationAction({
+        callId: rawCallId,
+        action: safeAction,
+      });
+    };
+
+    const swContainer = typeof navigator !== "undefined" ? navigator.serviceWorker : null;
+    swContainer?.addEventListener?.("message", handleServiceWorkerMessage);
 
     const handleGestureUnlock = () => {
       const rm = ringtoneManagerRef.current;
@@ -312,6 +416,31 @@ function App({ token, currentUser, initialSession, onLogout }) {
       void rm.primeFromUserGesture();
     };
 
+    const handlePageHide = () => {
+      const currentState = controller.getState();
+      if (
+        currentState.callState === CALL_STATES.OUTGOING &&
+        currentState.activeCall?.id &&
+        tokenRef.current
+      ) {
+        try {
+          void fetch(`${API_URL}/api/calls/${encodeURIComponent(currentState.activeCall.id)}/cancel`, {
+            method: "POST",
+            keepalive: true,
+            headers: {
+              Authorization: `Bearer ${tokenRef.current}`,
+              "Content-Type": "application/json",
+            },
+            body: "{}",
+          });
+        } catch {
+          // Ignore unload keepalive errors cleanly
+        }
+      }
+      ringtoneManager.stop({ reason: "resolved", immediate: true });
+      titleManager.stop();
+    };
+
     document.addEventListener("pointerdown", handleGestureUnlock, {
       capture: true,
       passive: true,
@@ -320,8 +449,12 @@ function App({ token, currentUser, initialSession, onLogout }) {
       capture: true,
       passive: true,
     });
+    window.addEventListener("pagehide", handlePageHide);
 
     return () => {
+      swContainer?.removeEventListener?.("message", handleServiceWorkerMessage);
+      unsubscribePush();
+      window.removeEventListener("pagehide", handlePageHide);
       document.removeEventListener("pointerdown", handleGestureUnlock, { capture: true });
       document.removeEventListener("keydown", handleGestureUnlock, { capture: true });
       controller.destroy({ reason: "peer_disconnected" });
@@ -336,9 +469,81 @@ function App({ token, currentUser, initialSession, onLogout }) {
       if (titleManagerRef.current === titleManager) {
         titleManagerRef.current = null;
       }
+      notificationAdapter.destroy();
+      if (notificationAdapterRef.current === notificationAdapter) {
+        notificationAdapterRef.current = null;
+      }
+      if (pushManagerRef.current === pushManager) {
+        pushManagerRef.current = null;
+      }
       socket.disconnect();
     };
   }, [token, currentUser?.id]);
+
+  useEffect(() => {
+    const isInCall =
+      callStateData.callState === CALL_STATES.CONNECTING ||
+      callStateData.callState === CALL_STATES.CONNECTED;
+    const audioEl = remoteCallAudioRef.current;
+    const canRouteOutput = Boolean(
+      isInCall &&
+        audioEl &&
+        typeof audioEl.setSinkId === "function" &&
+        typeof navigator !== "undefined" &&
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.enumerateDevices === "function"
+    );
+    if (!canRouteOutput) return undefined;
+
+    let cancelled = false;
+    const refreshOutputs = async () => {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (cancelled) return;
+        const outputs = (devices || []).filter((d) => d.kind === "audiooutput");
+        setAudioOutputs(outputs);
+      } catch {
+        // Ignore unsupported enumeration errors
+      }
+    };
+    void refreshOutputs();
+    navigator.mediaDevices.addEventListener?.("devicechange", refreshOutputs);
+    return () => {
+      cancelled = true;
+      navigator.mediaDevices.removeEventListener?.("devicechange", refreshOutputs);
+    };
+  }, [callStateData.callState]);
+
+  const handleEnableBackgroundNotifications = useCallback(async () => {
+    const adapter = notificationAdapterRef.current;
+    const pushMgr = pushManagerRef.current;
+    if (!adapter) return;
+    const permRes = await adapter.requestPermissionFromGesture();
+    setNotificationCapabilities(adapter.getCapabilities());
+    if (permRes.ok && pushMgr) {
+      await pushMgr.enablePushNotifications();
+    }
+  }, []);
+
+  const handleDisableBackgroundNotifications = useCallback(async () => {
+    const pushMgr = pushManagerRef.current;
+    if (pushMgr) {
+      await pushMgr.disablePushNotifications({ unsubscribeBrowser: true });
+    }
+  }, []);
+
+  const handleSelectAudioOutput = useCallback(async (sinkId) => {
+    selectedAudioOutputIdRef.current = sinkId;
+    setSelectedAudioOutputId(sinkId);
+    const audioEl = remoteCallAudioRef.current;
+    if (audioEl && typeof audioEl.setSinkId === "function") {
+      try {
+        await audioEl.setSinkId(sinkId);
+      } catch {
+        // Ignore OS device switch denial cleanly
+      }
+    }
+  }, []);
 
   useEffect(() => {
     const audioEl = remoteCallAudioRef.current;
@@ -346,6 +551,9 @@ function App({ token, currentUser, initialSession, onLogout }) {
 
     if (callStateData.remoteStream) {
       audioEl.srcObject = callStateData.remoteStream;
+      if (selectedAudioOutputIdRef.current && typeof audioEl.setSinkId === "function") {
+        audioEl.setSinkId(selectedAudioOutputIdRef.current).catch(() => {});
+      }
       audioEl.play?.().catch(() => {});
     } else {
       audioEl.pause?.();
@@ -1567,6 +1775,17 @@ window.location.assign(roomLink);
                   onHangup={(reason) => callControllerRef.current?.hangupCall(reason)}
                   onDismissError={() => callControllerRef.current?.dismissError()}
                   onUnlockAudio={() => callControllerRef.current?.unlockRingtoneAudio()}
+                  notificationCapabilities={notificationCapabilities}
+                  pushState={pushState}
+                  onEnableNotifications={handleEnableBackgroundNotifications}
+                  audioOutputs={
+                    callStateData.callState === CALL_STATES.CONNECTING ||
+                    callStateData.callState === CALL_STATES.CONNECTED
+                      ? audioOutputs
+                      : []
+                  }
+                  selectedAudioOutputId={selectedAudioOutputId}
+                  onSelectAudioOutput={handleSelectAudioOutput}
                 />
 
                 <form className="voice-room-create-card" onSubmit={createVoiceRoom}>
@@ -2181,12 +2400,16 @@ window.location.assign(roomLink);
               key={`ringtone-${currentUser?.id || "anon"}`}
               userId={currentUser?.id || null}
               ringtoneState={callStateData.ringtoneState}
+              notificationCapabilities={notificationCapabilities}
+              pushState={pushState}
               onUpdatePreferences={(patch) => ringtoneManagerRef.current?.updatePreferences(patch)}
               onStartPreview={({ callerType }) =>
                 void ringtoneManagerRef.current?.startPreview({ callerType })
               }
               onStopPreview={() => ringtoneManagerRef.current?.stopPreview()}
               onUnlockAudio={() => void ringtoneManagerRef.current?.primeFromUserGesture()}
+              onEnableNotifications={handleEnableBackgroundNotifications}
+              onDisableNotifications={handleDisableBackgroundNotifications}
             />
 
             <button
@@ -2198,6 +2421,8 @@ window.location.assign(roomLink);
                 );
 
                 if (confirmed) {
+                  void pushManagerRef.current?.disablePushNotifications({ unsubscribeBrowser: true });
+                  notificationAdapterRef.current?.destroy();
                   ringtoneManagerRef.current?.stop({ reason: "resolved", immediate: true });
                   titleManagerRef.current?.stop();
                   callControllerRef.current?.destroy({ reason: "peer_disconnected" });

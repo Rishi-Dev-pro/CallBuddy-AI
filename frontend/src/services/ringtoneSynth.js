@@ -1,6 +1,26 @@
-export const RINGTONE_CADENCE_INTERVAL_MS = 2800;
+export const RINGTONE_THEME_NAME = "CallBuddy - Little Moments";
+export const RINGTONE_CADENCE_INTERVAL_MS = 3400;
 export const RINGTONE_FADE_DURATION_SEC = 0.035;
 const FALLBACK_DISCONNECT_DELAY_MS = 80;
+
+// Original "Little Moments" music-box motifs (F major warmth; human vs subtle AI shimmer variation)
+export const LITTLE_MOMENTS_HUMAN_NOTES = Object.freeze([
+  Object.freeze({ frequency: 349.23, startOffsetSec: 0.0, durationSec: 0.26, gainLevel: 0.14 }), // F4
+  Object.freeze({ frequency: 440.0, startOffsetSec: 0.18, durationSec: 0.26, gainLevel: 0.14 }), // A4
+  Object.freeze({ frequency: 523.25, startOffsetSec: 0.36, durationSec: 0.34, gainLevel: 0.15 }), // C5
+  Object.freeze({ frequency: 587.33, startOffsetSec: 0.58, durationSec: 0.24, gainLevel: 0.14 }), // D5
+  Object.freeze({ frequency: 523.25, startOffsetSec: 0.76, durationSec: 0.26, gainLevel: 0.13 }), // C5
+  Object.freeze({ frequency: 440.0, startOffsetSec: 0.96, durationSec: 0.48, gainLevel: 0.14 }), // A4 bell tail
+]);
+
+export const LITTLE_MOMENTS_AI_NOTES = Object.freeze([
+  Object.freeze({ frequency: 349.23, startOffsetSec: 0.0, durationSec: 0.24, gainLevel: 0.13 }), // F4
+  Object.freeze({ frequency: 440.0, startOffsetSec: 0.17, durationSec: 0.24, gainLevel: 0.13 }), // A4
+  Object.freeze({ frequency: 523.25, startOffsetSec: 0.34, durationSec: 0.32, gainLevel: 0.14 }), // C5
+  Object.freeze({ frequency: 587.33, startOffsetSec: 0.54, durationSec: 0.24, gainLevel: 0.14 }), // D5
+  Object.freeze({ frequency: 659.25, startOffsetSec: 0.72, durationSec: 0.26, gainLevel: 0.13 }), // E5 lift
+  Object.freeze({ frequency: 698.46, startOffsetSec: 0.92, durationSec: 0.52, gainLevel: 0.14, shimmer: true }), // F5 crystalline bloom
+]);
 
 export function createRingtoneSynth({
   win = null,
@@ -83,7 +103,13 @@ export function createRingtoneSynth({
     }
   }
 
-  function scheduleToneBurst({ frequency, startOffsetSec, durationSec, gainLevel = 0.2 }) {
+  function schedulePartial({
+    frequency,
+    startOffsetSec,
+    durationSec,
+    gainLevel,
+    waveType = "sine",
+  }) {
     if (!audioCtx || !masterGain || destroyed) return;
     const baseTime = Number(audioCtx.currentTime || 0);
     const startTime = baseTime + startOffsetSec;
@@ -95,22 +121,27 @@ export function createRingtoneSynth({
     try {
       osc = audioCtx.createOscillator();
       gain = audioCtx.createGain();
-      osc.type = "sine";
+      osc.type = waveType;
       if (osc.frequency?.setValueAtTime) {
         osc.frequency.setValueAtTime(frequency, startTime);
       } else if (osc.frequency) {
         osc.frequency.value = frequency;
       }
 
-      const attack = Math.min(0.02, durationSec * 0.25);
-      const release = Math.min(0.045, durationSec * 0.35);
-      const sustainStart = Math.max(startTime + attack, endTime - release);
+      // Soft music-box / celesta attack and warm bell exponential/linear release
+      const attack = Math.min(0.022, durationSec * 0.2);
+      const decayAnchor = startTime + attack + Math.min(0.05, durationSec * 0.25);
 
       if (gain.gain?.setValueAtTime && gain.gain?.linearRampToValueAtTime) {
         gain.gain.setValueAtTime(0.0001, startTime);
         gain.gain.linearRampToValueAtTime(gainLevel, startTime + attack);
-        gain.gain.setValueAtTime(gainLevel, sustainStart);
-        gain.gain.linearRampToValueAtTime(0.0001, endTime);
+        if (typeof gain.gain.exponentialRampToValueAtTime === "function") {
+          gain.gain.linearRampToValueAtTime(gainLevel * 0.72, decayAnchor);
+          gain.gain.exponentialRampToValueAtTime(0.0001, endTime);
+        } else {
+          gain.gain.setValueAtTime(gainLevel * 0.85, decayAnchor);
+          gain.gain.linearRampToValueAtTime(0.0001, endTime);
+        }
       } else if (gain.gain) {
         gain.gain.value = gainLevel;
       }
@@ -125,7 +156,7 @@ export function createRingtoneSynth({
       };
 
       osc.start?.(startTime);
-      osc.stop?.(endTime + 0.01);
+      osc.stop?.(endTime + 0.015);
     } catch {
       if (nodeRecord) {
         cleanupNodeRecord(nodeRecord);
@@ -141,23 +172,33 @@ export function createRingtoneSynth({
     }
   }
 
+  function scheduleMusicBoxNote({ frequency, startOffsetSec, durationSec, gainLevel, shimmer = false }) {
+    // Fundamental sine tone for warm bell body
+    schedulePartial({
+      frequency,
+      startOffsetSec,
+      durationSec,
+      gainLevel,
+      waveType: "sine",
+    });
+
+    // Subtle octave triangle overtone gives gentle music-box character without electronic harshness
+    schedulePartial({
+      frequency: frequency * 2,
+      startOffsetSec,
+      durationSec: durationSec * 0.7,
+      gainLevel: gainLevel * (shimmer ? 0.28 : 0.2),
+      waveType: "triangle",
+    });
+  }
+
   function playCadenceCycle(callerType, aiDistinctCadence = true) {
     if (!audioCtx || destroyed) return;
     const useAiPattern = callerType === "ai" && aiDistinctCadence !== false;
-
-    if (useAiPattern) {
-      // Subtle warm ascending 3-note chime distinguishing AI-initiated calls
-      scheduleToneBurst({ frequency: 523.25, startOffsetSec: 0.0, durationSec: 0.19, gainLevel: 0.16 });
-      scheduleToneBurst({ frequency: 659.25, startOffsetSec: 0.2, durationSec: 0.19, gainLevel: 0.16 });
-      scheduleToneBurst({ frequency: 783.99, startOffsetSec: 0.4, durationSec: 0.28, gainLevel: 0.17 });
-      return;
+    const motif = useAiPattern ? LITTLE_MOMENTS_AI_NOTES : LITTLE_MOMENTS_HUMAN_NOTES;
+    for (const note of motif) {
+      scheduleMusicBoxNote(note);
     }
-
-    // Classic gentle dual-tone ring cadence (two crisp pulses per cycle)
-    scheduleToneBurst({ frequency: 440, startOffsetSec: 0.0, durationSec: 0.38, gainLevel: 0.13 });
-    scheduleToneBurst({ frequency: 480, startOffsetSec: 0.0, durationSec: 0.38, gainLevel: 0.11 });
-    scheduleToneBurst({ frequency: 440, startOffsetSec: 0.52, durationSec: 0.38, gainLevel: 0.13 });
-    scheduleToneBurst({ frequency: 480, startOffsetSec: 0.52, durationSec: 0.38, gainLevel: 0.11 });
   }
 
   function stopAllNodes({ immediate = false } = {}) {
@@ -180,7 +221,6 @@ export function createRingtoneSynth({
           const currentGain = Number.isFinite(gain.gain.value) ? gain.gain.value : 0.12;
           gain.gain.setValueAtTime?.(Math.max(0.0001, currentGain), now);
           gain.gain.linearRampToValueAtTime(0.0001, now + RINGTONE_FADE_DURATION_SEC);
-          // Fallback timer ensures node cleanup even if mock/host omits onended
           record.cleanupTimer = setTimeoutFn(() => {
             cleanupNodeRecord(record);
           }, FALLBACK_DISCONNECT_DELAY_MS);

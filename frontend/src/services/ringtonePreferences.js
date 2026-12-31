@@ -91,3 +91,29 @@ export function saveRingtonePreferences(userId, nextOrPatch, storage) {
 
   return merged;
 }
+
+/**
+ * Persists default ringtone preferences ONLY for newly created / uninitialized user records.
+ * Never overwrites existing saved preferences (including explicit enabled: false).
+ */
+export function ensureRingtonePreferencesInitialized(userId, storage) {
+  const key = getRingtonePreferencesStorageKey(userId);
+  const store = resolveStorage(storage);
+  if (!key || !store || typeof store.getItem !== "function") {
+    return { ...DEFAULT_RINGTONE_PREFERENCES };
+  }
+
+  try {
+    const existingRaw = store.getItem(key);
+    if (existingRaw !== null && existingRaw !== undefined && existingRaw !== "") {
+      return loadRingtonePreferences(userId, store);
+    }
+    const defaults = { ...DEFAULT_RINGTONE_PREFERENCES };
+    if (typeof store.setItem === "function") {
+      store.setItem(key, JSON.stringify(defaults));
+    }
+    return defaults;
+  } catch {
+    return { ...DEFAULT_RINGTONE_PREFERENCES };
+  }
+}

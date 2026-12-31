@@ -67,6 +67,8 @@ function createAiMediaExecutor({
   retryBackoffMs = DEFAULT_RETRY_BACKOFF_MS,
   transcriptFinalizeTimeoutMs = undefined,
   onExpiredCallSessions = null,
+  onIncomingCallCreated = null,
+  onIncomingCallTerminated = null,
   createPeer = createAiMediaPeer,
   createSession = createAiConversationSession,
   logger = console,
@@ -115,6 +117,7 @@ function createAiMediaExecutor({
       if (safeCall.calleeId) {
         io.to(`user:${safeCall.calleeId}`).emit("call:ended", payload);
       }
+      onIncomingCallTerminated?.(payload);
     }
   }
 
@@ -830,12 +833,24 @@ function createAiMediaExecutor({
                 callId,
                 connectedAt: mediaConnectedAt,
               })
-            ).catch((err) => {
-              logger?.error?.(
-                `AI CallSession connectedAt update error on call ${callId}:`,
-                sanitizeFailureReason(err?.message || err)
-              );
-            });
+            )
+              .then((connectedDoc) => {
+                if (finalized || !connectedDoc) return connectedDoc;
+                const connectedIso = connectedDoc.connectedAt
+                  ? new Date(connectedDoc.connectedAt).toISOString()
+                  : mediaConnectedAt.toISOString();
+                io.to(`user:${recipientId}`).emit("call:connected", {
+                  call: getSafeCallSession(connectedDoc),
+                  connectedAt: connectedIso,
+                });
+                return connectedDoc;
+              })
+              .catch((err) => {
+                logger?.error?.(
+                  `AI CallSession connectedAt update error on call ${callId}:`,
+                  sanitizeFailureReason(err?.message || err)
+                );
+              });
           });
 
           conversationSession.on("aiState", (stateEvt) => {
@@ -1080,6 +1095,7 @@ function createAiMediaExecutor({
     });
 
     io.to(`user:${recipientId}`).emit("call:incoming", { call: safeCall });
+    onIncomingCallCreated?.({ call: safeCall });
 
     return {
       ok: true,

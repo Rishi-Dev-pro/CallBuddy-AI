@@ -308,6 +308,7 @@ export function createOneToOneCallRtcClient({
         peerConnection.ontrack = null;
         peerConnection.onicecandidate = null;
         peerConnection.onconnectionstatechange = null;
+        peerConnection.oniceconnectionstatechange = null;
         peerConnection.close();
         peerConnection = null;
       }
@@ -391,19 +392,52 @@ export function createOneToOneCallRtcClient({
             : null);
         remoteStream = stream;
         onRemoteStream(stream);
+        handleTransportStateUpdate();
       };
 
-      pc.onconnectionstatechange = () => {
-        if (!isSameActivePc(pc, callId)) return;
-        const state = pc.connectionState;
-        onConnectionStateChange({ callId, state, transient: state === "disconnected" });
+      let lastReportedState = null;
 
-        if (state === "connected") {
+      function resolveEffectiveConnectionState() {
+        const pcState = pc.connectionState;
+        const iceState = pc.iceConnectionState;
+
+        if (pcState === "failed" || iceState === "failed") return "failed";
+        if (pcState === "closed" || iceState === "closed") return "closed";
+        if (pcState === "connected") return "connected";
+        if (
+          (iceState === "connected" || iceState === "completed") &&
+          pcState !== "disconnected" &&
+          (typeof pcState !== "string" ||
+            (iceState === "completed" && Boolean(pc.localDescription && pc.remoteDescription)))
+        ) {
+          return "connected";
+        }
+        if (pcState === "disconnected" || iceState === "disconnected") {
+          return "disconnected";
+        }
+        if (pcState) return pcState;
+        if (iceState === "checking") return "connecting";
+        return "new";
+      }
+
+      function handleTransportStateUpdate() {
+        if (!isSameActivePc(pc, callId)) return;
+        const nextState = resolveEffectiveConnectionState();
+        if (nextState !== lastReportedState) {
+          lastReportedState = nextState;
+          onConnectionStateChange({
+            callId,
+            state: nextState,
+            transient: nextState === "disconnected",
+          });
+        }
+
+        if (nextState === "connected") {
           clearDisconnectTimer();
-        } else if (state === "disconnected") {
+        } else if (nextState === "disconnected") {
           clearDisconnectTimer();
           transientDisconnectTimer = globalThis.setTimeout(() => {
-            if (isSameActivePc(pc, callId) && pc.connectionState === "disconnected") {
+            if (isSameActivePc(pc, callId) && resolveEffectiveConnectionState() === "disconnected") {
               hangup("network");
               onError({
                 code: "PEER_DISCONNECTED",
@@ -411,9 +445,9 @@ export function createOneToOneCallRtcClient({
               });
             }
           }, disconnectGraceMs);
-        } else if (state === "failed" || state === "closed") {
+        } else if (nextState === "failed" || nextState === "closed") {
           clearDisconnectTimer();
-          if (state === "failed") {
+          if (nextState === "failed") {
             hangup("network");
             onError({
               code: "PEER_CONNECTION_FAILED",
@@ -421,7 +455,10 @@ export function createOneToOneCallRtcClient({
             });
           }
         }
-      };
+      }
+
+      pc.onconnectionstatechange = handleTransportStateUpdate;
+      pc.oniceconnectionstatechange = handleTransportStateUpdate;
 
       if (isCaller) {
         const offer = await pc.createOffer();

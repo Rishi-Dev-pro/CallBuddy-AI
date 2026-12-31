@@ -113,7 +113,13 @@ test("callStudioController handles incoming CallBuddy AI call, live call:ai-stat
   assert.ok(acceptEmit);
   acceptEmit.callback({ ok: true, call: { ...aiCall, status: "accepted" } });
   await acceptPromise;
+  assert.equal(latestState.callState, CALL_STATES.CONNECTING);
+  assert.equal(latestState.durationSeconds, 0);
 
+  socket.trigger("call:connected", {
+    call: { ...aiCall, status: "accepted" },
+    connectedAt: new Date().toISOString(),
+  });
   assert.equal(latestState.callState, CALL_STATES.CONNECTED);
 
   socket.trigger("call:ai-state", { callId: "call_ai_ui_1", state: "speaking" });

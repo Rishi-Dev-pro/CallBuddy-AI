@@ -1280,6 +1280,189 @@ async function markCallSessionConnected({ callId, connectedAt = new Date() }) {
   );
 }
 
+async function confirmCallMediaConnected({
+  callId,
+  userId,
+  socketDeviceId = "",
+  signalingVerified = false,
+  now = new Date(),
+}) {
+  if (!signalingVerified) {
+    return {
+      ok: false,
+      code: "INVALID_CALL_STATE",
+      error: "WebRTC signaling must complete before confirming media connection.",
+    };
+  }
+  const auth = await authorizeCallSignaling({ callId, userId, socketDeviceId });
+  if (!auth.ok) {
+    return auth;
+  }
+  if (auth.targetIsAi) {
+    return {
+      ok: false,
+      code: "INVALID_CALL_STATE",
+      error: "AI call media connection is server-authoritative.",
+    };
+  }
+
+  const alreadyConnected = Boolean(auth.session?.connectedAt);
+  const updated = await markCallSessionConnected({ callId, connectedAt: now });
+  const session = updated || (await CallSession.findById(callId));
+  if (!session) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Call session not found." };
+  }
+  if (session.status !== "accepted") {
+    return {
+      ok: false,
+      code: session.status === "missed" ? "CALL_EXPIRED" : "INVALID_CALL_STATE",
+      error: `Call cannot confirm media in '${session.status}' state.`,
+    };
+  }
+  return {
+    ok: true,
+    session,
+    idempotent: alreadyConnected || !updated,
+  };
+}
+
+async function findRingingSessionsForUser(userId, now = new Date()) {
+  const cleanUserId = validateObjectId(userId);
+  if (!cleanUserId) return [];
+  const query = CallSession.find({
+    status: "ringing",
+    expiresAt: { $gt: now },
+    $or: [{ callerId: cleanUserId }, { calleeId: cleanUserId }],
+  });
+  const chained =
+    query && typeof query.limit === "function" ? query.limit(10) : query;
+  const docs = chained && typeof chained.lean === "function" ? await chained.lean() : await chained;
+  return Array.isArray(docs) ? docs : [];
+}
+
+async function getPendingIncomingCallsForUser({ userId, now = new Date() }) {
+  const cleanUserId = validateObjectId(userId);
+  if (!cleanUserId) {
+    return {
+      ok: false,
+      statusCode: 401,
+      code: "UNAUTHENTICATED",
+      error: "Authenticated user required.",
+      calls: [],
+      expiredTransitions: [],
+    };
+  }
+
+  const dueQuery = CallSession.find({
+    calleeId: cleanUserId,
+    status: "ringing",
+    expiresAt: { $lte: now },
+  });
+  const dueDocs =
+    dueQuery && typeof dueQuery.select === "function"
+      ? await dueQuery.select("_id").limit(20).lean()
+      : await dueQuery;
+  const expiredTransitions = [];
+  for (const dueDoc of dueDocs || []) {
+    const expired = await expireSingleSessionIfDue(dueDoc._id, now);
+    if (expired) {
+      expiredTransitions.push(expired);
+    }
+  }
+
+  const activeQuery = CallSession.find({
+    calleeId: cleanUserId,
+    status: "ringing",
+    expiresAt: { $gt: now },
+  });
+  const sorted =
+    activeQuery && typeof activeQuery.sort === "function"
+      ? activeQuery.sort({ initiatedAt: -1 })
+      : activeQuery;
+  const limited = sorted && typeof sorted.limit === "function" ? sorted.limit(10) : sorted;
+  const docs = limited && typeof limited.lean === "function" ? await limited.lean() : await limited;
+
+  return {
+    ok: true,
+    calls: (Array.isArray(docs) ? docs : []).map(getSafeCallSession),
+    expiredTransitions,
+  };
+}
+
+async function abandonRingingSessionByDisconnect({
+  callId,
+  role,
+  actorUserId = null,
+  reason = "",
+  now = new Date(),
+}) {
+  if (!validateObjectId(callId)) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Invalid call session ID." };
+  }
+  if (!validateObjectId(actorUserId)) {
+    return { ok: false, code: "UNAUTHENTICATED", error: "Valid user ID is required." };
+  }
+  if (role !== "caller" && role !== "callee") {
+    return { ok: false, code: "INVALID_CALL_STATE", error: "Invalid call disconnect role." };
+  }
+
+  const filter =
+    role === "caller"
+      ? {
+          _id: callId,
+          callerType: "human",
+          status: "ringing",
+          callerId: actorUserId,
+        }
+      : {
+          _id: callId,
+          status: "ringing",
+          calleeId: actorUserId,
+        };
+
+  const updateSet =
+    role === "caller"
+      ? {
+          status: "cancelled",
+          cancelledAt: now,
+          endedAt: now,
+          endedBy: validateObjectId(actorUserId) || null,
+          endReason: String(reason || "caller_disconnected").slice(0, 64),
+        }
+      : {
+          status: "missed",
+          missedAt: now,
+          endedAt: now,
+          endedBy: null,
+          endReason: String(reason || "callee_disconnected").slice(0, 64),
+        };
+
+  const updated = await CallSession.findOneAndUpdate(
+    filter,
+    { $set: updateSet },
+    { returnDocument: "after" }
+  );
+
+  if (updated) {
+    return { ok: true, idempotent: false, session: updated };
+  }
+
+  const existing = await CallSession.findById(callId);
+  if (!existing) {
+    return { ok: false, code: "CALL_NOT_FOUND", error: "Call session not found." };
+  }
+  if (TERMINAL_CALL_STATUSES_SET.has(existing.status)) {
+    return { ok: true, idempotent: true, session: existing };
+  }
+  return {
+    ok: false,
+    code: "INVALID_CALL_STATE",
+    error: `Call is in '${existing.status}' state.`,
+  };
+}
+
+const TERMINAL_CALL_STATUSES_SET = new Set(["rejected", "cancelled", "missed", "ended"]);
+
 async function renewAcceptedCallLeases({
   ownerId,
   callIds = [],
@@ -1695,6 +1878,10 @@ module.exports = {
   recoverOrphanedAcceptedCallSessions,
   renewAcceptedCallLeases,
   markCallSessionConnected,
+  confirmCallMediaConnected,
+  findRingingSessionsForUser,
+  getPendingIncomingCallsForUser,
+  abandonRingingSessionByDisconnect,
   createCallInvitation,
   createAiCallInvitation,
   acceptCallInvitation,

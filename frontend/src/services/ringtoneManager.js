@@ -1,5 +1,6 @@
 import {
   DEFAULT_RINGTONE_PREFERENCES,
+  ensureRingtonePreferencesInitialized,
   loadRingtonePreferences,
   saveRingtonePreferences,
 } from "./ringtonePreferences.js";
@@ -74,7 +75,9 @@ export function createRingtoneManager({
 
   let destroyed = false;
   let currentUserId = userId ? String(userId).trim() || null : null;
-  let preferences = loadRingtonePreferences(currentUserId, resolvedStorage);
+  let preferences = currentUserId
+    ? ensureRingtonePreferencesInitialized(currentUserId, resolvedStorage)
+    : loadRingtonePreferences(currentUserId, resolvedStorage);
 
   const stateSubscribers = new Set();
   let cadenceTimerId = null;
@@ -494,7 +497,7 @@ export function createRingtoneManager({
     stop({ reason: "resolved", immediate: true });
     currentUserId = normalizedNext;
     preferences = currentUserId
-      ? loadRingtonePreferences(currentUserId, resolvedStorage)
+      ? ensureRingtonePreferencesInitialized(currentUserId, resolvedStorage)
       : { ...DEFAULT_RINGTONE_PREFERENCES };
     synth.setVolume(preferences.volume);
     coordinator.setScope(currentUserId || "anon");

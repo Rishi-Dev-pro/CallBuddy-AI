@@ -1,0 +1,17 @@
+{
+  "name": "CallBuddy AI",
+  "short_name": "CallBuddy",
+  "description": "Unified CallBuddy 1-to-1 and AI voice calling.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b0e0a",
+  "theme_color": "#b7ff36",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
