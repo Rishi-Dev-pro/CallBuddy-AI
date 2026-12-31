@@ -55,12 +55,15 @@ const {
 } = require("./services/devices");
 const { createPresenceRegistry } = require("./services/presenceRegistry");
 const {
+  DEFAULT_ACCEPTED_CALL_LEASE_MS,
   getSafeCallSession,
   validateInvitePayload,
   validateCallActionPayload,
   validateHangupPayload,
   parseCallHistoryQuery,
   expireTimedOutCallSessions,
+  recoverOrphanedAcceptedCallSessions,
+  renewAcceptedCallLeases,
   createCallInvitation,
   acceptCallInvitation,
   rejectCallInvitation,
@@ -69,6 +72,7 @@ const {
   hangupCallSession,
   authorizeCallSignaling,
   getUserCallHistory,
+  getAuthorizedCallDetail,
 } = require("./services/callSessions");
 const {
   getIceServerConfig,
@@ -351,8 +355,25 @@ let voiceRoomAudioPipeline = null;
 const apiRateLimits = new Map();
 const callInviteRateLimits = new Map();
 const callSignalRateLimits = new Map();
+const SERVER_INSTANCE_ID = `cb_srv_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
+const ownedAcceptedCallSessions = new Map();
 const presenceRegistry = createPresenceRegistry();
 const aiMediaBridge = createAiMediaBridge();
+
+function trackAcceptedCallSession(session) {
+  if (!session?._id || session.status !== "accepted") return;
+  ownedAcceptedCallSessions.set(String(session._id), {
+    callerType: session.callerType === "ai" ? "ai" : "human",
+    callerId: session.callerId ? String(session.callerId) : null,
+    calleeId: session.calleeId ? String(session.calleeId) : null,
+    offlineTicks: 0,
+  });
+}
+
+function untrackAcceptedCallSession(callId) {
+  if (!callId) return;
+  ownedAcceptedCallSessions.delete(String(callId));
+}
 
 function emitExpiredCallSessions(expiredSessions = []) {
   for (const session of expiredSessions || []) {
@@ -362,6 +383,28 @@ function emitExpiredCallSessions(expiredSessions = []) {
       status: "missed",
       reason: safeCall.endReason || "timeout",
     };
+    untrackAcceptedCallSession(safeCall.id);
+    if (safeCall.callerType === "ai") {
+      aiMediaBridge.notifyEnded(payload);
+    }
+    if (safeCall.callerId) {
+      io.to(`user:${safeCall.callerId}`).emit("call:ended", payload);
+    }
+    if (safeCall.calleeId) {
+      io.to(`user:${safeCall.calleeId}`).emit("call:ended", payload);
+    }
+  }
+}
+
+function emitRecoveredAcceptedCallSessions(recoveredSessions = []) {
+  for (const session of recoveredSessions || []) {
+    const safeCall = getSafeCallSession(session);
+    const payload = {
+      call: safeCall,
+      status: "ended",
+      reason: safeCall.endReason || "server_interrupted",
+    };
+    untrackAcceptedCallSession(safeCall.id);
     if (safeCall.callerType === "ai") {
       aiMediaBridge.notifyEnded(payload);
     }
@@ -388,9 +431,80 @@ async function sweepExpiredCallInvitations({ force = false, now = new Date() } =
   }
 }
 
+async function sweepOrphanedAcceptedCallSessions({
+  force = false,
+  now = new Date(),
+  excludeOwnerId = SERVER_INSTANCE_ID,
+} = {}) {
+  if (!force && mongoose.connection.readyState !== 1) {
+    return [];
+  }
+  try {
+    const recoveredSessions = await recoverOrphanedAcceptedCallSessions({
+      now,
+      excludeOwnerId,
+    });
+    emitRecoveredAcceptedCallSessions(recoveredSessions);
+    return recoveredSessions;
+  } catch (error) {
+    logSafeError("Orphaned accepted call sweep error", error, {
+      component: "server",
+      operation: "sweepOrphanedAcceptedCallSessions",
+    });
+    return [];
+  }
+}
+
+async function renewOwnedAcceptedCallLeases({ force = false, now = new Date() } = {}) {
+  if ((!force && mongoose.connection.readyState !== 1) || ownedAcceptedCallSessions.size === 0) {
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+  const liveIds = [];
+  for (const [callId, meta] of ownedAcceptedCallSessions.entries()) {
+    const isLive =
+      meta.callerType === "ai"
+        ? aiMediaBridge.hasSession(callId)
+        : (meta.callerId && presenceRegistry.getUserPresence(meta.callerId).status === "online") ||
+          (meta.calleeId && presenceRegistry.getUserPresence(meta.calleeId).status === "online");
+    if (isLive) {
+      meta.offlineTicks = 0;
+      liveIds.push(callId);
+    } else {
+      // Allow a bounded grace window (3 missed 15s ticks) for transient socket reconnects
+      // without dropping tracking or renewing genuinely abandoned calls indefinitely.
+      meta.offlineTicks = (meta.offlineTicks || 0) + 1;
+      if (meta.offlineTicks >= 4) {
+        ownedAcceptedCallSessions.delete(callId);
+      }
+    }
+  }
+  if (liveIds.length === 0) {
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+  try {
+    return await renewAcceptedCallLeases({
+      ownerId: SERVER_INSTANCE_ID,
+      callIds: liveIds,
+      leaseDurationMs: DEFAULT_ACCEPTED_CALL_LEASE_MS,
+      now,
+    });
+  } catch (error) {
+    logSafeError("Renew accepted call leases error", error, {
+      component: "server",
+      operation: "renewOwnedAcceptedCallLeases",
+    });
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+}
+
 setInterval(() => {
-  sweepExpiredCallInvitations();
+  void sweepExpiredCallInvitations();
+  void sweepOrphanedAcceptedCallSessions();
 }, 5000).unref();
+
+setInterval(() => {
+  void renewOwnedAcceptedCallLeases();
+}, 15000).unref();
 
 function checkCallInviteRate(userId) {
   const key = String(userId || "");
@@ -1117,6 +1231,8 @@ function handleSocketConnection(socket) {
         callId: validation.value.callId,
         userId: socket.data.userId,
         calleeDeviceId: socket.data.deviceId || "",
+        ownerId: SERVER_INSTANCE_ID,
+        leaseDurationMs: DEFAULT_ACCEPTED_CALL_LEASE_MS,
       });
 
       if (result.expiredSession) {
@@ -1131,6 +1247,7 @@ function handleSocketConnection(socket) {
         });
       }
 
+      trackAcceptedCallSession(result.session);
       const safeCall = getSafeCallSession(result.session);
       const evtPayload = {
         call: safeCall,
@@ -1448,6 +1565,7 @@ function handleSocketConnection(socket) {
       }
 
       const safeCall = getSafeCallSession(result.session);
+      untrackAcceptedCallSession(safeCall.id);
       if (!result.idempotent) {
         const evtPayload = {
           call: safeCall,
@@ -1980,6 +2098,7 @@ const callHistoryRateLimit = createOperationRateLimit({
   message: "Too many call history requests. Please wait a moment.",
 });
 
+// /api/calls/history MUST remain registered before /api/calls/:id so "history" is never parsed as an ID.
 app.get("/api/calls/history", authRequired, callHistoryRateLimit, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.userId)) {
@@ -1991,19 +2110,53 @@ app.get("/api/calls/history", authRequired, callHistoryRateLimit, async (req, re
       return res.status(400).json({ error: queryCheck.error });
     }
 
-    const calls = await getUserCallHistory({
+    const historyResult = await getUserCallHistory({
       userId: req.userId,
       limit: queryCheck.limit,
       beforeDate: queryCheck.beforeDate,
+      beforeId: queryCheck.beforeId,
+      callerType: queryCheck.callerType,
+      status: queryCheck.status,
     });
 
     res.json({
-      count: calls.length,
-      calls,
+      count: historyResult.calls.length,
+      limit: historyResult.limit,
+      hasMore: historyResult.hasMore,
+      nextCursor: historyResult.nextCursor,
+      calls: historyResult.calls,
     });
   } catch (error) {
     logSafeError("Call history fetch error", error, { component: "server", operation: "callHistory" });
     res.status(500).json({ error: "Could not load call history." });
+  }
+});
+
+app.get("/api/calls/:id", authRequired, callHistoryRateLimit, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.userId)) {
+      return res.status(401).json({ error: "Invalid user token." });
+    }
+
+    const result = await getAuthorizedCallDetail({
+      callId: req.params.id,
+      userId: req.userId,
+    });
+
+    if (!result.ok) {
+      return res.status(result.statusCode || 404).json({
+        code: result.code,
+        error: result.error,
+      });
+    }
+
+    return res.json({
+      viewerRole: result.viewerRole,
+      call: result.call,
+    });
+  } catch (error) {
+    logSafeError("Call detail fetch error", error, { component: "server", operation: "callDetail" });
+    return res.status(500).json({ error: "Could not load call details." });
   }
 });
 
@@ -3507,6 +3660,7 @@ if (require.main === module) {
       await AiAction.createIndexes();
       await migrateLegacyDefaultAiPreferences();
       await sweepExpiredCallInvitations({ force: true });
+      await sweepOrphanedAcceptedCallSessions({ force: true, excludeOwnerId: "" });
       await recoverOrphanedAiCallsOnStartup();
       await actionLifecycleService.recoverStaleInFlightActions();
       aiCallWorker.start();
@@ -3557,6 +3711,10 @@ module.exports = {
   handleSocketConnection,
   sweepStalePresenceSockets,
   sweepExpiredCallInvitations,
+  sweepOrphanedAcceptedCallSessions,
+  renewOwnedAcceptedCallLeases,
+  SERVER_INSTANCE_ID,
+  ownedAcceptedCallSessions,
   callInviteRateLimits,
   callSignalRateLimits,
   parseAllowedOrigins,

@@ -97,6 +97,18 @@ const callSessionSchema = new mongoose.Schema(
       default: "",
     },
 
+    activeOwnerId: {
+      type: String,
+      trim: true,
+      maxlength: 128,
+      default: "",
+    },
+
+    activeLeaseExpiresAt: {
+      type: Date,
+      default: null,
+    },
+
     status: {
       type: String,
       required: true,
@@ -128,6 +140,11 @@ const callSessionSchema = new mongoose.Schema(
       default: null,
     },
 
+    connectedAt: {
+      type: Date,
+      default: null,
+    },
+
     rejectedAt: {
       type: Date,
       default: null,
@@ -146,6 +163,16 @@ const callSessionSchema = new mongoose.Schema(
     endedAt: {
       type: Date,
       default: null,
+    },
+
+    durationSeconds: {
+      type: Number,
+      min: 0,
+      default: null,
+      validate: {
+        validator: (value) => value === null || value === undefined || Number.isInteger(value),
+        message: "durationSeconds must be a non-negative integer or null.",
+      },
     },
 
     expiresAt: {
@@ -234,11 +261,13 @@ callSessionSchema.pre("validate", function validateParticipantsAndWindow() {
 });
 
 // History lookups (intentionally no TTL index so call history is preserved)
-callSessionSchema.index({ callerId: 1, initiatedAt: -1 });
-callSessionSchema.index({ calleeId: 1, initiatedAt: -1 });
+callSessionSchema.index({ callerId: 1, initiatedAt: -1, _id: -1 });
+callSessionSchema.index({ calleeId: 1, initiatedAt: -1, _id: -1 });
+callSessionSchema.index({ onBehalfOfUserId: 1, initiatedAt: -1, _id: -1 });
 
-// Active/ringing lookups and server-side timeout sweeps
+// Active/ringing lookups and server-side timeout / lease recovery sweeps
 callSessionSchema.index({ status: 1, expiresAt: 1 });
+callSessionSchema.index({ status: 1, activeLeaseExpiresAt: 1 });
 callSessionSchema.index({ callerId: 1, status: 1 });
 callSessionSchema.index({ calleeId: 1, status: 1 });
 

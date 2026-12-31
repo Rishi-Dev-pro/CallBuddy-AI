@@ -750,6 +750,7 @@ module.exports = {
   MAX_PENDING_CALLS_PER_PAIR,
   DEFAULT_MAX_CALLS_PER_DAY,
   MAX_PREFERENCE_LIST_LENGTH,
+  RECIPIENT_VISIBLE_STATUSES,
   validateObjectId,
   withScheduleLocks,
   getSafeAiCallPreferences,

@@ -7,6 +7,7 @@ const {
   expireSingleSessionIfDue,
   getCallInviteTimeoutMs,
   getSafeCallSession,
+  markCallSessionConnected,
   terminateAiCallSession,
 } = require("./callSessions");
 const { createAiMediaPeer } = require("./aiMediaPeer");
@@ -765,11 +766,27 @@ function createAiMediaExecutor({
             }
           }
 
+          let mediaConnected = false;
+          let mediaConnectedAt = null;
+          let markConnectedPromise = null;
           mediaPeer.once("connected", () => {
+            mediaConnected = true;
+            mediaConnectedAt = new Date();
             if (connectTimer) {
               clearTimeout(connectTimer);
               connectTimer = null;
             }
+            markConnectedPromise = Promise.resolve(
+              markCallSessionConnected({
+                callId,
+                connectedAt: mediaConnectedAt,
+              })
+            ).catch((err) => {
+              logger?.error?.(
+                `AI CallSession connectedAt update error on call ${callId}:`,
+                sanitizeFailureReason(err?.message || err)
+              );
+            });
           });
 
           conversationSession.on("aiState", (stateEvt) => {
@@ -783,6 +800,9 @@ function createAiMediaExecutor({
                 if (connectTimer) {
                   clearTimeout(connectTimer);
                   connectTimer = null;
+                }
+                if (markConnectedPromise) {
+                  await markConnectedPromise;
                 }
 
                 let sessionEndReason = "ai_completed";
@@ -801,12 +821,19 @@ function createAiMediaExecutor({
                   sessionEndReason = "hangup";
                 }
 
+                const durationSeconds = Math.max(
+                  0,
+                  Math.round((endResult.durationMs || 0) / 1000)
+                );
+
                 let term = { ok: false };
                 try {
                   term = await terminateAiCallSession({
                     callId,
                     targetStatus: "ended",
                     endReason: sessionEndReason,
+                    durationSeconds: mediaConnected ? durationSeconds : null,
+                    connectedAt: mediaConnected ? mediaConnectedAt : null,
                   });
                   if (term.ok && !term.idempotent) {
                     emitTerminatedCallSession(term.session);
@@ -818,10 +845,6 @@ function createAiMediaExecutor({
                   );
                 }
 
-                const durationSeconds = Math.max(
-                  0,
-                  Math.round((endResult.durationMs || 0) / 1000)
-                );
                 let scheduleStatus = "completed";
                 let resultStatus = endResult.resultStatus || "acknowledged";
                 let failureCode = "";

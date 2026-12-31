@@ -247,6 +247,7 @@ scheduledAiCallSchema.index({ status: 1, leaseExpiresAt: 1, nextRetryAt: 1 });
 
 // Sender history and recipient daily frequency / incoming lookups
 scheduledAiCallSchema.index({ senderId: 1, scheduledAtUtc: -1 });
+scheduledAiCallSchema.index({ senderId: 1, createdAt: -1, _id: -1 });
 scheduledAiCallSchema.index({ recipientId: 1, scheduledAtUtc: -1 });
 
 // Prevent duplicate schedule creation on client retries when idempotencyKey is supplied

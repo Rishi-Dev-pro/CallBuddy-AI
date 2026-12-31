@@ -1,6 +1,9 @@
 const mongoose = require("mongoose");
 const User = require("../models/User");
 const CallSession = require("../models/CallSession");
+const ScheduledAiCall = require("../models/ScheduledAiCall");
+const { getSafeScheduledAiCall, RECIPIENT_VISIBLE_STATUSES } = require("./aiCallScheduler");
+const { hasDangerousKeys } = require("./aiCallLocks");
 const { formatPublicTag, isDuplicateKeyError } = require("./identity");
 
 const DEFAULT_CALL_INVITE_TIMEOUT_MS = 30_000;
@@ -8,6 +11,28 @@ const MIN_CALL_INVITE_TIMEOUT_MS = 5_000;
 const MAX_CALL_INVITE_TIMEOUT_MS = 120_000;
 const CALL_HISTORY_DEFAULT_LIMIT = 20;
 const CALL_HISTORY_MAX_LIMIT = 50;
+const CALL_HISTORY_CURSOR_MAX_LENGTH = 256;
+const DEFAULT_ACCEPTED_CALL_LEASE_MS = 60_000;
+const MIN_ACCEPTED_CALL_LEASE_MS = 5_000;
+const MAX_ACCEPTED_CALL_LEASE_MS = 300_000;
+const VALID_HISTORY_CALLER_TYPES = new Set(["all", "human", "ai"]);
+const VALID_HISTORY_STATUSES = new Set([
+  "ringing",
+  "accepted",
+  "rejected",
+  "cancelled",
+  "missed",
+  "ended",
+]);
+const ALLOWED_HISTORY_QUERY_KEYS = new Set([
+  "limit",
+  "cursor",
+  "before",
+  "beforeId",
+  "callerType",
+  "type",
+  "status",
+]);
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_REGEX = /[\u0000-\u001F\u007F]/;
@@ -75,10 +100,15 @@ function getSafeCallSession(session) {
     callType: session.callType,
     initiatedAt: session.initiatedAt ? new Date(session.initiatedAt).toISOString() : null,
     acceptedAt: session.acceptedAt ? new Date(session.acceptedAt).toISOString() : null,
+    connectedAt: session.connectedAt ? new Date(session.connectedAt).toISOString() : null,
     rejectedAt: session.rejectedAt ? new Date(session.rejectedAt).toISOString() : null,
     cancelledAt: session.cancelledAt ? new Date(session.cancelledAt).toISOString() : null,
     missedAt: session.missedAt ? new Date(session.missedAt).toISOString() : null,
     endedAt: session.endedAt ? new Date(session.endedAt).toISOString() : null,
+    durationSeconds:
+      Number.isInteger(session.durationSeconds) && session.durationSeconds >= 0
+        ? session.durationSeconds
+        : null,
     expiresAt: session.expiresAt ? new Date(session.expiresAt).toISOString() : null,
     endedBy: session.endedBy ? session.endedBy.toString() : null,
     endReason: session.endReason || "",
@@ -187,7 +217,82 @@ function validateCallActionPayload(payload, allowReason = false) {
   };
 }
 
+function encodeCallHistoryCursor(initiatedAt, id) {
+  if (!initiatedAt) return null;
+  const dt = initiatedAt instanceof Date ? initiatedAt : new Date(initiatedAt);
+  const cleanId = validateObjectId(id);
+  if (Number.isNaN(dt.getTime()) || !cleanId) {
+    return null;
+  }
+  return Buffer.from(
+    JSON.stringify({
+      t: dt.toISOString(),
+      id: cleanId.toLowerCase(),
+    }),
+    "utf8"
+  ).toString("base64url");
+}
+
+function decodeCallHistoryCursor(rawCursor) {
+  if (typeof rawCursor !== "string") {
+    return { valid: false, error: "Invalid call history cursor." };
+  }
+  const trimmed = rawCursor.trim();
+  if (!trimmed || trimmed.length > CALL_HISTORY_CURSOR_MAX_LENGTH || !/^[A-Za-z0-9_-]+$/.test(trimmed)) {
+    return { valid: false, error: "Invalid call history cursor." };
+  }
+  try {
+    const jsonText = Buffer.from(trimmed, "base64url").toString("utf8");
+    const parsed = JSON.parse(jsonText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { valid: false, error: "Invalid call history cursor." };
+    }
+    const keys = Object.keys(parsed);
+    if (keys.length !== 2 || !keys.includes("t") || !keys.includes("id")) {
+      return { valid: false, error: "Invalid call history cursor." };
+    }
+    if (typeof parsed.t !== "string" || typeof parsed.id !== "string") {
+      return { valid: false, error: "Invalid call history cursor." };
+    }
+    const trimmedDate = parsed.t.trim();
+    if (/^\d+$/.test(trimmedDate) || trimmedDate.length > 64) {
+      return { valid: false, error: "Invalid call history cursor." };
+    }
+    const beforeDate = new Date(trimmedDate);
+    const beforeId = validateObjectId(parsed.id);
+    if (Number.isNaN(beforeDate.getTime()) || !beforeId) {
+      return { valid: false, error: "Invalid call history cursor." };
+    }
+    return {
+      valid: true,
+      beforeDate,
+      beforeId: beforeId.toLowerCase(),
+    };
+  } catch {
+    return { valid: false, error: "Invalid call history cursor." };
+  }
+}
+
+function clampAcceptedCallLeaseMs(leaseDurationMs) {
+  const parsed = Number(leaseDurationMs);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_ACCEPTED_CALL_LEASE_MS;
+  }
+  return Math.max(
+    MIN_ACCEPTED_CALL_LEASE_MS,
+    Math.min(Math.round(parsed), MAX_ACCEPTED_CALL_LEASE_MS)
+  );
+}
+
 function parseCallHistoryQuery(query = {}) {
+  if (!query || typeof query !== "object" || Array.isArray(query) || hasDangerousKeys(query)) {
+    return { valid: false, error: "Invalid call history query parameters." };
+  }
+  const queryKeys = Object.keys(query);
+  if (queryKeys.some((key) => !ALLOWED_HISTORY_QUERY_KEYS.has(key))) {
+    return { valid: false, error: "Unsupported call history query parameter." };
+  }
+
   let limit = CALL_HISTORY_DEFAULT_LIMIT;
   if (query.limit !== undefined && query.limit !== null && query.limit !== "") {
     if (typeof query.limit !== "string" && typeof query.limit !== "number") {
@@ -204,22 +309,87 @@ function parseCallHistoryQuery(query = {}) {
     limit = Math.min(parsed, CALL_HISTORY_MAX_LIMIT);
   }
 
+  const hasCursor = query.cursor !== undefined && query.cursor !== null && query.cursor !== "";
+  const hasBefore = query.before !== undefined && query.before !== null && query.before !== "";
+  const hasBeforeId = query.beforeId !== undefined && query.beforeId !== null && query.beforeId !== "";
+
+  if (hasCursor && (hasBefore || hasBeforeId)) {
+    return { valid: false, error: "Use either cursor or before/beforeId, not both." };
+  }
+  if (hasBeforeId && !hasBefore) {
+    return { valid: false, error: "before timestamp is required when beforeId is supplied." };
+  }
+
   let beforeDate = null;
-  if (query.before !== undefined && query.before !== null && query.before !== "") {
+  let beforeId = null;
+
+  if (hasCursor) {
+    const decoded = decodeCallHistoryCursor(query.cursor);
+    if (!decoded.valid) {
+      return { valid: false, error: decoded.error };
+    }
+    beforeDate = decoded.beforeDate;
+    beforeId = decoded.beforeId;
+  } else if (hasBefore) {
     if (typeof query.before !== "string") {
       return { valid: false, error: "Invalid cursor timestamp." };
     }
-    const parsedDate = new Date(query.before);
+    const trimmedBefore = query.before.trim();
+    if (/^\d+$/.test(trimmedBefore) || trimmedBefore.length > 64) {
+      return { valid: false, error: "Invalid cursor timestamp." };
+    }
+    const parsedDate = new Date(trimmedBefore);
     if (Number.isNaN(parsedDate.getTime())) {
       return { valid: false, error: "Invalid cursor timestamp." };
     }
     beforeDate = parsedDate;
+    if (hasBeforeId) {
+      const validBeforeId = validateObjectId(query.beforeId);
+      if (!validBeforeId) {
+        return { valid: false, error: "Invalid beforeId cursor." };
+      }
+      beforeId = validBeforeId.toLowerCase();
+    }
+  }
+
+  const normalizeOptionalString = (val, label) => {
+    if (val === undefined || val === null || val === "") return { ok: true, value: "" };
+    if (typeof val !== "string") return { ok: false, error: `Invalid ${label} filter.` };
+    return { ok: true, value: val.trim().toLowerCase() };
+  };
+
+  const callerTypeParam = normalizeOptionalString(query.callerType, "callerType");
+  if (!callerTypeParam.ok) return { valid: false, error: callerTypeParam.error };
+  const typeAliasParam = normalizeOptionalString(query.type, "type");
+  if (!typeAliasParam.ok) return { valid: false, error: typeAliasParam.error };
+
+  if (
+    callerTypeParam.value &&
+    typeAliasParam.value &&
+    callerTypeParam.value !== typeAliasParam.value
+  ) {
+    return { valid: false, error: "Conflicting callerType and type filters." };
+  }
+
+  const callerType = callerTypeParam.value || typeAliasParam.value || "all";
+  if (!VALID_HISTORY_CALLER_TYPES.has(callerType)) {
+    return { valid: false, error: "Invalid callerType filter. Use all, human, or ai." };
+  }
+
+  const statusParam = normalizeOptionalString(query.status, "status");
+  if (!statusParam.ok) return { valid: false, error: statusParam.error };
+  const status = statusParam.value;
+  if (status && !VALID_HISTORY_STATUSES.has(status)) {
+    return { valid: false, error: "Invalid call status filter." };
   }
 
   return {
     valid: true,
     limit,
     beforeDate,
+    beforeId,
+    callerType,
+    status,
   };
 }
 
@@ -570,7 +740,14 @@ async function resolveRingingTransition({
   };
 }
 
-async function acceptCallInvitation({ callId, userId, calleeDeviceId = "", now = new Date() }) {
+async function acceptCallInvitation({
+  callId,
+  userId,
+  calleeDeviceId = "",
+  ownerId = "",
+  leaseDurationMs = DEFAULT_ACCEPTED_CALL_LEASE_MS,
+  now = new Date(),
+}) {
   if (!validateObjectId(userId)) {
     return { ok: false, code: "UNAUTHENTICATED", error: "Authenticated user required." };
   }
@@ -599,6 +776,14 @@ async function acceptCallInvitation({ callId, userId, calleeDeviceId = "", now =
         { calleeId: targetSession.calleeId },
       ];
 
+  const cleanOwnerId = typeof ownerId === "string" ? ownerId.trim().slice(0, 128) : "";
+  const leaseFields = cleanOwnerId
+    ? {
+        activeOwnerId: cleanOwnerId,
+        activeLeaseExpiresAt: new Date(now.getTime() + clampAcceptedCallLeaseMs(leaseDurationMs)),
+      }
+    : {};
+
   return withParticipantLocks(lockParticipants, async () => {
     const concurrentAccepted = await CallSession.findOne({
       _id: { $ne: targetSession._id },
@@ -622,6 +807,7 @@ async function acceptCallInvitation({ callId, userId, calleeDeviceId = "", now =
         status: "accepted",
         acceptedAt: now,
         calleeDeviceId: calleeDeviceId || "",
+        ...leaseFields,
       },
       wrongRoleMessage: "Only the callee can accept this call.",
       now,
@@ -943,6 +1129,14 @@ async function hangupCallSession({
     }
   }
 
+  const connectedMs = existingBefore.connectedAt ? new Date(existingBefore.connectedAt).getTime() : NaN;
+  const shouldComputeDuration =
+    Number.isFinite(connectedMs) &&
+    (existingBefore.durationSeconds === null || existingBefore.durationSeconds === undefined);
+  const durationPatch = shouldComputeDuration
+    ? { durationSeconds: Math.max(0, Math.round((now.getTime() - connectedMs) / 1000)) }
+    : {};
+
   const ended = await CallSession.findOneAndUpdate(
     {
       _id: callId,
@@ -955,6 +1149,9 @@ async function hangupCallSession({
         endedAt: now,
         endedBy: userId,
         endReason: safeReason,
+        activeOwnerId: "",
+        activeLeaseExpiresAt: null,
+        ...durationPatch,
       },
     },
     { returnDocument: "after" }
@@ -987,6 +1184,8 @@ async function terminateAiCallSession({
   callId,
   targetStatus = "ended",
   endReason = "ai_completed",
+  durationSeconds = null,
+  connectedAt = null,
   now = new Date(),
 }) {
   if (!validateObjectId(callId)) {
@@ -994,11 +1193,40 @@ async function terminateAiCallSession({
   }
 
   const allowedStatus = targetStatus === "missed" ? "missed" : "ended";
+  const hasValidDuration =
+    allowedStatus === "ended" &&
+    typeof durationSeconds === "number" &&
+    Number.isFinite(durationSeconds) &&
+    durationSeconds >= 0;
+  const hasValidConnectedAt =
+    allowedStatus === "ended" &&
+    connectedAt instanceof Date &&
+    !Number.isNaN(connectedAt.getTime());
+
+  let durationPatch = {};
+  if (hasValidDuration || hasValidConnectedAt) {
+    const existingBefore = await CallSession.findById(callId);
+    if (existingBefore) {
+      if (
+        hasValidDuration &&
+        (existingBefore.durationSeconds === null || existingBefore.durationSeconds === undefined)
+      ) {
+        durationPatch.durationSeconds = Math.max(0, Math.round(durationSeconds));
+      }
+      if (hasValidConnectedAt && !existingBefore.connectedAt) {
+        durationPatch.connectedAt = connectedAt;
+      }
+    }
+  }
+
   const updateFields = {
     status: allowedStatus,
     endedAt: now,
     endedBy: null,
     endReason: String(endReason || "ai_completed").slice(0, 64),
+    activeOwnerId: "",
+    activeLeaseExpiresAt: null,
+    ...durationPatch,
     ...(allowedStatus === "missed" ? { missedAt: now } : {}),
   };
 
@@ -1031,6 +1259,123 @@ async function terminateAiCallSession({
     code: "INVALID_CALL_STATE",
     error: `Cannot terminate AI call in '${existing.status}' state.`,
   };
+}
+
+async function markCallSessionConnected({ callId, connectedAt = new Date() }) {
+  if (!validateObjectId(callId)) {
+    return null;
+  }
+  return CallSession.findOneAndUpdate(
+    {
+      _id: callId,
+      status: "accepted",
+      connectedAt: null,
+    },
+    {
+      $set: {
+        connectedAt,
+      },
+    },
+    { returnDocument: "after" }
+  );
+}
+
+async function renewAcceptedCallLeases({
+  ownerId,
+  callIds = [],
+  leaseDurationMs = DEFAULT_ACCEPTED_CALL_LEASE_MS,
+  now = new Date(),
+}) {
+  const cleanOwnerId = typeof ownerId === "string" ? ownerId.trim().slice(0, 128) : "";
+  if (!cleanOwnerId || !Array.isArray(callIds) || callIds.length === 0) {
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+  const validCallIds = callIds.map((id) => validateObjectId(id)).filter(Boolean);
+  if (validCallIds.length === 0) {
+    return { matchedCount: 0, modifiedCount: 0 };
+  }
+  const leaseUntil = new Date(now.getTime() + clampAcceptedCallLeaseMs(leaseDurationMs));
+  const res = await CallSession.updateMany(
+    {
+      _id: { $in: validCallIds },
+      status: "accepted",
+      activeOwnerId: cleanOwnerId,
+    },
+    {
+      $set: {
+        activeLeaseExpiresAt: leaseUntil,
+      },
+    }
+  );
+  return {
+    matchedCount: res?.matchedCount || 0,
+    modifiedCount: res?.modifiedCount || 0,
+  };
+}
+
+/**
+ * Recovers genuinely orphaned "accepted" CallSessions whose owning process lease expired.
+ * Never touches legacy null-lease rows, healthy active leases, or terminal sessions.
+ */
+async function recoverOrphanedAcceptedCallSessions({
+  now = new Date(),
+  batchSize = 100,
+  excludeOwnerId = "",
+} = {}) {
+  const cleanExclude = typeof excludeOwnerId === "string" ? excludeOwnerId.trim().slice(0, 128) : "";
+  const ownerFilter = cleanExclude ? { $nin: ["", cleanExclude] } : { $ne: "" };
+  const query = CallSession.find({
+    status: "accepted",
+    activeLeaseExpiresAt: { $gt: new Date(0), $lte: now },
+    activeOwnerId: ownerFilter,
+  });
+  const candidates =
+    query && typeof query.select === "function"
+      ? await query.select("_id activeOwnerId activeLeaseExpiresAt").limit(batchSize).lean()
+      : await query;
+
+  const recovered = [];
+  for (const doc of candidates || []) {
+    if (
+      !doc ||
+      typeof doc.activeOwnerId !== "string" ||
+      !doc.activeOwnerId.trim() ||
+      !(doc.activeLeaseExpiresAt instanceof Date || typeof doc.activeLeaseExpiresAt === "string")
+    ) {
+      continue;
+    }
+    const leaseDate = new Date(doc.activeLeaseExpiresAt);
+    if (Number.isNaN(leaseDate.getTime()) || leaseDate.getTime() > now.getTime()) {
+      continue;
+    }
+    if (cleanExclude && doc.activeOwnerId === cleanExclude) {
+      continue;
+    }
+
+    const updated = await CallSession.findOneAndUpdate(
+      {
+        _id: doc._id,
+        status: "accepted",
+        activeOwnerId: doc.activeOwnerId,
+        activeLeaseExpiresAt: { $gt: new Date(0), $lte: now },
+      },
+      {
+        $set: {
+          status: "ended",
+          endedAt: now,
+          endedBy: null,
+          endReason: "server_interrupted",
+          activeOwnerId: "",
+          activeLeaseExpiresAt: null,
+        },
+      },
+      { returnDocument: "after" }
+    );
+    if (updated) {
+      recovered.push(updated);
+    }
+  }
+  return recovered;
 }
 
 async function authorizeCallSignaling({ callId, userId, socketDeviceId = "" }) {
@@ -1086,20 +1431,246 @@ async function authorizeCallSignaling({ callId, userId, socketDeviceId = "" }) {
   };
 }
 
-async function getUserCallHistory({ userId, limit = CALL_HISTORY_DEFAULT_LIMIT, beforeDate = null }) {
-  const filter = {
-    $or: [{ callerId: userId }, { calleeId: userId }],
-  };
-  if (beforeDate) {
-    filter.initiatedAt = { $lt: beforeDate };
+function resolveCallViewerRole(session, viewerUserId) {
+  const viewerStr = String(viewerUserId || "");
+  if (session?.callerType === "ai") {
+    if (session.onBehalfOfUserId && String(session.onBehalfOfUserId) === viewerStr) {
+      return "sponsor";
+    }
+    if (session.calleeId && String(session.calleeId) === viewerStr) {
+      return "recipient";
+    }
+    return null;
   }
+  if (session?.callerId && String(session.callerId) === viewerStr) {
+    return "caller";
+  }
+  if (session?.calleeId && String(session.calleeId) === viewerStr) {
+    return "callee";
+  }
+  return null;
+}
+
+function serializeCallWithSchedule(session, viewerUserId, scheduledMap = null) {
+  const base = getSafeCallSession(session);
+  const viewerRole = resolveCallViewerRole(session, viewerUserId);
+  let scheduledCall = null;
+
+  if (session?.callerType === "ai" && session?.scheduledAiCallId && scheduledMap) {
+    const schedDoc = scheduledMap.get(String(session.scheduledAiCallId));
+    if (schedDoc) {
+      if (
+        viewerRole === "sponsor" &&
+        String(schedDoc.senderId || "") === String(viewerUserId || "")
+      ) {
+        scheduledCall = getSafeScheduledAiCall(schedDoc, { viewerRole: "sender" });
+      } else if (
+        viewerRole === "recipient" &&
+        String(schedDoc.recipientId || "") === String(viewerUserId || "") &&
+        RECIPIENT_VISIBLE_STATUSES.has(schedDoc.status)
+      ) {
+        scheduledCall = getSafeScheduledAiCall(schedDoc, { viewerRole: "recipient" });
+      }
+    }
+  }
+
+  return {
+    ...base,
+    viewerRole,
+    scheduledCall,
+  };
+}
+
+async function loadScheduledCallsByIds(sessions = []) {
+  const schedIds = [
+    ...new Set(
+      (sessions || [])
+        .filter((s) => s?.callerType === "ai" && s?.scheduledAiCallId)
+        .map((s) => validateObjectId(s.scheduledAiCallId))
+        .filter(Boolean)
+    ),
+  ];
+  const scheduledMap = new Map();
+  if (schedIds.length === 0) {
+    return scheduledMap;
+  }
+  const schedQuery = ScheduledAiCall.find({ _id: { $in: schedIds } });
+  const projectedQuery =
+    schedQuery && typeof schedQuery.select === "function"
+      ? schedQuery.select("-leaseOwner -leaseExpiresAt -idempotencyKey -cancelledBy -nextRetryAt")
+      : schedQuery;
+  const schedDocs =
+    projectedQuery && typeof projectedQuery.lean === "function"
+      ? await projectedQuery.lean()
+      : await projectedQuery;
+  for (const doc of schedDocs || []) {
+    if (doc?._id) {
+      scheduledMap.set(String(doc._id), doc);
+    }
+  }
+  return scheduledMap;
+}
+
+async function getUserCallHistory({
+  userId,
+  limit = CALL_HISTORY_DEFAULT_LIMIT,
+  beforeDate = null,
+  beforeId = null,
+  callerType = "all",
+  status = "",
+}) {
+  const safeLimit =
+    typeof limit === "number" && Number.isFinite(limit) && limit >= 1
+      ? Math.min(Math.floor(limit), CALL_HISTORY_MAX_LIMIT)
+      : CALL_HISTORY_DEFAULT_LIMIT;
+
+  const cleanUserId = validateObjectId(userId);
+  if (!cleanUserId) {
+    return { calls: [], limit: safeLimit, hasMore: false, nextCursor: null };
+  }
+
+  const normalizedCallerType =
+    callerType === undefined || callerType === null || callerType === ""
+      ? "all"
+      : String(callerType).trim().toLowerCase();
+  if (!VALID_HISTORY_CALLER_TYPES.has(normalizedCallerType)) {
+    return { calls: [], limit: safeLimit, hasMore: false, nextCursor: null };
+  }
+
+  const normalizedStatus =
+    status === undefined || status === null ? "" : String(status).trim().toLowerCase();
+  if (normalizedStatus && !VALID_HISTORY_STATUSES.has(normalizedStatus)) {
+    return { calls: [], limit: safeLimit, hasMore: false, nextCursor: null };
+  }
+
+  let safeBeforeDate = null;
+  if (beforeDate !== null && beforeDate !== undefined) {
+    if (!(beforeDate instanceof Date) || Number.isNaN(beforeDate.getTime())) {
+      return { calls: [], limit: safeLimit, hasMore: false, nextCursor: null };
+    }
+    safeBeforeDate = beforeDate;
+  }
+
+  let safeBeforeId = null;
+  if (beforeId !== null && beforeId !== undefined && beforeId !== "") {
+    if (!safeBeforeDate) {
+      return { calls: [], limit: safeLimit, hasMore: false, nextCursor: null };
+    }
+    const validId = validateObjectId(beforeId);
+    if (!validId) {
+      return { calls: [], limit: safeLimit, hasMore: false, nextCursor: null };
+    }
+    safeBeforeId = validId;
+  }
+
+  const participantFilter = {
+    $or: [
+      { callerId: cleanUserId },
+      { calleeId: cleanUserId },
+      { onBehalfOfUserId: cleanUserId },
+    ],
+  };
+  const extraClauses = [];
+
+  if (normalizedCallerType === "human") {
+    extraClauses.push({
+      $or: [{ callerType: "human" }, { callerType: { $exists: false } }],
+    });
+  } else if (normalizedCallerType === "ai") {
+    extraClauses.push({ callerType: "ai" });
+  }
+
+  if (normalizedStatus) {
+    extraClauses.push({ status: normalizedStatus });
+  }
+
+  if (safeBeforeDate) {
+    if (safeBeforeId) {
+      extraClauses.push({ initiatedAt: { $lte: safeBeforeDate } });
+      extraClauses.push({
+        $or: [
+          { initiatedAt: { $lt: safeBeforeDate } },
+          { initiatedAt: safeBeforeDate, _id: { $lt: safeBeforeId } },
+        ],
+      });
+    } else {
+      extraClauses.push({ initiatedAt: { $lt: safeBeforeDate } });
+    }
+  }
+
+  const filter =
+    extraClauses.length === 0 ? participantFilter : { $and: [participantFilter, ...extraClauses] };
 
   const docs = await CallSession.find(filter)
     .sort({ initiatedAt: -1, _id: -1 })
-    .limit(limit)
+    .limit(safeLimit + 1)
     .lean();
 
-  return docs.map(getSafeCallSession);
+  const safeDocs = Array.isArray(docs) ? docs : [];
+  const hasMore = safeDocs.length > safeLimit;
+  const pageDocs = hasMore ? safeDocs.slice(0, safeLimit) : safeDocs;
+  const scheduledMap = await loadScheduledCallsByIds(pageDocs);
+  const calls = pageDocs.map((doc) => serializeCallWithSchedule(doc, cleanUserId, scheduledMap));
+  const lastDoc = pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null;
+  const nextCursor =
+    hasMore && lastDoc ? encodeCallHistoryCursor(lastDoc.initiatedAt, lastDoc._id) : null;
+
+  return {
+    calls,
+    limit: safeLimit,
+    hasMore,
+    nextCursor,
+  };
+}
+
+async function getAuthorizedCallDetail({ callId, userId }) {
+  if (!validateObjectId(userId)) {
+    return {
+      ok: false,
+      statusCode: 401,
+      code: "UNAUTHENTICATED",
+      error: "Authenticated user required.",
+    };
+  }
+  const cleanCallId = validateObjectId(callId);
+  if (!cleanCallId) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "INVALID_CALL_ID",
+      error: "Invalid call session ID.",
+    };
+  }
+
+  const found = CallSession.findById(cleanCallId);
+  const session =
+    found && typeof found.lean === "function" ? await found.lean() : await found;
+  if (!session) {
+    return {
+      ok: false,
+      statusCode: 404,
+      code: "CALL_NOT_FOUND",
+      error: "Call session not found.",
+    };
+  }
+
+  const viewerRole = resolveCallViewerRole(session, userId);
+  if (!viewerRole) {
+    return {
+      ok: false,
+      statusCode: 404,
+      code: "CALL_NOT_FOUND",
+      error: "Call session not found.",
+    };
+  }
+
+  const scheduledMap = await loadScheduledCallsByIds([session]);
+  const call = serializeCallWithSchedule(session, userId, scheduledMap);
+  return {
+    ok: true,
+    viewerRole,
+    call,
+  };
 }
 
 module.exports = {
@@ -1108,7 +1679,12 @@ module.exports = {
   MAX_CALL_INVITE_TIMEOUT_MS,
   CALL_HISTORY_DEFAULT_LIMIT,
   CALL_HISTORY_MAX_LIMIT,
+  DEFAULT_ACCEPTED_CALL_LEASE_MS,
+  MIN_ACCEPTED_CALL_LEASE_MS,
+  MAX_ACCEPTED_CALL_LEASE_MS,
   getCallInviteTimeoutMs,
+  encodeCallHistoryCursor,
+  decodeCallHistoryCursor,
   getSafeCallSession,
   validateInvitePayload,
   validateCallActionPayload,
@@ -1116,6 +1692,9 @@ module.exports = {
   parseCallHistoryQuery,
   expireSingleSessionIfDue,
   expireTimedOutCallSessions,
+  recoverOrphanedAcceptedCallSessions,
+  renewAcceptedCallLeases,
+  markCallSessionConnected,
   createCallInvitation,
   createAiCallInvitation,
   acceptCallInvitation,
@@ -1126,4 +1705,5 @@ module.exports = {
   terminateAiCallSession,
   authorizeCallSignaling,
   getUserCallHistory,
+  getAuthorizedCallDetail,
 };
