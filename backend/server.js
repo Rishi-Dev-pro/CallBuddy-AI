@@ -28,6 +28,7 @@ const Device = require("./models/Device");
 const CallSession = require("./models/CallSession");
 const ScheduledAiCall = require("./models/ScheduledAiCall");
 const AiCallPreferences = require("./models/AiCallPreferences");
+const AiCallTranscript = require("./models/AiCallTranscript");
 const UserMemory = require("./models/UserMemory");
 const UserMemoryPreferences = require("./models/UserMemoryPreferences");
 const AiAction = require("./models/AiAction");
@@ -3655,6 +3656,7 @@ if (require.main === module) {
       await CallSession.createIndexes();
       await ScheduledAiCall.createIndexes();
       await AiCallPreferences.createIndexes();
+      await AiCallTranscript.createIndexes();
       await UserMemory.createIndexes();
       await UserMemoryPreferences.createIndexes();
       await AiAction.createIndexes();

@@ -136,7 +136,9 @@ function assemblePromptMessages({
   const persistentAllowedForChannel =
     channel === "chat" ||
     (channel === "voice_room" && channelMetadata?.speakerVisibility === "private") ||
-    (channel === "scheduled_ai_call" && channelMetadata?.recordSummary === false);
+    (channel === "scheduled_ai_call" &&
+      channelMetadata?.recordSummary === false &&
+      (channelMetadata?.recordTranscript === undefined || channelMetadata?.recordTranscript === false));
   if (
     persistentAllowedForChannel &&
     Array.isArray(persistentMemories) &&

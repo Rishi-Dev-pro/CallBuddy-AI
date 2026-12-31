@@ -408,7 +408,9 @@ function normalizeIntelligenceRequest(rawRequest) {
       rawAuth.allowPersistentMemoryRead === true &&
       (channel === "chat" ||
         (channel === "voice_room" && rawMetadata?.speakerVisibility === "private") ||
-        (channel === "scheduled_ai_call" && rawMetadata?.recordSummary === false))
+        (channel === "scheduled_ai_call" &&
+          rawMetadata?.recordSummary === false &&
+          (rawMetadata?.recordTranscript === undefined || rawMetadata?.recordTranscript === false)))
   );
   const canExecuteTools = Boolean(
     channel === "chat" &&

@@ -359,8 +359,11 @@ async function resolvePersistentMemories({
     }
     targetOwnerId = validateObjectId(auth.actorUserId);
   } else if (channel === "scheduled_ai_call") {
-    // Structural fail-closed protection: never inject recipient memories unless summary is explicitly disabled
-    if (channelMetadata?.recordSummary !== false) {
+    // Structural fail-closed protection: never inject recipient memories unless summary and transcript recording are disabled
+    if (
+      channelMetadata?.recordSummary !== false ||
+      (channelMetadata?.recordTranscript !== undefined && channelMetadata?.recordTranscript !== false)
+    ) {
       return { items: [], ownerId: null, selectedIds: [] };
     }
     // Strictly scope scheduled-call retrieval to recipient subjectUserId, NEVER sender actorUserId.

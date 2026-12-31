@@ -215,3 +215,38 @@ All three platforms share one `User._id`, `@tag`, MongoDB, Express REST API, Soc
 - **Task 4.2 (Completed):** Authenticated REST APIs (`POST/GET/DELETE /api/ai-calls`, `GET /api/ai-calls/:id`, `GET/PATCH /api/ai-calls/preferences`), explicit opt-in default (`aiCallsEnabled: false`) + compatibility guard, durable `aiCallWorker.js` polling loop, and Call Studio scheduling + recipient privacy UI.
 - **Task 4.3 (Completed):** Headless `werift` WebRTC AI Media Peer + pluggable Server TTS (`aiTextToSpeech.js`) + AI `CallSession` integration (`callerType: "ai"`, `onBehalfOfUserId`, `aiMediaBridge.js`) + real-time AI conversation engine (`aiSpeechRecognition.js` -> Groq LLM -> TTS -> Opus RTP with barge-in) + live UI status controls.
 - **Task 4.4 / Phase 4+ (Next Pending):** End-to-end physical-device cross-network scheduled AI call QA, hosted TURN relay provisioning/verification across cellular NATs, and background push dispatch (`FCM` / WNS / Web Push).
+- **Phase 9.1 — H2 (Implemented in Working Tree; Backend Infrastructure Only):** Consent-governed persistent AI call transcripts (`AiCallTranscript`, `aiCallTranscripts.js`).
+
+---
+
+## 11. Consent-Governed Transcript Persistence (`Phase 9.1 H2 — Backend Only`)
+
+Frontend transcript viewer UI and consent toggle controls belong to **H3** and do not exist yet.
+
+- **Independent Opt-In Preferences (`AiCallPreferences`):**
+  - `recordTranscript: false` (default) controls persistent capture independently of `recordSummary: false`.
+  - `shareTranscriptWithSender: false` (default) controls whether the AI call sponsor may view an opted-in transcript.
+  - Both fail closed (`recipientOptedIn = recordTranscript === true`; `shareWithSender = recipientOptedIn && shareTranscriptWithSender === true`).
+- **Frozen Call-Start Consent Snapshot:** At call acceptance (`onAccepted` in `aiMediaExecutor.js`), `capturePolicy` (`{ recipientOptedIn, shareWithSender, capturedAt }`) is captured and frozen in `AiCallTranscript`. Later preference changes never alter permissions for already-started calls.
+- **Schema & Bounds (`backend/models/AiCallTranscript.js`):**
+  - One document per AI call (`unique callSessionId`, optional indexed `scheduledAiCallId`, `senderId`, `recipientId`, bounded `turns[]`, `turnCount`, `truncated`, `persistenceState: "active" | "complete" | "partial"`, `lastPersistErrorCode`, `expiresAt`).
+  - Bounded at `200` turns, `2000` chars per turn, `200,000` total chars to stay well within MongoDB's 16MB document ceiling.
+- **Capture Lifecycle & Crash Resilience (`backend/services/aiCallTranscripts.js`):**
+  - Captures committed human speech turns (`received`) and AI speech turns via `createAiConversationEngine` (`onTurnCommitted`), serialized through a bounded in-process per-call queue (`max 50` turns), unique `turnId` idempotency, bounded retries, and `flushAndFinalize` at call termination or cleanup.
+  - Persistence errors never block live WebRTC audio or log transcript content; failed or overflowed calls are marked `persistenceState: "partial"` rather than `"complete"`.
+- **Delivery-State Semantics:**
+  - `received`: committed human STT utterance.
+  - `playback_submitted`: all TTS Opus frames written locally to peer without end-to-end client playback proof (`playbackConfirmed: false`, not claimed as `"played"`).
+  - `played`: confirmed completed playback (when confirmed).
+  - `playback_interrupted`: retained only when `framesSent > 0`; marks interruption + frame counts.
+  - `failed`: excluded if `framesSent <= 0`; retained with `framesSent`/`totalFrames` partial metadata if `framesSent > 0`.
+  - `cancelled_before_playback` & transient `playback_started`: excluded from persisted transcript.
+- **Private Memory & Summary Isolation:**
+  - Setting `recordTranscript: true` suppresses `UserMemory` injection in `scheduledCallIntelligenceAdapter.js` / `contracts.js` / `memoryManager.js` / `promptAssembler.js` (matching `recordSummary: true`) so private recipient memories cannot leak into recorded transcripts.
+  - `recordSummary` and `recordTranscript` remain independent.
+- **Transcript APIs & Role-Based Access (`backend/routes/aiCalls.js`):**
+  - `GET /api/ai-calls/:id/transcript` (`authRequired`, `30/min`, query-bypass resistant, `Cache-Control: no-store`) accepts `ScheduledAiCall._id` or `CallSession._id`; grants `recipient` access when `recipientOptedIn === true`, grants `sponsor` access only when both `recipientOptedIn === true` and `shareWithSender === true`, and returns uniform `404` for unrelated users, disabled sharing, or missing/expired transcripts.
+  - `DELETE /api/ai-calls/:id/transcript` allows only the authorized recipient (`recipientId`) to delete the `AiCallTranscript` document (`404` otherwise), leaving `CallSession` history and `ScheduledAiCall` intact.
+- **Retention Configuration:**
+  - Defaults to `AI_TRANSCRIPT_RETENTION_DAYS=30` (clamped `1..365`, conservative product default—not a legal retention guarantee), enforced deterministically at query time (`expiresAt > now`) and via MongoDB TTL index `{ expiresAt: 1 }, { expireAfterSeconds: 0 }`.
+- **Known Limitations:** Single-process in-memory queue (`SIGTERM` flush runs during graceful shutdown, while `SIGKILL` leaves partial turns already saved up to the crash with `persistenceState: "active"`); frontend UI/toggles remain pending in H3.

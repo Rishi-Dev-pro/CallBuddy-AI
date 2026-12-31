@@ -381,7 +381,11 @@ function createScheduledCallIntelligenceAdapter({
     return clean;
   }
 
-  function resolveAuthContext(actorUserId, subjectUserId = "", { recordSummary = false } = {}) {
+  function resolveAuthContext(
+    actorUserId,
+    subjectUserId = "",
+    { recordSummary = false, recordTranscript = false } = {}
+  ) {
     let validSubject = null;
     if (subjectUserId !== undefined && subjectUserId !== null && subjectUserId !== "") {
       validSubject = validateObjectId(subjectUserId);
@@ -390,8 +394,13 @@ function createScheduledCallIntelligenceAdapter({
       }
     }
 
-    // Structural defense: suppress recipient persistent memories whenever sender-visible summary recording is enabled
-    const allowPersistentRead = Boolean(validSubject && recordSummary !== true);
+    // Structural defense: suppress recipient persistent memories whenever summary or transcript recording is enabled
+    // (or whenever recordTranscript is any defined non-false value)
+    const transcriptEnabledOrInvalid =
+      recordTranscript !== undefined && recordTranscript !== false;
+    const allowPersistentRead = Boolean(
+      validSubject && recordSummary !== true && !transcriptEnabledOrInvalid
+    );
 
     if (actorUserId === undefined || actorUserId === null || actorUserId === "") {
       return {
@@ -429,10 +438,15 @@ function createScheduledCallIntelligenceAdapter({
     signal = null,
     timeoutMs: turnTimeoutMs = null,
     recordSummary = false,
+    recordTranscript = false,
   }) {
     const cleanCallId = validateCallId(callId);
     const allowSummary = recordSummary === true;
-    const auth = resolveAuthContext(actorUserId, subjectUserId, { recordSummary: allowSummary });
+    const suppressMemoryForTranscript = recordTranscript !== undefined && recordTranscript !== false;
+    const auth = resolveAuthContext(actorUserId, subjectUserId, {
+      recordSummary: allowSummary,
+      recordTranscript: suppressMemoryForTranscript,
+    });
     const effectiveTimeoutMs =
       Number.isInteger(turnTimeoutMs) && turnTimeoutMs >= 10
         ? turnTimeoutMs
@@ -461,6 +475,7 @@ function createScheduledCallIntelligenceAdapter({
         isOpeningTurn: Boolean(isOpeningTurn),
         isFinalAllowedTurn: Boolean(isFinalAllowedTurn),
         recordSummary: allowSummary,
+        recordTranscript: suppressMemoryForTranscript,
       },
       constraints: {
         ...(typeof model === "string" && model.trim() ? { model: model.trim() } : {}),
@@ -521,6 +536,7 @@ function createScheduledCallIntelligenceAdapter({
     signal = null,
     timeoutMs: turnTimeoutMs = null,
     recordSummary = false,
+    recordTranscript = false,
   } = {}) {
     const openingDirective = `The live call with ${recipientDisplay} just connected. Greet them warmly, clearly state that you are CallBuddy AI calling on behalf of ${senderDisplay}, and communicate the purpose from caller_instructions naturally.`;
     return runScheduledTurn({
@@ -534,6 +550,7 @@ function createScheduledCallIntelligenceAdapter({
       signal,
       timeoutMs: turnTimeoutMs,
       recordSummary,
+      recordTranscript,
     });
   }
 
@@ -547,6 +564,7 @@ function createScheduledCallIntelligenceAdapter({
     signal = null,
     timeoutMs: turnTimeoutMs = null,
     recordSummary = false,
+    recordTranscript = false,
   } = {}) {
     const cleanSpeech = stripControlChars(String(userSpeechText || ""), {
       preserveNewlines: true,
@@ -566,6 +584,7 @@ function createScheduledCallIntelligenceAdapter({
       signal,
       timeoutMs: turnTimeoutMs,
       recordSummary,
+      recordTranscript,
     });
   }
 

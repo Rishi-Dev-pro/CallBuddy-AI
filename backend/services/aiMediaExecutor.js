@@ -16,6 +16,10 @@ const { createAiConversationEngine } = require("./aiConversationEngine");
 const { createAiTextToSpeech } = require("./aiTextToSpeech");
 const { createAiConversationSession } = require("./aiConversationSession");
 const {
+  captureTranscriptPolicyFromPreferences,
+  createCallTranscriptRecorder,
+} = require("./aiCallTranscripts");
+const {
   redactSecrets,
   stripControlChars,
   truncateUtf16Safe,
@@ -61,6 +65,7 @@ function createAiMediaExecutor({
   maxCallDurationMs = 300_000,
   maxConversationTurns = 8,
   retryBackoffMs = DEFAULT_RETRY_BACKOFF_MS,
+  transcriptFinalizeTimeoutMs = undefined,
   onExpiredCallSessions = null,
   createPeer = createAiMediaPeer,
   createSession = createAiConversationSession,
@@ -252,6 +257,7 @@ function createAiMediaExecutor({
     const reservationKey = `pending_${scheduledId}_${crypto.randomBytes(4).toString("hex")}`;
     let mediaPeer = null;
     let conversationSession = null;
+    let transcriptRecorder = null;
     let ringTimer = null;
     let connectTimer = null;
     let finalized = false;
@@ -494,6 +500,19 @@ function createAiMediaExecutor({
       return pendingFinalizationPromise;
     }
 
+    async function flushTranscriptIfEnabled({ interrupted = true } = {}) {
+      if (transcriptRecorder && transcriptRecorder.isEnabled()) {
+        await transcriptRecorder
+          .flushAndFinalize({ interrupted })
+          .catch((flushErr) => {
+            logger?.error?.(
+              `AI transcript flush error on call ${callId}:`,
+              sanitizeFailureReason(flushErr?.message || flushErr)
+            );
+          });
+      }
+    }
+
     const runState = {
       callId,
       scheduledId,
@@ -514,6 +533,7 @@ function createAiMediaExecutor({
             return;
           }
           if (!conversationSession) {
+            await flushTranscriptIfEnabled({ interrupted: true });
             await terminateAiCallSession({
               callId,
               targetStatus: "ended",
@@ -555,6 +575,8 @@ function createAiMediaExecutor({
           return;
         }
 
+        await flushTranscriptIfEnabled({ interrupted: true });
+        await mediaPeer?.close?.().catch(() => {});
         const term = await terminateAiCallSession({
           callId,
           targetStatus: "ended",
@@ -569,7 +591,6 @@ function createAiMediaExecutor({
         if (term.ok && !term.idempotent) {
           emitTerminatedCallSession(term.session);
         }
-        await mediaPeer?.close?.().catch(() => {});
         await completeTerminalCleanup({
           fromStatus: currentScheduledStatus,
           toStatus: "failed",
@@ -689,7 +710,29 @@ function createAiMediaExecutor({
           }).lean();
           if (finalized) return;
 
+          const capturePolicy = captureTranscriptPolicyFromPreferences(prefs, new Date());
+          transcriptRecorder = createCallTranscriptRecorder({
+            callSessionId: callId,
+            scheduledAiCallId: scheduledId,
+            senderId: scheduledDoc.senderId ? String(scheduledDoc.senderId) : "",
+            recipientId,
+            capturePolicy,
+            ...(transcriptFinalizeTimeoutMs !== undefined
+              ? { finalizeTimeoutMs: transcriptFinalizeTimeoutMs }
+              : {}),
+            logger,
+          });
+
           mediaPeer = createPeer();
+          if (mediaPeer && typeof mediaPeer.close === "function") {
+            const origPeerClose = mediaPeer.close.bind(mediaPeer);
+            mediaPeer.close = async (...closeArgs) => {
+              if (shutdownRequested) {
+                await flushTranscriptIfEnabled({ interrupted: true });
+              }
+              return origPeerClose(...closeArgs);
+            };
+          }
           const stt = createAiSpeechRecognition({
             speechProvider,
             groqClient,
@@ -706,6 +749,12 @@ function createAiMediaExecutor({
             category: scheduledDoc.category || "reminder",
             instructions: scheduledDoc.instructions,
             recordSummary: prefs?.recordSummary === true,
+            recordTranscript: transcriptRecorder.isEnabled(),
+            onTurnCommitted: transcriptRecorder.isEnabled()
+              ? (turnEvt) => {
+                  transcriptRecorder.enqueueTurn(turnEvt);
+                }
+              : null,
             maxTurns: maxConversationTurns,
           });
 
@@ -826,6 +875,14 @@ function createAiMediaExecutor({
                   Math.round((endResult.durationMs || 0) / 1000)
                 );
 
+                await flushTranscriptIfEnabled({
+                  interrupted:
+                    endResult.reason === "failed" ||
+                    endResult.reason === "server_shutdown" ||
+                    endResult.reason === "shutdown" ||
+                    endResult.reason === "hangup",
+                });
+
                 let term = { ok: false };
                 try {
                   term = await terminateAiCallSession({
@@ -917,6 +974,8 @@ function createAiMediaExecutor({
           if (conversationSession && !conversationSession.isClosed()) {
             await conversationSession.finish("failed", err).catch(() => {});
           } else {
+            await flushTranscriptIfEnabled({ interrupted: true });
+            await mediaPeer?.close?.().catch(() => {});
             const term = await terminateAiCallSession({
               callId,
               targetStatus: "ended",
@@ -931,7 +990,6 @@ function createAiMediaExecutor({
             if (term.ok && !term.idempotent) {
               emitTerminatedCallSession(term.session);
             }
-            await mediaPeer?.close?.().catch(() => {});
             await completeTerminalCleanup({
               fromStatus: currentScheduledStatus,
               toStatus: "failed",

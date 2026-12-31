@@ -19,6 +19,7 @@ const DELIVERY_STATE_RANK = Object.freeze({
   playback_interrupted: 2,
   failed: 3,
   playback_submitted: 4,
+  played: 5,
 });
 
 function escapeXmlDelimiters(text = "") {
@@ -73,6 +74,8 @@ function createAiConversationEngine({
   category = "reminder",
   instructions = "",
   recordSummary = false,
+  recordTranscript = false,
+  onTurnCommitted = null,
   maxTurns = DEFAULT_MAX_TURNS,
   preferences = {},
   llmTimeoutMs = null,
@@ -87,6 +90,12 @@ function createAiConversationEngine({
       ? timeoutMs
       : DEFAULT_LLM_TIMEOUT_MS;
   const allowSummary = recordSummary === true;
+  const allowTranscriptCapture = recordTranscript === true;
+  // Fail closed for private memory suppression on any defined non-false recordTranscript value
+  const suppressMemoryForTranscript =
+    recordTranscript !== undefined && recordTranscript !== false;
+  const notifyTurnCommitted =
+    allowTranscriptCapture && typeof onTurnCommitted === "function" ? onTurnCommitted : null;
   const parsedMaxTurns = Number.isInteger(maxTurns) && maxTurns >= 1 ? maxTurns : DEFAULT_MAX_TURNS;
   const boundedMaxTurns = Math.min(parsedMaxTurns, 20);
   const resolvedMode = mode === "conversational" ? "conversational" : "scripted_reminder";
@@ -151,6 +160,7 @@ function createAiConversationEngine({
     if (committedKeys.has(key)) return false;
 
     committedKeys.add(key);
+    const nowTs = Date.now();
     history.push({ role: "user", content: cleanText });
     conversationLog.push({
       turnId: id,
@@ -160,9 +170,26 @@ function createAiConversationEngine({
       playbackConfirmed: true,
       framesSent: 0,
       totalFrames: 0,
-      timestamp: Date.now(),
+      timestamp: nowTs,
     });
     userTurns += 1;
+    if (notifyTurnCommitted) {
+      try {
+        notifyTurnCommitted({
+          turnId: id,
+          speaker: "human",
+          role: "user",
+          content: cleanText,
+          deliveryStatus: "received",
+          playbackConfirmed: true,
+          framesSent: 0,
+          totalFrames: 0,
+          timestamp: nowTs,
+        });
+      } catch {
+        // Transcript persistence hooks must never disrupt live voice conversation flow
+      }
+    }
     return true;
   }
 
@@ -197,7 +224,7 @@ function createAiConversationEngine({
     if (committedKeys.has(key)) {
       const existing = conversationLog.find((item) => item.turnId === id && item.role === "assistant");
       if (existing) {
-        // Monotonic lifecycle precedence: playback_started(1) < playback_interrupted(2) < failed(3) < playback_submitted(4)
+        // Monotonic lifecycle precedence: playback_started(1) < playback_interrupted(2) < failed(3) < playback_submitted(4) < played(5)
         const existingRank = DELIVERY_STATE_RANK[existing.deliveryStatus] || 0;
         const nextRank = DELIVERY_STATE_RANK[deliveryStatus] || 0;
         if (nextRank >= existingRank) {
@@ -214,11 +241,29 @@ function createAiConversationEngine({
         if (Number.isFinite(totalFrames) && totalFrames > 0) {
           existing.totalFrames = totalFrames;
         }
+        if (notifyTurnCommitted && deliveryStatus !== "playback_started") {
+          try {
+            notifyTurnCommitted({
+              turnId: id,
+              speaker: "ai",
+              role: "assistant",
+              content: existing.content,
+              deliveryStatus: existing.deliveryStatus,
+              playbackConfirmed: existing.playbackConfirmed,
+              framesSent: existing.framesSent,
+              totalFrames: existing.totalFrames,
+              timestamp: existing.timestamp,
+            });
+          } catch {
+            // Transcript persistence hooks must never disrupt live voice conversation flow
+          }
+        }
       }
       return false;
     }
 
     committedKeys.add(key);
+    const nowTs = Date.now();
     historyIndexByTurnKey.set(key, history.length);
     history.push({ role: "assistant", content: entryContent });
     conversationLog.push({
@@ -230,9 +275,27 @@ function createAiConversationEngine({
       playbackConfirmed: Boolean(playbackConfirmed),
       framesSent: Number(framesSent || 0),
       totalFrames: Number(totalFrames || 0),
-      timestamp: Date.now(),
+      timestamp: nowTs,
     });
     assistantTurns += 1;
+
+    if (notifyTurnCommitted && deliveryStatus !== "playback_started") {
+      try {
+        notifyTurnCommitted({
+          turnId: id,
+          speaker: "ai",
+          role: "assistant",
+          content: cleanReply,
+          deliveryStatus,
+          playbackConfirmed: Boolean(playbackConfirmed),
+          framesSent: Number(framesSent || 0),
+          totalFrames: Number(totalFrames || 0),
+          timestamp: nowTs,
+        });
+      } catch {
+        // Transcript persistence hooks must never disrupt live voice conversation flow
+      }
+    }
 
     if (outcomeStatus) {
       latestOutcomeStatus = outcomeStatus;
@@ -310,6 +373,7 @@ function createAiConversationEngine({
         signal,
         timeoutMs: effectiveTimeoutMs,
         recordSummary: allowSummary,
+        recordTranscript: suppressMemoryForTranscript,
       });
 
       const resolved = {
@@ -395,6 +459,7 @@ function createAiConversationEngine({
       signal,
       timeoutMs: effectiveTimeoutMs,
       recordSummary: allowSummary,
+      recordTranscript: suppressMemoryForTranscript,
     });
 
     if (commitUserOnGenerate && !signal?.aborted) {

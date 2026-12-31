@@ -26,6 +26,8 @@ const ALLOWED_PREFERENCE_PATCH_KEYS = new Set([
   "allowedCategories",
   "maxCallsPerDay",
   "recordSummary",
+  "recordTranscript",
+  "shareTranscriptWithSender",
   "quietHours",
 ]);
 
@@ -78,6 +80,8 @@ function getSafeAiCallPreferences(prefDoc, fallbackUserId = null, hydratedUsersB
       ? prefDoc.maxCallsPerDay
       : DEFAULT_MAX_CALLS_PER_DAY,
     recordSummary: Boolean(prefDoc && prefDoc.recordSummary === true),
+    recordTranscript: Boolean(prefDoc && prefDoc.recordTranscript === true),
+    shareTranscriptWithSender: Boolean(prefDoc && prefDoc.shareTranscriptWithSender === true),
     quietHours: {
       enabled: Boolean(prefDoc?.quietHours?.enabled),
       startMinute: Number.isFinite(prefDoc?.quietHours?.startMinute)
@@ -432,6 +436,30 @@ async function updateRecipientAiCallPreferences(userId, rawBody) {
         };
       }
       updateSet.recordSummary = rawBody.recordSummary;
+    }
+
+    if (rawBody.recordTranscript !== undefined) {
+      if (typeof rawBody.recordTranscript !== "boolean") {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: "INVALID_PREFERENCES",
+          error: "recordTranscript must be boolean.",
+        };
+      }
+      updateSet.recordTranscript = rawBody.recordTranscript;
+    }
+
+    if (rawBody.shareTranscriptWithSender !== undefined) {
+      if (typeof rawBody.shareTranscriptWithSender !== "boolean") {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: "INVALID_PREFERENCES",
+          error: "shareTranscriptWithSender must be boolean.",
+        };
+      }
+      updateSet.shareTranscriptWithSender = rawBody.shareTranscriptWithSender;
     }
 
     if (rawBody.allowedSenderIds !== undefined || rawBody.allowedSenderTags !== undefined) {

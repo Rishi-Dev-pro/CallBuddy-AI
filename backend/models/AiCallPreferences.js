@@ -79,6 +79,16 @@ const aiCallPreferencesSchema = new mongoose.Schema(
       default: false,
     },
 
+    recordTranscript: {
+      type: Boolean,
+      default: false,
+    },
+
+    shareTranscriptWithSender: {
+      type: Boolean,
+      default: false,
+    },
+
     quietHours: {
       enabled: {
         type: Boolean,

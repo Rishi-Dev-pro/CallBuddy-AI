@@ -1,5 +1,7 @@
 const express = require("express");
 const { hasDangerousKeys, isPlainObject } = require("../services/aiCallLocks");
+const { hasUnsafeKeysRecursive } = require("../services/intelligence/contracts");
+const { logSafeError } = require("../services/safeLogger");
 const {
   cancelScheduledAiCall,
   createScheduledAiCall,
@@ -9,6 +11,10 @@ const {
   listSenderScheduledAiCalls,
   updateRecipientAiCallPreferences,
 } = require("../services/aiCallScheduler");
+const {
+  deleteAuthorizedAiCallTranscript,
+  getAuthorizedAiCallTranscript,
+} = require("../services/aiCallTranscripts");
 
 const ALLOWED_CREATE_KEYS = new Set([
   "recipientTag",
@@ -79,6 +85,17 @@ function createAiCallsRouter({ authRequired, createOperationRateLimit, onSchedul
     max: 30,
     message: "Too many scheduled AI call cancellation requests. Please slow down.",
   });
+
+  const transcriptRateLimit = createOperationRateLimit({
+    windowMs: 60_000,
+    max: 30,
+    message: "Too many AI call transcript requests. Please slow down.",
+  });
+
+  function noStoreTranscriptCache(req, res, next) {
+    res.set("Cache-Control", "no-store");
+    next();
+  }
 
   // Preferences routes MUST remain registered before /:id so "preferences" is never parsed as an ID.
   router.get("/preferences", authRequired, preferencesReadRateLimit, async (req, res) => {
@@ -207,6 +224,76 @@ function createAiCallsRouter({ authRequired, createOperationRateLimit, onSchedul
     } catch (error) {
       console.error("List scheduled AI calls error:", error?.message || error);
       return res.status(500).json({ error: "Could not load scheduled AI calls." });
+    }
+  });
+
+  router.get("/:id/transcript", noStoreTranscriptCache, authRequired, transcriptRateLimit, async (req, res) => {
+    try {
+      res.set("Cache-Control", "no-store");
+      if (hasUnsafeKeysRecursive(req.query || {})) {
+        return res.status(400).json({
+          code: "INVALID_QUERY",
+          error: "Invalid query parameters.",
+        });
+      }
+
+      const result = await getAuthorizedAiCallTranscript({
+        id: req.params.id,
+        userId: req.userId,
+      });
+
+      if (!result.ok) {
+        return res.status(result.statusCode || 404).json({
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      return res.json({
+        viewerRole: result.viewerRole,
+        transcript: result.transcript,
+      });
+    } catch (error) {
+      logSafeError("Get AI call transcript error", error, {
+        component: "aiCalls",
+        operation: "getTranscript",
+      });
+      return res.status(500).json({ error: "Could not load the AI call transcript." });
+    }
+  });
+
+  router.delete("/:id/transcript", authRequired, transcriptRateLimit, async (req, res) => {
+    try {
+      if (hasUnsafeKeysRecursive(req.query || {})) {
+        return res.status(400).json({
+          code: "INVALID_QUERY",
+          error: "Invalid query parameters.",
+        });
+      }
+
+      const result = await deleteAuthorizedAiCallTranscript({
+        id: req.params.id,
+        userId: req.userId,
+      });
+
+      if (!result.ok) {
+        return res.status(result.statusCode || 404).json({
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      return res.json({
+        deleted: true,
+        callSessionId: result.callSessionId,
+        scheduledAiCallId: result.scheduledAiCallId,
+      });
+    } catch (error) {
+      logSafeError("Delete AI call transcript error", error, {
+        component: "aiCalls",
+        operation: "deleteTranscript",
+      });
+      return res.status(500).json({ error: "Could not delete the AI call transcript." });
     }
   });
 
