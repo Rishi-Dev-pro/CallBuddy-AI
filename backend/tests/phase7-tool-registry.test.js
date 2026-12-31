@@ -1005,7 +1005,11 @@ test("Phase 7 Built-in Tools & Chat E2E MongoDB Integration: real models, owners
       groq.chat.completions.create = async (payload) => {
         serverGroqCalls += 1;
         if (serverGroqCalls === 1) {
-          assert.ok(Array.isArray(payload.tools) && payload.tools.length === 4);
+          assert.ok(
+            Array.isArray(payload.tools) &&
+              payload.tools.length >= 4 &&
+              payload.tools.some((t) => t.function?.name === "get_user_profile")
+          );
           return {
             choices: [
               {
@@ -1469,11 +1473,16 @@ test("Phase 7.1 Security Acceptance Audit: secret safety, ReDoS rejection, tool-
   const aliceId = new mongoose.Types.ObjectId().toString();
   const convId = new mongoose.Types.ObjectId().toString();
 
-  // 1. Server startup configuration guarantees: frozen low-risk-only tools, no handler leaks
+  // 1. Server startup configuration guarantees: frozen, zero critical tools, confirmation-gated non-low tools, no handler leaks
   assert.equal(serverToolRegistry.isFrozen(), true);
   const startupTools = serverToolRegistry.listToolsMetadata();
   assert.ok(startupTools.length >= 4);
-  assert.ok(startupTools.every((t) => t.riskLevel === "low" && t.requiresConfirmation === false));
+  assert.ok(!startupTools.some((t) => t.riskLevel === "critical"));
+  assert.ok(
+    startupTools.every((t) =>
+      t.riskLevel === "low" ? t.requiresConfirmation === false : t.requiresConfirmation === true
+    )
+  );
   assert.ok(startupTools.every((t) => !("handler" in t)));
 
   // 2. Confirmation secret validation & HKDF domain separation (dev vs prod) + policy/confirmation failure modes

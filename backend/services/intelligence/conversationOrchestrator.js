@@ -137,7 +137,7 @@ function createConversationOrchestrator({
       persistentMemories,
       recentMemory,
       channelMetadata:
-        req.channel === "scheduled_ai_call" || req.channel === "voice_room"
+        req.channel === "scheduled_ai_call" || req.channel === "voice_room" || req.channel === "chat"
           ? req.channelMetadata
           : null,
       preferences: req.preferences,
@@ -147,10 +147,14 @@ function createConversationOrchestrator({
 
     const conversationMessages = [...messages];
     const toolResultsSummary = [];
+    const pendingActionsSummary = [];
+    const pendingActionIds = new Set();
+    const newlyCreatedActionIds = new Set();
     const executedCallKeys = new Set();
     const turnToolCallIds = new Set();
     let totalToolCallsExecuted = 0;
     let toolTimeUsedMs = 0;
+    let awaitingUserConfirmation = false;
     let finalGatewayResult = null;
 
     if (!toolsEnabled) {
@@ -171,6 +175,7 @@ function createConversationOrchestrator({
             requestId: req.requestId,
             finishReason: "aborted",
             error: buildSafeError("LLM_ABORTED", 499, "AI request was cancelled."),
+            createdActionIds: Array.from(newlyCreatedActionIds),
             concurrencyMeta: {
               expectedContextVersion: req.concurrency.expectedContextVersion,
             },
@@ -179,6 +184,7 @@ function createConversationOrchestrator({
 
         const allowToolsThisCall =
           round < maxRounds &&
+          !awaitingUserConfirmation &&
           totalToolCallsExecuted < maxToolCallsPerTurn &&
           toolTimeUsedMs < totalToolBudgetMs;
         const roundGatewayResult = await modelGateway.complete({
@@ -218,6 +224,7 @@ function createConversationOrchestrator({
               requestId: req.requestId,
               finishReason: "aborted",
               error: buildSafeError("LLM_ABORTED", 499, "AI request was cancelled."),
+              createdActionIds: Array.from(newlyCreatedActionIds),
               concurrencyMeta: {
                 expectedContextVersion: req.concurrency.expectedContextVersion,
               },
@@ -245,11 +252,23 @@ function createConversationOrchestrator({
             totalToolCallsExecuted += 1;
           }
 
+          if (execResult.status === "confirmation_required" && execResult.pendingAction) {
+            const act = execResult.pendingAction;
+            if (!execResult.deduplicated && act.actionId) {
+              newlyCreatedActionIds.add(act.actionId);
+            }
+            if (!pendingActionIds.has(act.actionId)) {
+              pendingActionIds.add(act.actionId);
+              pendingActionsSummary.push(act);
+            }
+          }
+
           if (execResult.status === "aborted" || req.signal?.aborted) {
             return buildErrorResponse({
               requestId: req.requestId,
               finishReason: "aborted",
               error: buildSafeError("LLM_ABORTED", 499, "AI request was cancelled."),
+              createdActionIds: Array.from(newlyCreatedActionIds),
               concurrencyMeta: {
                 expectedContextVersion: req.concurrency.expectedContextVersion,
               },
@@ -265,13 +284,29 @@ function createConversationOrchestrator({
             durationMs: execResult.durationMs,
           });
 
+          let toolMsgData = execResult.ok ? execResult.data : null;
+          let toolMsgError = execResult.ok ? null : execResult.error;
+          if (execResult.status === "confirmation_required" && execResult.pendingAction) {
+            awaitingUserConfirmation = true;
+            const act = execResult.pendingAction;
+            toolMsgData = {
+              awaitingConfirmation: true,
+              actionId: act.actionId,
+              actionTitle: act.actionTitle,
+              targetSummary: act.targetSummary,
+              expiresAt: act.expiresAt,
+              note: "User must click Confirm on the interactive card before this action executes.",
+            };
+            toolMsgError = null;
+          }
+
           conversationMessages.push(
             formatToolResultMessage({
               toolCallId: execResult.toolCallId,
               toolName: execResult.toolName,
               status: execResult.status,
-              data: execResult.ok ? execResult.data : null,
-              error: execResult.ok ? null : execResult.error,
+              data: toolMsgData,
+              error: toolMsgError,
             })
           );
         }
@@ -284,6 +319,7 @@ function createConversationOrchestrator({
         finishReason: finalGatewayResult?.finishReason || "error",
         error: finalGatewayResult?.error,
         modelMeta: finalGatewayResult?.modelMeta,
+        createdActionIds: Array.from(newlyCreatedActionIds),
         concurrencyMeta: {
           expectedContextVersion: req.concurrency.expectedContextVersion,
         },
@@ -315,6 +351,8 @@ function createConversationOrchestrator({
       finishReason: finalGatewayResult.finishReason,
       modelMeta: finalGatewayResult.modelMeta,
       toolResults: toolResultsSummary,
+      pendingActions: pendingActionsSummary,
+      createdActionIds: Array.from(newlyCreatedActionIds),
       memoryMeta: {
         readCount: sessionMemories.length + persistentMemories.length,
         sessionReadCount: sessionMemories.length,

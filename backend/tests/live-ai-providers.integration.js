@@ -314,4 +314,179 @@ test("Live Provider Integration Suite (opt-in RUN_LIVE_AI_TESTS=true)", { skip: 
       assert.equal(res.toolResults[0].status, "success");
     }
   });
+
+  await t.test("D1.8 Live Chat Interactive Action Proposal + Confirmation Execution via Groq LLM", async () => {
+    const mongoose = require("mongoose");
+    const { createToolRegistry } = require("../services/tools/toolRegistry");
+    const {
+      INTERACTIVE_CHAT_CHANNEL_POLICY,
+      createConfirmationService,
+      createToolPolicy,
+    } = require("../services/tools/toolPolicy");
+    const { createToolOrchestrator } = require("../services/tools/toolOrchestrator");
+    const { createActionLifecycleService } = require("../services/tools/actionLifecycleService");
+    const { registerBuiltinTools } = require("../services/tools/builtinTools");
+
+    const ownerId = new mongoose.Types.ObjectId().toString();
+    const convId = new mongoose.Types.ObjectId().toString();
+    let sessionState = {
+      _id: convId,
+      owner: ownerId,
+      type: "text",
+      title: "Original Chat Title",
+      isTitleCustom: false,
+      messages: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const FakeSessionModel = {
+      findOne(q) {
+        const match =
+          String(q._id) === convId &&
+          String(q.owner) === ownerId &&
+          (!q.type || q.type === sessionState.type);
+        const doc = match ? { ...sessionState } : null;
+        return {
+          select() {
+            return { lean: async () => doc };
+          },
+          lean: async () => doc,
+          then(res, rej) {
+            return Promise.resolve(doc).then(res, rej);
+          },
+        };
+      },
+      async findOneAndUpdate(q, update) {
+        if (String(q._id) !== convId || String(q.owner) !== ownerId) return null;
+        if (update.$set) {
+          sessionState = { ...sessionState, ...update.$set, updatedAt: new Date() };
+        }
+        if (update.$push?.messages) {
+          sessionState = { ...sessionState, messages: [...sessionState.messages, update.$push.messages] };
+        }
+        return { ...sessionState };
+      },
+    };
+
+    const actionsDb = new Map();
+    const FakeAiActionModel = {
+      async updateMany() {
+        return { modifiedCount: 0 };
+      },
+      findOne(q) {
+        let found = null;
+        for (const item of actionsDb.values()) {
+          if (q.actionId && item.actionId !== q.actionId) continue;
+          if (q.actorUserId && String(item.actorUserId) !== String(q.actorUserId)) continue;
+          if (q.conversationId && String(item.conversationId) !== String(q.conversationId)) continue;
+          if (q.toolName && item.toolName !== q.toolName) continue;
+          if (q.argsDigest && item.argsDigest !== q.argsDigest) continue;
+          if (q.state && item.state !== q.state) continue;
+          found = { ...item };
+          break;
+        }
+        return {
+          select() {
+            return {
+              lean: async () => (found ? { ...found } : null),
+              then(res, rej) {
+                return Promise.resolve(found ? { ...found } : null).then(res, rej);
+              },
+            };
+          },
+          then(res, rej) {
+            return Promise.resolve(found).then(res, rej);
+          },
+        };
+      },
+      async countDocuments() {
+        return [...actionsDb.values()].filter((x) => x.state === "awaiting_confirmation").length;
+      },
+      async create(doc) {
+        const stored = { ...doc, createdAt: new Date(), updatedAt: new Date() };
+        actionsDb.set(stored.actionId, stored);
+        return { ...stored };
+      },
+      async findOneAndUpdate(q, update) {
+        const cur = actionsDb.get(q.actionId);
+        if (!cur) return null;
+        if (q.actorUserId && String(cur.actorUserId) !== String(q.actorUserId)) return null;
+        if (q.state && typeof q.state === "string" && cur.state !== q.state) return null;
+        if (q.state?.$in && !q.state.$in.includes(cur.state)) return null;
+        const next = { ...cur, ...(update.$set || {}), updatedAt: new Date() };
+        actionsDb.set(next.actionId, next);
+        return { ...next };
+      },
+    };
+
+    const confSvc = createConfirmationService({ secret: "live-test-action-secret-key-987654" });
+    const policy = createToolPolicy({
+      confirmationService: confSvc,
+      channelPolicies: INTERACTIVE_CHAT_CHANNEL_POLICY,
+    });
+    const registry = createToolRegistry();
+    registerBuiltinTools({
+      toolRegistry: registry,
+      toolPolicy: policy,
+      SessionModel: FakeSessionModel,
+      enableActionTools: true,
+    });
+    registry.freeze();
+
+    const lifecycle = createActionLifecycleService({
+      AiActionModel: FakeAiActionModel,
+      SessionModel: FakeSessionModel,
+      confirmationService: confSvc,
+    });
+    const orchestrator = createToolOrchestrator({
+      toolRegistry: registry,
+      toolPolicy: policy,
+      actionLifecycleService: lifecycle,
+    });
+    lifecycle.setToolExecutor(orchestrator.executeToolCall);
+
+    const liveActionEngine = createCentralIntelligence({
+      groqClient,
+      toolRegistry: registry,
+      toolPolicy: policy,
+      toolOrchestrator: orchestrator,
+    });
+
+    const turnRes = await liveActionEngine.generateTurn({
+      requestId: "live-action-1",
+      channel: "chat",
+      conversationId: convId,
+      auth: {
+        actorUserId: ownerId,
+        isGuest: false,
+        allowToolExecution: true,
+        permissions: ["conversation:rename"],
+      },
+      sessionDoc: sessionState,
+      input: {
+        text: 'Use the rename_conversation tool to rename this chat to "Live Action Sprint".',
+      },
+      preferences: { style: "concise" },
+    });
+
+    assert.equal(turnRes.ok, true, `Live action chat failed: ${turnRes.error?.code} ${turnRes.error?.message}`);
+    redactKeyLeakCheck(turnRes.text, apiKey);
+    assert.ok(
+      turnRes.pendingActions.length >= 1,
+      `Expected live Groq turn to produce at least 1 pending rename confirmation, got text: ${turnRes.text}`
+    );
+    assert.equal(sessionState.title, "Original Chat Title");
+    const act = turnRes.pendingActions[0];
+    assert.equal(act.toolName, "rename_conversation");
+    assert.equal(act.state, "awaiting_confirmation");
+
+    const confirmed = await lifecycle.confirmAndExecuteAction({
+      actionId: act.actionId,
+      actorUserId: ownerId,
+    });
+    assert.equal(confirmed.ok, true);
+    assert.equal(confirmed.action.state, "succeeded");
+    assert.equal(sessionState.title, "Live Action Sprint");
+  });
 });

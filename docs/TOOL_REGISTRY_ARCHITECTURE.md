@@ -1,6 +1,6 @@
-# CallBuddy AI — Secure Tool Registry & Execution Architecture (Phase 7)
+# CallBuddy AI — Secure Tool Registry & Interactive Action Architecture (Phase 7–8)
 
-**Status:** Backend Foundation Implemented (Uncommitted in Working Tree; Frontend Tool Controls Future Work)
+**Status:** Phase 7 Committed (`f332124`); Phase 8 Interactive Action Ecosystem Implemented in Working Tree (Uncommitted / Unpushed)
 **Last Updated:** 2026-12-31
 
 ---
@@ -21,7 +21,7 @@ Every registered tool must be provided by trusted backend code and pass `validat
 - `name`: `^[a-z][a-z0-9_]{1,47}$` (unique across registry)
 - `description`: 1..400 control-stripped chars
 - `version`: semver `x.y.z`
-- `category`: `"profile" | "conversation" | "memory" | "system" | "utility"`
+- `category`: `"profile" | "conversation" | "memory" | "ai_calls" | "system" | "utility"`
 - `riskLevel`: `"low" | "medium" | "high" | "critical"`
 - `allowedChannels`: non-empty unique subset of `["chat", "voice_room", "scheduled_ai_call", "call_preview"]`
 - `requiredPermissions`: up to 16 validated permission strings (e.g., `"profile:read"`)
@@ -30,6 +30,7 @@ Every registered tool must be provided by trusted backend code and pass `validat
 - `maxOutputBytes`: integer `256..16384` (default `4096`)
 - `enabled`: boolean (`critical` **cannot** be registered with `enabled: true`)
 - `inputSchema` & `outputSchema`: strict JSON schema subset (`type: "object"`, explicit `properties`, `required`, `additionalProperties: false`, bounded depth `<= 4`, zero unsafe keys/symbols/getters)
+- `preflight`: optional trusted async/sync validator `(args, trustedContext) => preflightPreview` (stored privately alongside `handler` inside WeakMap; excluded from public metadata)
 - `handler`: trusted async/sync function `(args, trustedContext) => result` (stored privately; excluded from public metadata)
 
 - Calling `toolRegistry.freeze()` after startup registration permanently prevents runtime or model-time registration mutations (`TOOL_REGISTRY_FROZEN`). Raw handlers are kept in module-private WeakMap storage via `resolveExecutableTool()` (`toolRegistry.js`) so public `toolRegistry` inspection cannot leak executable handlers.
@@ -52,7 +53,7 @@ Every registered tool must be provided by trusted backend code and pass `validat
 
 ## 4. Permission Policy, Risk Levels & Confirmation ([backend/services/tools/toolPolicy.js](../backend/services/tools/toolPolicy.js))
 
-- **Strict Default Risk Ceiling (`DEFAULT_CHANNEL_TOOL_POLICY.chat.maxRiskLevel: "low"`):** Until interactive user confirmation UI is built in Phase 8+, default chat tool policy keeps `medium`/`high`/`critical` execution unavailable (`RISK_LEVEL_DENIED`), even if higher-risk tools are introduced later.
+- **Strict Default Ceiling vs. Phase 8 Interactive Chat Policy (`DEFAULT_CHANNEL_TOOL_POLICY` vs `INTERACTIVE_CHAT_CHANNEL_POLICY`):** By default, `createToolPolicy()` keeps `DEFAULT_CHANNEL_TOOL_POLICY.chat.maxRiskLevel = "low"` (`medium`/`high`/`critical` blocked). In Phase 8, `backend/server.js` explicitly opts Chat into `INTERACTIVE_CHAT_CHANNEL_POLICY` (`chat.maxRiskLevel = "high"`) while keeping `voice_room`, `scheduled_ai_call`, and `call_preview` locked at `enabled: false, maxRiskLevel: "none"` and routing all `medium`/`high` tools through mandatory user confirmation.
 - **Default Deny:** Omitting `auth.permissions` yields an empty permission set (`PERMISSION_DENIED`).
 - **Risk Classification:**
   - `low`: Safe read-only user/session/capability queries (only risk tier permitted by default in Phase 7).
@@ -67,7 +68,7 @@ Every registered tool must be provided by trusted backend code and pass `validat
 
 | Channel | Tool Execution | Permitted Built-in Scope | Security Boundary |
 |---|---|---|---|
-| `chat` (`type === "text"`) | **Enabled** (authenticated owner only) | `get_user_profile`, `get_conversation_metadata`, `get_memory_summary`, `get_app_capabilities` | Owner-scoped session (`session.type === "text"`), explicit permissions, no raw credentials/transcripts |
+| `chat` (`type === "text"`) | **Enabled** (authenticated owner only) | 4 core read tools + 3 Phase 8 discovery (`lookup_callbuddy_user`, `list_scheduled_ai_calls`, `list_persistent_memories`) + 5 confirmation-gated actions (`rename_conversation`, `schedule_ai_call`, `cancel_scheduled_ai_call`, `delete_persistent_memory`, `clear_persistent_memories`) | Owner-scoped text `session`, explicit permissions, HMAC + MongoDB single-use confirmation for mutations, zero raw credentials/transcripts |
 | `voice_room` | **Disabled** (Phase 7 default deny) | None | Shared Voice Rooms & guests cannot access personal user tools |
 | `scheduled_ai_call` | **Disabled** | None | Preserves sender/recipient isolation (`recordSummary` / consent) |
 | `call_preview` | **Disabled** | None | Script preview only |
@@ -101,8 +102,44 @@ Every registered tool must be provided by trusted backend code and pass `validat
 
 ## 9. Extending With Future Tools & Known Limitations
 
-- **Registry Safety & ReDoS Protection:** Calling `toolRegistry.freeze()` locks registrations permanently (`TOOL_REGISTRY_FROZEN`), raw handlers remain inside module-private WeakMap storage (`resolveExecutableTool()`), and string `pattern` validators reject nested quantifiers, quantified alternations, adjacent unbounded repeats, lookarounds, numbered/named backreferences, >100 repeat bounds, missing/oversized `maxLength` (>512), and inputs >512 chars at registration/validation.
-- **Known Limitations:**
-  1. Single-process in-memory confirmation token store and audit ring buffer (`toolPolicy.js` / `toolAuditLogger.js`) — multi-node horizontal deployments will require Redis/shared confirmation & persistent bounded audit storage.
-  2. No high-risk state-mutating tools or interactive user confirmation UI endpoints are wired in Phase 7 (only the confirmation verification engine is implemented and tested).
-  3. Voice Room private-speaker tool support remains deferred behind a future safe participant/room permission design.
+- **Registry Safety & ReDoS Protection:** Calling `toolRegistry.freeze()` locks registrations permanently (`TOOL_REGISTRY_FROZEN`), raw handlers remain inside module-private WeakMap storage (`resolveExecutableTool()`, holding both `handler` and optional `preflight`), and string `pattern` validators reject nested quantifiers, quantified alternations, adjacent unbounded repeats, lookarounds, numbered/named backreferences, >100 repeat bounds, missing/oversized `maxLength` (>512), and inputs >512 chars at registration/validation.
+- **Known Limitations (Phase 7 -> Evolved in Phase 8):**
+  1. **Single-Process Fast-Path Mutex vs. Durable MongoDB Atomicity:** Phase 8 moves pending confirmation storage and action history from in-memory `Map` storage (`toolPolicy.js`) into durable MongoDB `AiAction` records with atomic `findOneAndUpdate` single-use claim transitions and a bounded `DEFAULT_INFLIGHT_STALE_MS = 60000` startup recovery threshold (safe against rolling restarts / live peers running <=10s max tool execution timeouts under normal latency (<60s)). However, multi-instance horizontal scaling is **not** fully supported until `withScheduleLocks` (`aiCallLocks.js`), `toolAuditLogger` (`200`-entry ring buffer), rate limiters, `PresenceRegistry`, and `chatIntelligenceAdapter` idempotency caches are distributed outside process memory.
+  2. **Interactive Confirmation UI & APIs Active for Chat Only:** Voice Rooms, Scheduled AI Calls, Call Preview, and Guest contexts remain locked (`allowToolExecution: false`).
+
+---
+
+## 10. Phase 8 Interactive Action Lifecycle & Confirmation Architecture
+
+### Confirmation & State Machine ([backend/models/AiAction.js](../backend/models/AiAction.js), [actionLifecycleService.js](../backend/services/tools/actionLifecycleService.js))
+- **Legal Action States:**
+  Canonical schema states: `requested` | `validated` | `awaiting_confirmation` | `confirmed` | `executing` | `succeeded` | `failed` | `timed_out` | `cancelled` | `expired` | `rejected`
+  In Phase 8 runtime flow, `createPendingActionProposal` inserts validated proposals directly in `awaiting_confirmation` (with `validatedAt` recorded), transitions atomically through `confirmed` → `executing` → `succeeded` | `failed` | `timed_out` (with startup `recoverStaleInFlightActions()` using `DEFAULT_INFLIGHT_STALE_MS = 60000` to reconcile aged orphaned rows without interrupting live executions), and treats non-executed terminal states (`cancelled`, `expired`, `rejected`) as immutable.
+- **Cryptographic & Ownership Binding:**
+  - Confirmations are issued solely by authenticated server paths inside `actionLifecycleService` using `confirmationService.signConfirmationPayload()` (HMAC-SHA256 signed with `TOOL_CONFIRMATION_SECRET` / HKDF-SHA256 subkey) bound to `(confirmationId, actorUserId, conversationId, channel: "chat", toolName, argsDigest, expiresAt)`, reserving the in-memory `tokens` cache strictly for short-lived 30s single-use post-confirm execution handoffs.
+  - `server.js` invokes `await AiAction.createIndexes()` and `await actionLifecycleService.recoverStaleInFlightActions()` (`DEFAULT_INFLIGHT_STALE_MS = 60000` bounded threshold) on MongoDB startup so unique/TTL indexes exist immediately and interrupted stale actions recover without falsely failing live in-flight work.
+  - `signatureHmac` (`select: false`) stays strictly server-side in MongoDB and is never returned to clients or LLMs.
+  - `executionPayload` is cleared to `null` (and `signatureHmac: ""`) immediately upon reaching any terminal state (`succeeded`, `failed`, `timed_out`, `cancelled`, `expired`, `rejected`).
+  - `auditRetentionUntil` schedules a 30-day TTL retention boundary on terminal action records so audit telemetry remains inspectable without unbounded growth.
+
+### Authenticated Action APIs ([backend/routes/actions.js](../backend/routes/actions.js))
+All endpoints require `authRequired`, enforce per-user rate limits, reject `$`/prototype-pollution keys, and scope every lookup strictly to `{ actionId, actorUserId: req.userId }`:
+- `GET /api/actions?conversationId=...&state=...&page=1&limit=20` — Lazy-expires overdue pending requests for the actor and returns paginated safe action projections (`signatureHmac` and `executionPayload` omitted).
+- `GET /api/actions/:actionId` — Retrieves single owned action status (returns `404` on unknown or cross-user IDs).
+- `POST /api/actions/:actionId/confirm` — Accepts `{ clientRequestId? }` / `X-Idempotency-Key`. Atomically claims `awaiting_confirmation -> confirmed` in MongoDB, verifies unexpired HMAC + payload digest + session ownership, runs execution through `toolOrchestrator.executeToolCall(...)` + `toolPolicy`, appends a truthful outcome message to the owned `Session`, and handles replay idempotently (`200 deduplicated: true` on already-`succeeded`).
+- `POST /api/actions/:actionId/cancel` — Accepts `{ reason? }` and atomically transitions `awaiting_confirmation -> cancelled` (`409 ACTION_NOT_CANCELLABLE` if already confirmed/executed).
+- No generic client `POST /api/actions` execution endpoint exists; clients cannot invoke arbitrary registered handlers directly.
+
+### Risk Classification & Initial Action Tools ([builtinTools.js](../backend/services/tools/builtinTools.js), [actionTools.js](../backend/services/tools/actionTools.js))
+- `server.js` enables `INTERACTIVE_CHAT_CHANNEL_POLICY` (`chat.maxRiskLevel: "high"`, non-chat channels unchanged at `"none"`/`enabled: false`), while `DEFAULT_CHANNEL_TOOL_POLICY.chat.maxRiskLevel` stays `"low"` for unconfigured `createToolPolicy()` callers.
+- **Discovery (`low`, immediate):** `lookup_callbuddy_user` (`users:search`), `list_scheduled_ai_calls` (`ai_calls:read`), `list_persistent_memories` (`memory:read`, consent-gated).
+- **Confirmation-Gated Actions (`requiresConfirmation: true`, `preflight`-validated before proposal):**
+  - `rename_conversation` (`medium`, `conversation:rename`) — Renames the active owned text `Session` (`isTitleCustom: true`).
+  - `schedule_ai_call` (`high`, `ai_calls:schedule`) — Schedules a future AI voice call via `createScheduledAiCall` (`idempotencyKey: actionId`), pre-checking `@tag`, timezone/DST, limits, and recipient consent; never initiates immediate calls.
+  - `cancel_scheduled_ai_call` (`high`, `ai_calls:cancel`) — Cancels an owned pending `ScheduledAiCall` via `cancelScheduledAiCall` and invokes live cancellation notifications.
+  - `delete_persistent_memory` (`high`, `memory:delete`) — Deletes one owner-scoped `UserMemory` item via `persistentMemoryStore.deleteMemoryById` (reusing tombstones & `memoryRevision`).
+  - `clear_persistent_memories` (`high`, `memory:clear`) — Clears all `UserMemory` rows for the authenticated owner via `persistentMemoryStore.clearAllMemories` (`purgeEpoch` + `memoryRevision`).
+- **Explicitly Deferred Actions:** `modify_scheduled_ai_call` (no update service in `aiCallScheduler.js`), `archive_conversation` (no archive field on `Session.js`), `delete_conversation` (hard delete lacks soft-delete recovery controls), and all `critical` tools (prohibited).
+
+### Frontend Integration ([actionsApi.js](../frontend/src/services/actionsApi.js), [ActionConfirmationCard.jsx](../frontend/src/components/ActionConfirmationCard.jsx), [App.jsx](../frontend/src/App.jsx))
+- `POST /api/chat` returns `pendingActions` and persists linked `actionIds` on `assistantMessage`; `App.jsx` hydrates `/api/actions?conversationId=...` on session load/refresh/reconnect, renders accessible `ActionConfirmationCard` controls inline and inside an **Actions Log** drawer, sends `detectLocalTimezone()` as server reference context, enforces synchronous double-click mutex guards (`submittingActionIdsRef`), and displays countdowns plus truthful executing/succeeded/cancelled/expired/failed/timed_out states without exposing secret confirmation tokens.

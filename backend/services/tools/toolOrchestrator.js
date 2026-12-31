@@ -140,6 +140,7 @@ function createToolOrchestrator({
   toolRegistry,
   toolPolicy,
   auditLogger = null,
+  actionLifecycleService = null,
 } = {}) {
   async function executeToolCall(rawRequest = {}, executionContext = {}) {
     const startMs = Date.now();
@@ -314,7 +315,106 @@ function createToolOrchestrator({
       });
     }
 
-    // 4. Permission policy & high-risk confirmation check AFTER schema & abort checks so argsDigest is canonical and aborted calls never consume single-use tokens
+    // 4. Interactive confirmation gate for confirmation-requiring actions when no verified token is supplied
+    const needsConfirmation = toolMeta.requiresConfirmation === true || toolMeta.riskLevel === "high";
+    if (
+      needsConfirmation &&
+      !executionContext.confirmation &&
+      actionLifecycleService &&
+      executionContext.createConfirmationProposal !== false
+    ) {
+      const prePolicyRes = toolPolicy
+        ? toolPolicy.evaluateToolAccess(toolMeta, executionContext, rawArgsObj, {
+            skipConfirmation: true,
+          })
+        : { allowed: false, code: "POLICY_UNCONFIGURED", reason: "Tool policy missing." };
+
+      if (!prePolicyRes.allowed) {
+        const auditStatus = prePolicyRes.code === "BUDGET_EXCEEDED" ? "budget_exceeded" : "denied";
+        recordAudit({
+          toolMeta,
+          status: auditStatus,
+          failureCategory: prePolicyRes.code,
+          argsKeys,
+        });
+        return buildSafeToolErrorResult({
+          toolCallId,
+          toolName: toolMeta.name,
+          category: toolMeta.category,
+          riskLevel: toolMeta.riskLevel,
+          status: auditStatus,
+          code: prePolicyRes.code,
+          message: prePolicyRes.reason || "Tool execution is not authorized.",
+          durationMs: Date.now() - startMs,
+        });
+      }
+
+      const proposalContext = Object.freeze({
+        requestId,
+        channel,
+        conversationId: String(executionContext.conversationId || ""),
+        actorUserId: String(executionContext.auth.actorUserId),
+        actorPermissions: Object.freeze([...resolveActorPermissionSet(executionContext.auth)]),
+        allowPersistentMemoryRead: Boolean(executionContext.auth.allowPersistentMemoryRead),
+        sessionDoc: executionContext.sessionDoc || null,
+        signal: executionContext.signal || null,
+      });
+
+      const proposal = await actionLifecycleService.createPendingActionProposal({
+        toolMeta,
+        preflight: executable.preflight || null,
+        rawArgs: rawArgsObj,
+        trustedContext: proposalContext,
+        requestId,
+        toolCallId,
+        remainingBudgetMs,
+        signal: executionContext.signal || null,
+      });
+
+      if (!proposal.ok) {
+        const failStatus = proposal.code === "TOOL_ABORTED" ? "aborted" : "denied";
+        recordAudit({
+          toolMeta,
+          status: failStatus,
+          failureCategory: proposal.code,
+          argsKeys,
+        });
+        return buildSafeToolErrorResult({
+          toolCallId,
+          toolName: toolMeta.name,
+          category: toolMeta.category,
+          riskLevel: toolMeta.riskLevel,
+          status: failStatus,
+          code: proposal.code,
+          message: proposal.error || "Action validation failed.",
+          durationMs: Date.now() - startMs,
+        });
+      }
+
+      if (executionContext.executedCallKeys instanceof Set) {
+        executionContext.executedCallKeys.add(dedupeKey);
+      }
+
+      return {
+        ok: false,
+        toolCallId,
+        toolName: toolMeta.name,
+        category: toolMeta.category,
+        riskLevel: toolMeta.riskLevel,
+        status: "confirmation_required",
+        durationMs: Math.max(0, Date.now() - startMs),
+        data: null,
+        serialized: "",
+        deduplicated: Boolean(proposal.deduplicated),
+        pendingAction: proposal.action,
+        error: {
+          code: "CONFIRMATION_REQUIRED",
+          message: "Interactive user confirmation is required before executing this action.",
+        },
+      };
+    }
+
+    // 5. Permission policy & high-risk confirmation check AFTER schema & abort checks so argsDigest is canonical and aborted calls never consume single-use tokens
     const policyRes = toolPolicy
       ? toolPolicy.evaluateToolAccess(toolMeta, executionContext, rawArgsObj, {
           consumeConfirmation: true,
@@ -385,6 +485,7 @@ function createToolOrchestrator({
       actorPermissions: Object.freeze([...resolveActorPermissionSet(executionContext.auth)]),
       allowPersistentMemoryRead: Boolean(executionContext.auth.allowPersistentMemoryRead),
       sessionDoc: executionContext.sessionDoc || null,
+      actionId: typeof executionContext.actionId === "string" ? executionContext.actionId : "",
       signal,
     });
 
@@ -455,6 +556,29 @@ function createToolOrchestrator({
         });
       }
 
+      if (err?.isSafePublicError === true) {
+        const safeCode =
+          typeof err.code === "string" && err.code.trim()
+            ? stripControlChars(err.code, { preserveNewlines: false }).trim().slice(0, 64)
+            : "ACTION_VALIDATION_FAILED";
+        recordAudit({
+          toolMeta,
+          status: "denied",
+          failureCategory: safeCode,
+          argsKeys,
+          durationMs,
+        });
+        return buildSafeToolErrorResult({
+          toolCallId,
+          toolName: toolMeta.name,
+          category: toolMeta.category,
+          riskLevel: toolMeta.riskLevel,
+          status: "denied",
+          code: safeCode,
+          message: err.message || "Action could not be completed.",
+          durationMs,
+        });
+      }
       logSafeError(`Tool execution error (${toolMeta.name})`, err, {
         component: "toolOrchestrator",
         operation: toolMeta.name,

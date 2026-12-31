@@ -391,6 +391,7 @@ module.exports = {
   isLegalScheduledTransition,
   canonicalizeIanaTimezone,
   isValidIanaTimezone,
+  getZonedWallClockParts,
   zonedLocalDateTimeToUtc,
   parseScheduledLocalDateTime,
   getLocalDayKeyAndMinute,

@@ -18,6 +18,7 @@ import {
   Radio,
   Send,
   Settings,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Pencil,
@@ -30,6 +31,18 @@ import { CALL_STATES, createCallStudioController } from "./services/callStudioCo
 import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
 import { ScheduledAiCallPanel } from "./components/ScheduledAiCallPanel.jsx";
 import { AiCallPreferencesPanel } from "./components/AiCallPreferencesPanel.jsx";
+import ActionConfirmationCard from "./components/ActionConfirmationCard.jsx";
+import { detectLocalTimezone } from "./services/aiCallsApi.js";
+import {
+  cancelActionRequest,
+  confirmActionRequest,
+  createClientActionRequestId,
+  fetchUserActionsRequest,
+  getActionStatusRequest,
+  getRenderableTranscriptActions,
+  mergeActionsById,
+  shouldMergeSessionAction,
+} from "./services/actionsApi.js";
 
 function formatTime(dateString) {
   if (!dateString) return "NOW";
@@ -92,7 +105,15 @@ function App({ token, currentUser, initialSession, onLogout }) {
       "voice-archive"
   );
   const [isMemoryOpen, setIsMemoryOpen] = useState(false);
+  const [isActionsOpen, setIsActionsOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+
+  const [sessionActions, setSessionActions] = useState([]);
+  const [allActionsHistory, setAllActionsHistory] = useState([]);
+  const [submittingActions, setSubmittingActions] = useState({});
+  const [actionErrors, setActionErrors] = useState({});
+  const submittingActionIdsRef = useRef(new Set());
+  const sessionIdRef = useRef(initialSession?.id || null);
 
   const [isCreatingSession, setIsCreatingSession] = useState(false);
   const [editingSessionId, setEditingSessionId] = useState(null);
@@ -150,6 +171,8 @@ function App({ token, currentUser, initialSession, onLogout }) {
 
   const isCreatingSessionRef = useRef(false);
   const isThinkingRef = useRef(false);
+  const actionsFetchSeqRef = useRef(0);
+  const sessionActionsRef = useRef([]);
   const currentUserNameRef = useRef(currentUser?.name);
   const prevSocketConnectedRef = useRef(false);
   const hasConnectedOnceRef = useRef(false);
@@ -167,6 +190,14 @@ function App({ token, currentUser, initialSession, onLogout }) {
     tokenRef.current = token;
     currentUserRef.current = currentUser;
   }, [token, currentUser]);
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  useEffect(() => {
+    sessionActionsRef.current = sessionActions;
+  }, [sessionActions]);
 
   useEffect(() => {
     if (!token || !currentUser?.id) return undefined;
@@ -221,6 +252,7 @@ function App({ token, currentUser, initialSession, onLogout }) {
     { icon: Bot, label: "Chat", key: "chat" },
     { icon: PhoneCall, label: "Call Studio", key: "calls" },
     { icon: Cpu, label: "Memory", key: "memory" },
+    { icon: ShieldCheck, label: "Actions", key: "actions" },
     { icon: Archive, label: "Archive", key: "archive" },
     { icon: Radio, label: "Voice Archive", key: "voice-archive" },
     { icon: Settings, label: "Settings", key: "settings" },
@@ -231,7 +263,49 @@ function App({ token, currentUser, initialSession, onLogout }) {
       behavior: "smooth",
       block: "end",
     });
-  }, [messages, isThinking]);
+  }, [messages, sessionActions, isThinking]);
+
+  const loadConversationActions = useCallback(
+    async (targetSessionId) => {
+      if (!targetSessionId || !token) return;
+      const reqSeq = ++actionsFetchSeqRef.current;
+      try {
+        const data = await fetchUserActionsRequest({
+          token,
+          conversationId: targetSessionId,
+          limit: 30,
+        });
+        if (sessionIdRef.current === targetSessionId && actionsFetchSeqRef.current === reqSeq) {
+          const items = Array.isArray(data?.items)
+            ? data.items.filter((item) => shouldMergeSessionAction(item, targetSessionId))
+            : [];
+          setSessionActions((curr) =>
+            mergeActionsById(
+              curr.filter((item) => shouldMergeSessionAction(item, targetSessionId)),
+              items
+            )
+          );
+        }
+      } catch (error) {
+        console.error("Could not load conversation actions:", error);
+      }
+    },
+    [token]
+  );
+
+  const loadAllActionsHistory = useCallback(async () => {
+    if (!token) return;
+    try {
+      const data = await fetchUserActionsRequest({
+        token,
+        limit: 30,
+      });
+      const items = Array.isArray(data?.items) ? data.items : [];
+      setAllActionsHistory((curr) => mergeActionsById(curr, items, { order: "desc" }));
+    } catch (error) {
+      console.error("Could not load action history:", error);
+    }
+  }, [token]);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -266,8 +340,11 @@ function App({ token, currentUser, initialSession, onLogout }) {
       setReconnectSeq((n) => n + 1);
       void loadSessions();
       void loadVoiceRooms();
+      if (sessionIdRef.current) {
+        void loadConversationActions(sessionIdRef.current);
+      }
     }
-  }, [callStateData.socketConnected, loadSessions, loadVoiceRooms]);
+  }, [callStateData.socketConnected, loadSessions, loadVoiceRooms, loadConversationActions]);
 
   const openVoiceArchiveRoom = async (roomId) => {
     setIsLoadingVoiceTranscript(true);
@@ -307,14 +384,18 @@ function App({ token, currentUser, initialSession, onLogout }) {
       const newSession = response.data.session;
 
       setSessionId(newSession.id);
+      sessionIdRef.current = newSession.id;
       setCurrentSession(newSession);
       setMemorySnapshot([]);
+      setSessionActions([]);
+      setActionErrors({});
       setMessages([createGreetingMessage(currentUserNameRef.current)]);
       setInput("");
 
       setIsArchiveOpen(false);
       setIsVoiceArchiveOpen(false);
       setIsMemoryOpen(false);
+      setIsActionsOpen(false);
 
       await loadSessions();
     } catch (error) {
@@ -347,28 +428,34 @@ function App({ token, currentUser, initialSession, onLogout }) {
                 id: `${selectedSessionId}_${index}`,
                 createdAt: message.createdAt,
                 memory: message.role === "assistant",
+                actionIds: Array.isArray(message.actionIds) ? message.actionIds : [],
               }
             )
         );
 
         setSessionId(loadedSession.id);
+        sessionIdRef.current = loadedSession.id;
         setCurrentSession(loadedSession);
         setMemorySnapshot(loadedSession.memorySnapshot || []);
+        setSessionActions([]);
+        setActionErrors({});
         setMessages(
           loadedMessages.length
             ? loadedMessages
             : [createGreetingMessage(currentUserNameRef.current)]
         );
+        void loadConversationActions(loadedSession.id);
 
         if (closeDrawer) {
           setIsArchiveOpen(false);
           setIsMemoryOpen(false);
+          setIsActionsOpen(false);
         }
       } catch (error) {
         console.error("Could not open session:", error);
       }
     },
-    [authHeaders]
+    [authHeaders, loadConversationActions]
   );
 
   useEffect(() => {
@@ -472,6 +559,7 @@ function App({ token, currentUser, initialSession, onLogout }) {
       }
     );
 
+    const targetSessionId = sessionId;
     setMessages((current) => [...current, userMessage]);
     setInput("");
     setIsThinking(true);
@@ -480,11 +568,23 @@ function App({ token, currentUser, initialSession, onLogout }) {
       const response = await axios.post(
         `${API_URL}/api/chat`,
         {
-          sessionId,
+          sessionId: targetSessionId,
           message: cleanMessage,
+          timezone: detectLocalTimezone(),
         },
         authHeaders
       );
+
+      if (sessionIdRef.current !== targetSessionId) {
+        return;
+      }
+
+      const responseActions = Array.isArray(response.data.pendingActions)
+        ? response.data.pendingActions
+        : [];
+      const linkedActionIds = Array.isArray(response.data.assistantMessage?.actionIds)
+        ? response.data.assistantMessage.actionIds
+        : responseActions.map((a) => a.actionId);
 
       const aiReply = makeUiMessage(
         "assistant",
@@ -494,12 +594,21 @@ function App({ token, currentUser, initialSession, onLogout }) {
           createdAt: response.data.assistantMessage?.createdAt,
           memory: true,
           active: true,
+          actionIds: linkedActionIds,
         }
       );
 
       setMessages((current) => [...current, aiReply]);
       setCurrentSession(response.data.session);
       setMemorySnapshot(response.data.session?.memorySnapshot || []);
+      if (responseActions.length > 0) {
+        setSessionActions((current) =>
+          mergeActionsById(
+            current,
+            responseActions.filter((a) => shouldMergeSessionAction(a, targetSessionId))
+          )
+        );
+      }
 
       await loadSessions();
     } catch (error) {
@@ -726,12 +835,199 @@ window.location.assign(roomLink);
     }
   };
 
+  const handleConfirmAction = useCallback(
+    async (actionId) => {
+      if (!actionId || !token || submittingActionIdsRef.current.has(actionId)) return;
+      actionsFetchSeqRef.current += 1;
+      submittingActionIdsRef.current.add(actionId);
+      setSubmittingActions((curr) => ({ ...curr, [actionId]: "confirm" }));
+      setActionErrors((curr) => {
+        const next = { ...curr };
+        delete next[actionId];
+        return next;
+      });
+      const prevAction = sessionActionsRef.current.find((item) => item.actionId === actionId);
+      const previousSessionState =
+        prevAction?.state === "awaiting_confirmation" ? prevAction.state : null;
+      setSessionActions((curr) =>
+        curr.map((item) =>
+          item.actionId === actionId && item.state === "awaiting_confirmation"
+            ? { ...item, state: "executing" }
+            : item
+        )
+      );
+
+      try {
+        const data = await confirmActionRequest({
+          token,
+          actionId,
+          clientRequestId: createClientActionRequestId("confirm"),
+        });
+
+        if (data?.action) {
+          if (shouldMergeSessionAction(data.action, sessionIdRef.current)) {
+            setSessionActions((curr) => mergeActionsById(curr, [data.action]));
+          }
+          setAllActionsHistory((curr) => mergeActionsById(curr, [data.action], { order: "desc" }));
+        }
+        if (data?.session) {
+          setCurrentSession((curr) => (curr?.id === data.session.id ? { ...curr, ...data.session } : curr));
+          void loadSessions();
+        }
+        if (data?.outcomeMessage && shouldMergeSessionAction(data?.action, sessionIdRef.current)) {
+          setMessages((curr) => {
+            const msgId = `action_out_${actionId}`;
+            if (curr.some((m) => m.id === msgId)) return curr;
+            return [
+              ...curr,
+              makeUiMessage("assistant", data.outcomeMessage.content, currentUserNameRef.current, {
+                id: msgId,
+                createdAt: data.outcomeMessage.createdAt,
+                memory: true,
+                active: true,
+              }),
+            ];
+          });
+        }
+      } catch (error) {
+        if (error.status === 401) {
+          window.alert("Your login session expired. Please log in again.");
+          onLogout();
+          return;
+        }
+        if (error.action) {
+          if (shouldMergeSessionAction(error.action, sessionIdRef.current)) {
+            setSessionActions((curr) => mergeActionsById(curr, [error.action]));
+          }
+          setAllActionsHistory((curr) => mergeActionsById(curr, [error.action], { order: "desc" }));
+        } else {
+          // Resynchronize authoritative server state so transient network/429 failures never lock the card
+          let reconciled = null;
+          try {
+            const statusData = await getActionStatusRequest({ token, actionId });
+            reconciled = statusData?.action || null;
+          } catch {
+            reconciled = null;
+          }
+          if (reconciled) {
+            if (shouldMergeSessionAction(reconciled, sessionIdRef.current)) {
+              setSessionActions((curr) => mergeActionsById(curr, [reconciled]));
+            }
+            setAllActionsHistory((curr) => mergeActionsById(curr, [reconciled], { order: "desc" }));
+          } else if (previousSessionState) {
+            setSessionActions((curr) =>
+              curr.map((item) =>
+                item.actionId === actionId && item.state === "executing"
+                  ? { ...item, state: previousSessionState }
+                  : item
+              )
+            );
+          }
+        }
+        if (error.outcomeMessage && shouldMergeSessionAction(error.action, sessionIdRef.current)) {
+          setMessages((curr) => {
+            const msgId = `action_out_${actionId}`;
+            if (curr.some((m) => m.id === msgId)) return curr;
+            return [
+              ...curr,
+              makeUiMessage("assistant", error.outcomeMessage.content, currentUserNameRef.current, {
+                id: msgId,
+                createdAt: error.outcomeMessage.createdAt,
+                memory: false,
+                active: true,
+              }),
+            ];
+          });
+        }
+        setActionErrors((curr) => ({
+          ...curr,
+          [actionId]: error.message || "Could not complete this action.",
+        }));
+      } finally {
+        submittingActionIdsRef.current.delete(actionId);
+        setSubmittingActions((curr) => {
+          const next = { ...curr };
+          delete next[actionId];
+          return next;
+        });
+      }
+    },
+    [token, loadSessions, onLogout]
+  );
+
+  const handleCancelAction = useCallback(
+    async (actionId) => {
+      if (!actionId || !token || submittingActionIdsRef.current.has(actionId)) return;
+      actionsFetchSeqRef.current += 1;
+      submittingActionIdsRef.current.add(actionId);
+      setSubmittingActions((curr) => ({ ...curr, [actionId]: "cancel" }));
+      setActionErrors((curr) => {
+        const next = { ...curr };
+        delete next[actionId];
+        return next;
+      });
+
+      try {
+        const data = await cancelActionRequest({ token, actionId });
+        if (data?.action) {
+          if (shouldMergeSessionAction(data.action, sessionIdRef.current)) {
+            setSessionActions((curr) => mergeActionsById(curr, [data.action]));
+          }
+          setAllActionsHistory((curr) => mergeActionsById(curr, [data.action], { order: "desc" }));
+        }
+      } catch (error) {
+        if (error.status === 401) {
+          window.alert("Your login session expired. Please log in again.");
+          onLogout();
+          return;
+        }
+        if (error.action) {
+          if (shouldMergeSessionAction(error.action, sessionIdRef.current)) {
+            setSessionActions((curr) => mergeActionsById(curr, [error.action]));
+          }
+          setAllActionsHistory((curr) => mergeActionsById(curr, [error.action], { order: "desc" }));
+        }
+        setActionErrors((curr) => ({
+          ...curr,
+          [actionId]: error.message || "Could not cancel action.",
+        }));
+      } finally {
+        submittingActionIdsRef.current.delete(actionId);
+        setSubmittingActions((curr) => {
+          const next = { ...curr };
+          delete next[actionId];
+          return next;
+        });
+      }
+    },
+    [token, onLogout]
+  );
+
+  const actionByIdMap = useMemo(() => {
+    const map = new Map();
+    for (const act of sessionActions) {
+      if (act?.actionId) map.set(act.actionId, act);
+    }
+    return map;
+  }, [sessionActions]);
+
+  const transcriptActionsPlan = useMemo(
+    () => getRenderableTranscriptActions(messages, actionByIdMap),
+    [messages, actionByIdMap]
+  );
+
+  const orphanSessionActions = useMemo(
+    () => sessionActions.filter((act) => !transcriptActionsPlan.seenActionIds.has(act.actionId)),
+    [sessionActions, transcriptActionsPlan]
+  );
+
   const handleRailClick = (itemKey) => {
     if (itemKey === "chat") {
       setActiveView("chat");
       setIsArchiveOpen(false);
       setIsVoiceArchiveOpen(false);
       setIsMemoryOpen(false);
+      setIsActionsOpen(false);
       setIsSettingsOpen(false);
       return;
     }
@@ -741,6 +1037,7 @@ window.location.assign(roomLink);
       setIsArchiveOpen(false);
       setIsVoiceArchiveOpen(false);
       setIsMemoryOpen(false);
+      setIsActionsOpen(false);
       setIsSettingsOpen(false);
       return;
     }
@@ -750,6 +1047,7 @@ window.location.assign(roomLink);
       setIsArchiveOpen((current) => !current);
       setIsVoiceArchiveOpen(false);
       setIsMemoryOpen(false);
+      setIsActionsOpen(false);
       setIsSettingsOpen(false);
       loadSessions();
       return;
@@ -760,6 +1058,7 @@ window.location.assign(roomLink);
       setIsVoiceArchiveOpen((current) => !current);
       setIsArchiveOpen(false);
       setIsMemoryOpen(false);
+      setIsActionsOpen(false);
       setIsSettingsOpen(false);
       loadVoiceRooms();
       return;
@@ -770,7 +1069,19 @@ window.location.assign(roomLink);
       setIsMemoryOpen((current) => !current);
       setIsArchiveOpen(false);
       setIsVoiceArchiveOpen(false);
+      setIsActionsOpen(false);
       setIsSettingsOpen(false);
+      return;
+    }
+
+    if (itemKey === "actions") {
+      setActiveView("chat");
+      setIsActionsOpen((current) => !current);
+      setIsArchiveOpen(false);
+      setIsVoiceArchiveOpen(false);
+      setIsMemoryOpen(false);
+      setIsSettingsOpen(false);
+      void loadAllActionsHistory();
       return;
     }
 
@@ -779,6 +1090,7 @@ window.location.assign(roomLink);
       setIsArchiveOpen(false);
       setIsVoiceArchiveOpen(false);
       setIsMemoryOpen(false);
+      setIsActionsOpen(false);
     }
   };
 
@@ -875,6 +1187,7 @@ window.location.assign(roomLink);
                 (key === "archive" && isArchiveOpen) ||
                 (key === "voice-archive" && isVoiceArchiveOpen) ||
                 (key === "memory" && isMemoryOpen) ||
+                (key === "actions" && isActionsOpen) ||
                 (key === "settings" && isSettingsOpen)
                   ? "active"
                   : ""
@@ -947,8 +1260,33 @@ window.location.assign(roomLink);
                         PIN TO MEMORY
                       </button>
                     </div>
+
+                    {(transcriptActionsPlan.perMessageActions.get(message.id) || []).map((act) => (
+                      <ActionConfirmationCard
+                        key={act.actionId}
+                        action={act}
+                        isSubmitting={Boolean(submittingActions[act.actionId])}
+                        submittingMode={typeof submittingActions[act.actionId] === "string" ? submittingActions[act.actionId] : ""}
+                        actionError={actionErrors[act.actionId] || ""}
+                        onConfirm={handleConfirmAction}
+                        onCancel={handleCancelAction}
+                      />
+                    ))}
                   </div>
                 </article>
+              ))}
+
+              {orphanSessionActions.map((act) => (
+                <div className="orphan-action-wrap" key={act.actionId}>
+                  <ActionConfirmationCard
+                    action={act}
+                    isSubmitting={Boolean(submittingActions[act.actionId])}
+                    submittingMode={typeof submittingActions[act.actionId] === "string" ? submittingActions[act.actionId] : ""}
+                    actionError={actionErrors[act.actionId] || ""}
+                    onConfirm={handleConfirmAction}
+                    onCancel={handleCancelAction}
+                  />
+                </div>
               ))}
 
               {isThinking && (
@@ -1560,6 +1898,58 @@ window.location.assign(roomLink);
     </aside>
   </div>
 )}
+
+      {isActionsOpen && (
+        <div className="memory-overlay" onClick={() => setIsActionsOpen(false)}>
+          <aside
+            className="memory-drawer actions-history-drawer"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="memory-header">
+              <div>
+                <span>ACTION LOG</span>
+                <strong>CONFIRMED &amp; PENDING ACTIONS</strong>
+              </div>
+
+              <button
+                type="button"
+                aria-label="Close action log"
+                onClick={() => setIsActionsOpen(false)}
+              >
+                <X size={17} />
+              </button>
+            </div>
+
+            <div className="actions-drawer-list">
+              {allActionsHistory.length === 0 ? (
+                <div className="memory-empty">
+                  <ShieldCheck size={24} />
+                  <p>NO ACTION REQUESTS YET</p>
+                  <span>
+                    Ask CallBuddy AI to schedule or cancel an AI call, rename a chat, or manage saved memories.
+                  </span>
+                </div>
+              ) : (
+                allActionsHistory.map((act) => (
+                  <ActionConfirmationCard
+                    key={act.actionId}
+                    action={act}
+                    isSubmitting={Boolean(submittingActions[act.actionId])}
+                    submittingMode={typeof submittingActions[act.actionId] === "string" ? submittingActions[act.actionId] : ""}
+                    actionError={actionErrors[act.actionId] || ""}
+                    onConfirm={handleConfirmAction}
+                    onCancel={handleCancelAction}
+                  />
+                ))
+              )}
+            </div>
+
+            <p className="memory-drawer-footer">
+              ALL STATE-CHANGING ACTIONS REQUIRE YOUR EXPLICIT CONFIRMATION
+            </p>
+          </aside>
+        </div>
+      )}
 
       {isSettingsOpen && (
         <div className="settings-overlay" onClick={() => setIsSettingsOpen(false)}>

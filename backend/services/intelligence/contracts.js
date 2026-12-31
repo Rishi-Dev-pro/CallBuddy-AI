@@ -174,8 +174,12 @@ function buildErrorResponse({
   finishReason = "error",
   error,
   modelMeta = null,
+  createdActionIds = [],
   concurrencyMeta = {},
 } = {}) {
+  const safeCreatedActionIds = Array.isArray(createdActionIds)
+    ? createdActionIds.filter((id) => typeof id === "string" && id).slice(0, 16)
+    : [];
   return {
     ok: false,
     requestId: String(requestId || ""),
@@ -188,6 +192,7 @@ function buildErrorResponse({
       latencyMs: 0,
     },
     toolResults: [],
+    createdActionIds: safeCreatedActionIds,
     memoryMeta: {
       readCount: 0,
       sessionReadCount: 0,
@@ -205,6 +210,8 @@ function buildSuccessResponse({
   finishReason = "stop",
   modelMeta = null,
   toolResults = [],
+  pendingActions = [],
+  createdActionIds = [],
   memoryMeta = { readCount: 0 },
   concurrencyMeta = {},
 } = {}) {
@@ -219,6 +226,14 @@ function buildSuccessResponse({
       }))
     : [];
 
+  const safePendingActions = Array.isArray(pendingActions)
+    ? pendingActions.slice(0, 8).filter((item) => item && typeof item.actionId === "string")
+    : [];
+
+  const safeCreatedActionIds = Array.isArray(createdActionIds)
+    ? createdActionIds.filter((id) => typeof id === "string" && id).slice(0, 16)
+    : [];
+
   return {
     ok: true,
     requestId: String(requestId || ""),
@@ -231,6 +246,8 @@ function buildSuccessResponse({
       latencyMs: 0,
     },
     toolResults: safeToolResults,
+    pendingActions: safePendingActions,
+    createdActionIds: safeCreatedActionIds,
     memoryMeta: {
       readCount: Number(memoryMeta?.readCount || 0),
       sessionReadCount: Number(memoryMeta?.sessionReadCount || 0),

@@ -20,6 +20,7 @@ const TOOL_CATEGORIES = Object.freeze([
   "memory",
   "system",
   "utility",
+  "ai_calls",
 ]);
 const TOOL_CATEGORY_SET = new Set(TOOL_CATEGORIES);
 
@@ -42,6 +43,7 @@ const ALLOWED_DEFINITION_KEYS = new Set([
   "maxOutputBytes",
   "enabled",
   "handler",
+  "preflight",
 ]);
 
 const ALLOWED_SCHEMA_KEYS = new Set([
@@ -667,6 +669,9 @@ function validateToolDefinition(rawDef) {
   if (typeof rawDef.handler !== "function") {
     throw createToolValidationError("INVALID_TOOL_DEFINITION", "Tool handler must be a function.");
   }
+  if (rawDef.preflight !== undefined && typeof rawDef.preflight !== "function") {
+    throw createToolValidationError("INVALID_TOOL_DEFINITION", "Tool preflight must be a function when provided.");
+  }
 
   const inputSchema = validateAndCloneSchemaNode(rawDef.inputSchema, 0, { isRoot: true });
   const outputSchema = validateAndCloneSchemaNode(rawDef.outputSchema, 0, { isRoot: true });
@@ -690,6 +695,7 @@ function validateToolDefinition(rawDef) {
   return {
     metadata,
     handler: rawDef.handler,
+    preflight: rawDef.preflight || null,
   };
 }
 

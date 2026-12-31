@@ -161,6 +161,15 @@ function assemblePromptMessages({
     callerInstructionsSection = built.callerInstructionsSection;
   }
 
+  if (channel === "chat" && toolsEnabled && channelMetadata?.currentUtcIso) {
+    const safeUtc = escapeXmlText(stripControlChars(String(channelMetadata.currentUtcIso), { preserveNewlines: false }).slice(0, 40));
+    const safeTz = escapeXmlText(stripControlChars(String(channelMetadata.userTimezone || "UTC"), { preserveNewlines: false }).slice(0, 64));
+    const safeLocal = escapeXmlText(stripControlChars(String(channelMetadata.currentLocalDateTime || ""), { preserveNewlines: false }).slice(0, 32));
+    callerInstructionsSection = `Trusted server time reference for scheduling actions:
+- Current UTC time: ${safeUtc}${safeLocal ? `\n- User reference timezone (${safeTz}): ${safeLocal}` : ""}
+- Use this server clock when converting relative dates like "today" or "tomorrow" into YYYY-MM-DD and 24-hour HH:mm.`;
+  }
+
   const systemContent = buildSystemPrompt({
     channel,
     preferences,

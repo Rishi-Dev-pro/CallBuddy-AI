@@ -31,7 +31,7 @@ function createToolRegistry() {
       );
     }
 
-    const { metadata, handler } = validateToolDefinition(rawDefinition);
+    const { metadata, handler, preflight } = validateToolDefinition(rawDefinition);
     if (recordsByName.has(metadata.name)) {
       throw createToolValidationError(
         "DUPLICATE_TOOL",
@@ -44,6 +44,7 @@ function createToolRegistry() {
       Object.freeze({
         metadata,
         handler,
+        preflight: preflight || null,
       })
     );
 

@@ -8,12 +8,14 @@ const {
   truncateUtf16Safe,
 } = require("../intelligence/safetyGuard");
 const { MEMORY_CATEGORIES, containsSensitiveOrRestrictedMemory } = require("../memory/memoryPolicy");
+const { registerActionTools } = require("./actionTools");
 
 const MAX_MEMORY_HIGHLIGHTS = 5;
 const MAX_HIGHLIGHT_CHARS = 140;
 
 /**
- * Registers the initial curated set of read-only, server-context-scoped Phase 7 built-in tools.
+ * Registers the initial curated set of read-only Phase 7 built-in tools and, when
+ * interactive confirmation is enabled, delegates Phase 8 action tools to actionTools.js.
  */
 function registerBuiltinTools({
   toolRegistry,
@@ -21,7 +23,11 @@ function registerBuiltinTools({
   UserModel = null,
   SessionModel = null,
   persistentMemoryStore = null,
+  ScheduledAiCallModel = null,
+  AiCallPreferencesModel = null,
+  onScheduleCancelled = null,
   defaultModelResolver = getLlmModel,
+  enableActionTools = false,
 } = {}) {
   if (!toolRegistry || typeof toolRegistry.registerTool !== "function") {
     throw new Error("A valid toolRegistry instance is required.");
@@ -397,6 +403,18 @@ function registerBuiltinTools({
       };
     },
   });
+
+  if (enableActionTools) {
+    registerActionTools({
+      toolRegistry,
+      UserModel,
+      SessionModel,
+      persistentMemoryStore,
+      ScheduledAiCallModel,
+      AiCallPreferencesModel,
+      onScheduleCancelled,
+    });
+  }
 
   return toolRegistry.listToolsMetadata();
 }

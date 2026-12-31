@@ -5,13 +5,29 @@ const { hasUnsafeKeysRecursive, isPlainObjectStrict } = require("../intelligence
 const CHAT_DEFAULT_TOOL_PERMISSIONS = Object.freeze([
   "profile:read",
   "conversation:read",
+  "conversation:rename",
   "memory:read_summary",
+  "memory:read",
+  "memory:delete",
+  "memory:clear",
   "system:capabilities.read",
+  "users:search",
+  "ai_calls:read",
+  "ai_calls:schedule",
+  "ai_calls:cancel",
 ]);
 
 const DEFAULT_CHANNEL_TOOL_POLICY = Object.freeze({
-  // High-risk execution stays disabled in default configuration until Phase 8 interactive confirmation is built.
+  // Safe fail-closed default for bare createToolPolicy() callers without explicit interactive confirmation policy.
   chat: Object.freeze({ enabled: true, maxRiskLevel: "low" }),
+  voice_room: Object.freeze({ enabled: false, maxRiskLevel: "none" }),
+  scheduled_ai_call: Object.freeze({ enabled: false, maxRiskLevel: "none" }),
+  call_preview: Object.freeze({ enabled: false, maxRiskLevel: "none" }),
+});
+
+// Phase 8 interactive chat policy: medium/high tools are eligible ONLY when confirmation UX & single-use HMAC policy are wired.
+const INTERACTIVE_CHAT_CHANNEL_POLICY = Object.freeze({
+  chat: Object.freeze({ enabled: true, maxRiskLevel: "high" }),
   voice_room: Object.freeze({ enabled: false, maxRiskLevel: "none" }),
   scheduled_ai_call: Object.freeze({ enabled: false, maxRiskLevel: "none" }),
   call_preview: Object.freeze({ enabled: false, maxRiskLevel: "none" }),
@@ -146,6 +162,46 @@ function createConfirmationService({
     return crypto.createHmac("sha256", signingSecret).update(payloadStr, "utf8").digest("hex");
   }
 
+  /**
+   * Generates and HMAC-signs confirmation metadata without inserting into the in-memory token map.
+   * Used for durable MongoDB-backed action proposals so proposals do not churn the 500-slot cache.
+   */
+  function signConfirmationPayload({
+    actorUserId,
+    conversationId,
+    channel,
+    toolName,
+    args = {},
+    ttlMs = defaultTtlMs,
+  } = {}) {
+    const cleanActor = validateObjectId(actorUserId);
+    if (!cleanActor || !conversationId || !channel || !toolName) {
+      throw new Error("Valid actorUserId, conversationId, channel, and toolName are required.");
+    }
+    const cleanTtl = Math.max(1000, Math.min(30 * 60 * 1000, Number(ttlMs) || defaultTtlMs));
+    const now = nowFn();
+    const confirmationId = `conf_${crypto.randomBytes(12).toString("hex")}`;
+    const argsDigest = computeActionArgsDigest(args);
+    const expiresAt = now + cleanTtl;
+    const canonical = JSON.stringify([
+      confirmationId,
+      cleanActor,
+      String(conversationId),
+      String(channel),
+      String(toolName),
+      argsDigest,
+      expiresAt,
+    ]);
+    const signature = signPayload(canonical);
+
+    return {
+      confirmationId,
+      signature,
+      expiresAt,
+      argsDigest,
+    };
+  }
+
   function issueConfirmation({
     actorUserId,
     conversationId,
@@ -271,9 +327,54 @@ function createConfirmationService({
     return { ok: true, code: "CONFIRMED", reason: null };
   }
 
+  /**
+   * Verifies a persisted HMAC signature against expected canonical action fields without consulting memory cache.
+   */
+  function verifyStoredConfirmation({
+    confirmationId,
+    actorUserId,
+    conversationId,
+    channel,
+    toolName,
+    argsDigest,
+    expiresAt,
+    signatureHmac,
+  } = {}) {
+    const cleanActor = validateObjectId(actorUserId);
+    const cleanConfId = typeof confirmationId === "string" ? confirmationId.trim() : "";
+    const providedSig = typeof signatureHmac === "string" ? signatureHmac.trim() : "";
+    const expMs = expiresAt instanceof Date ? expiresAt.getTime() : Number(expiresAt);
+
+    if (!cleanActor || !cleanConfId || !providedSig || !argsDigest || !Number.isFinite(expMs)) {
+      return { ok: false, code: "CONFIRMATION_INVALID", reason: "Malformed stored confirmation metadata." };
+    }
+    if (expMs <= nowFn()) {
+      return { ok: false, code: "CONFIRMATION_EXPIRED", reason: "Confirmation has expired." };
+    }
+
+    const expectedCanonical = JSON.stringify([
+      cleanConfId,
+      cleanActor,
+      String(conversationId || ""),
+      String(channel || ""),
+      String(toolName || ""),
+      String(argsDigest || ""),
+      expMs,
+    ]);
+    const expectedSig = signPayload(expectedCanonical);
+    const sigBufA = Buffer.from(providedSig, "utf8");
+    const sigBufB = Buffer.from(expectedSig, "utf8");
+    if (sigBufA.length !== sigBufB.length || !crypto.timingSafeEqual(sigBufA, sigBufB)) {
+      return { ok: false, code: "CONFIRMATION_INVALID", reason: "Stored confirmation signature verification failed." };
+    }
+    return { ok: true, code: "CONFIRMED", reason: null };
+  }
+
   return {
+    signConfirmationPayload,
     issueConfirmation,
     verifyAndConsumeConfirmation,
+    verifyStoredConfirmation,
     pruneExpired,
   };
 }
@@ -443,7 +544,12 @@ function createToolPolicy({
   /**
    * Authorizes execution of a specific tool request with validated arguments and single-use confirmation check.
    */
-  function evaluateToolAccess(toolMeta, context = {}, validatedArgs = {}, { consumeConfirmation = true } = {}) {
+  function evaluateToolAccess(
+    toolMeta,
+    context = {},
+    validatedArgs = {},
+    { consumeConfirmation = true, skipConfirmation = false } = {}
+  ) {
     const baseCheck = checkGlobalAndChannel(toolMeta, context);
     if (!baseCheck.allowed) return baseCheck;
 
@@ -466,7 +572,7 @@ function createToolPolicy({
     }
 
     const needsConfirmation = toolMeta.requiresConfirmation === true || toolMeta.riskLevel === "high";
-    if (needsConfirmation) {
+    if (needsConfirmation && !skipConfirmation) {
       if (!confirmationService) {
         return {
           allowed: false,
@@ -506,6 +612,7 @@ function createToolPolicy({
 module.exports = {
   CHAT_DEFAULT_TOOL_PERMISSIONS,
   DEFAULT_CHANNEL_TOOL_POLICY,
+  INTERACTIVE_CHAT_CHANNEL_POLICY,
   RISK_RANK,
   computeActionArgsDigest,
   resolveToolConfirmationSecret,

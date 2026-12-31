@@ -18,6 +18,11 @@ const messageSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+
+    actionIds: {
+      type: [String],
+      default: [],
+    },
   },
   { _id: false }
 );

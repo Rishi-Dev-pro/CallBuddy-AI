@@ -1,5 +1,6 @@
 const crypto = require("node:crypto");
 const { validateObjectId, withScheduleLocks } = require("../aiCallLocks");
+const { canonicalizeIanaTimezone, getZonedWallClockParts } = require("../aiCallValidation");
 const { DEFAULT_CHANNEL_CONFIG } = require("../intelligence/contracts");
 const { redactSecrets } = require("../intelligence/safetyGuard");
 const { CHAT_DEFAULT_TOOL_PERMISSIONS } = require("../tools/toolPolicy");
@@ -59,6 +60,8 @@ function createChatIntelligenceAdapter({
   intelligenceEngine,
   SessionModel,
   UserModel,
+  AiCallPreferencesModel = null,
+  actionLifecycleService = null,
   resolveSessionSummary,
   memoryExtractor = null,
   createSessionTitleFn = defaultCreateSessionTitle,
@@ -118,6 +121,7 @@ function createChatIntelligenceAdapter({
     cleanUserId,
     cleanSessionId,
     cleanMessage,
+    clientTimezone = null,
     messageDigest,
     cleanIdemKey,
     cacheKey,
@@ -161,6 +165,20 @@ function createChatIntelligenceAdapter({
         content: item.content,
       }));
 
+      const cleanClientTimezone = canonicalizeIanaTimezone(clientTimezone);
+      let userTimezone = cleanClientTimezone || "UTC";
+      if (!cleanClientTimezone && AiCallPreferencesModel && typeof AiCallPreferencesModel.findOne === "function") {
+        try {
+          const prefs = await AiCallPreferencesModel.findOne({ userId: cleanUserId }).select("timezone").lean();
+          userTimezone = canonicalizeIanaTimezone(prefs?.timezone) || "UTC";
+        } catch {
+          userTimezone = "UTC";
+        }
+      }
+      const nowClock = new Date();
+      const localClock = getZonedWallClockParts(nowClock, userTimezone);
+      const currentLocalDateTime = `${localClock.year}-${String(localClock.month).padStart(2, "0")}-${String(localClock.day).padStart(2, "0")} ${String(localClock.hour).padStart(2, "0")}:${String(localClock.minute).padStart(2, "0")}`;
+
       const requestId = `chat_${crypto.randomBytes(6).toString("hex")}`;
       const engineResponse = await intelligenceEngine.generateTurn({
         requestId,
@@ -176,6 +194,11 @@ function createChatIntelligenceAdapter({
           allowToolExecution: session.type === "text",
           permissions: session.type === "text" ? [...CHAT_DEFAULT_TOOL_PERMISSIONS] : [],
         },
+        channelMetadata: {
+          currentUtcIso: nowClock.toISOString(),
+          userTimezone,
+          currentLocalDateTime,
+        },
         concurrency: {
           idempotencyKey: cleanIdemKey,
           expectedContextVersion: expectedMessageCount,
@@ -188,7 +211,38 @@ function createChatIntelligenceAdapter({
         signal: executionSignal,
       });
 
+      const cleanupCreatedActions = async (ids, reason) => {
+        if (
+          actionLifecycleService &&
+          typeof actionLifecycleService.cancelPendingActionsBatch === "function" &&
+          Array.isArray(ids) &&
+          ids.length > 0
+        ) {
+          await actionLifecycleService
+            .cancelPendingActionsBatch({
+              actorUserId: cleanUserId,
+              conversationId: cleanSessionId,
+              actionIds: ids,
+              reason,
+            })
+            .catch((cleanupErr) => {
+              logger?.error?.(
+                "Pending action cleanup failed:",
+                redactSecrets(cleanupErr?.message || cleanupErr)
+              );
+            });
+        }
+      };
+
+      const createdPendingActionIds = Array.isArray(engineResponse.createdActionIds)
+        ? engineResponse.createdActionIds.filter(Boolean)
+        : [];
+
       if (!engineResponse.ok) {
+        await cleanupCreatedActions(
+          createdPendingActionIds,
+          "Chat response failed before saving."
+        );
         return {
           status: engineResponse.error?.httpStatus || 500,
           body: {
@@ -200,6 +254,9 @@ function createChatIntelligenceAdapter({
       }
 
       const now = new Date();
+      const pendingActions = Array.isArray(engineResponse.pendingActions)
+        ? engineResponse.pendingActions
+        : [];
       const userMessage = {
         role: "user",
         content: cleanMessage,
@@ -209,33 +266,57 @@ function createChatIntelligenceAdapter({
         role: "assistant",
         content: engineResponse.text,
         createdAt: new Date(now.getTime() + 1),
+        ...(pendingActions.length > 0
+          ? { actionIds: pendingActions.map((a) => a.actionId).filter(Boolean) }
+          : {}),
       };
 
       // MongoDB-backed optimistic persistence boundary atomically commits messages and conditional title
-      let updatedSession = shouldUpdateTitle
-        ? await SessionModel.findOneAndUpdate(
+      let updatedSession;
+      try {
+        updatedSession = shouldUpdateTitle
+          ? await SessionModel.findOneAndUpdate(
+              {
+                _id: cleanSessionId,
+                owner: cleanUserId,
+                isTitleCustom: { $ne: true },
+                $expr: {
+                  $eq: [{ $size: { $ifNull: ["$messages", []] } }, expectedMessageCount],
+                },
+              },
+              {
+                $push: {
+                  messages: { $each: [userMessage, assistantMessage] },
+                },
+                $set: {
+                  title: nextTitle,
+                },
+              },
+              { returnDocument: "after" }
+            )
+          : await SessionModel.findOneAndUpdate(
+              {
+                _id: cleanSessionId,
+                owner: cleanUserId,
+                $expr: {
+                  $eq: [{ $size: { $ifNull: ["$messages", []] } }, expectedMessageCount],
+                },
+              },
+              {
+                $push: {
+                  messages: { $each: [userMessage, assistantMessage] },
+                },
+              },
+              { returnDocument: "after" }
+            );
+
+        // If isTitleCustom flipped false -> true concurrently during LLM latency, commit messages without overwriting custom title
+        if (!updatedSession && shouldUpdateTitle) {
+          updatedSession = await SessionModel.findOneAndUpdate(
             {
               _id: cleanSessionId,
               owner: cleanUserId,
-              isTitleCustom: { $ne: true },
-              $expr: {
-                $eq: [{ $size: { $ifNull: ["$messages", []] } }, expectedMessageCount],
-              },
-            },
-            {
-              $push: {
-                messages: { $each: [userMessage, assistantMessage] },
-              },
-              $set: {
-                title: nextTitle,
-              },
-            },
-            { returnDocument: "after" }
-          )
-        : await SessionModel.findOneAndUpdate(
-            {
-              _id: cleanSessionId,
-              owner: cleanUserId,
+              isTitleCustom: true,
               $expr: {
                 $eq: [{ $size: { $ifNull: ["$messages", []] } }, expectedMessageCount],
               },
@@ -247,28 +328,20 @@ function createChatIntelligenceAdapter({
             },
             { returnDocument: "after" }
           );
-
-      // If isTitleCustom flipped false -> true concurrently during LLM latency, commit messages without overwriting custom title
-      if (!updatedSession && shouldUpdateTitle) {
-        updatedSession = await SessionModel.findOneAndUpdate(
-          {
-            _id: cleanSessionId,
-            owner: cleanUserId,
-            isTitleCustom: true,
-            $expr: {
-              $eq: [{ $size: { $ifNull: ["$messages", []] } }, expectedMessageCount],
-            },
-          },
-          {
-            $push: {
-              messages: { $each: [userMessage, assistantMessage] },
-            },
-          },
-          { returnDocument: "after" }
+        }
+      } catch (sessionSaveErr) {
+        await cleanupCreatedActions(
+          createdPendingActionIds,
+          "Chat message persistence failed."
         );
+        throw sessionSaveErr;
       }
 
       if (!updatedSession) {
+        await cleanupCreatedActions(
+          createdPendingActionIds,
+          "Chat turn did not commit due to a concurrent update."
+        );
         const stillOwned = await SessionModel.findOne({
           _id: cleanSessionId,
           owner: cleanUserId,
@@ -297,6 +370,7 @@ function createChatIntelligenceAdapter({
           reply: engineResponse.text,
           assistantMessage,
           session: resolveSessionSummary(updatedSession),
+          ...(pendingActions.length > 0 ? { pendingActions } : { pendingActions: [] }),
         },
       };
 
@@ -345,6 +419,7 @@ function createChatIntelligenceAdapter({
     userId,
     sessionId,
     message,
+    clientTimezone = null,
     clientRequestId = null,
     signal = null,
   } = {}) {
@@ -392,6 +467,7 @@ function createChatIntelligenceAdapter({
         cleanUserId,
         cleanSessionId,
         cleanMessage,
+        clientTimezone,
         messageDigest: null,
         cleanIdemKey: null,
         cacheKey: null,
@@ -466,6 +542,7 @@ function createChatIntelligenceAdapter({
         cleanUserId,
         cleanSessionId,
         cleanMessage,
+        clientTimezone,
         messageDigest,
         cleanIdemKey,
         cacheKey,

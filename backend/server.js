@@ -30,6 +30,7 @@ const ScheduledAiCall = require("./models/ScheduledAiCall");
 const AiCallPreferences = require("./models/AiCallPreferences");
 const UserMemory = require("./models/UserMemory");
 const UserMemoryPreferences = require("./models/UserMemoryPreferences");
+const AiAction = require("./models/AiAction");
 const { createSpeechProvider } = require("./services/speechProvider");
 const { createVoiceRoomAudioPipeline } = require("./services/voiceRoomAudioPipeline");
 const {
@@ -81,10 +82,12 @@ const {
 const { createAiCallWorker } = require("./services/aiCallWorker");
 const { createAiCallsRouter } = require("./routes/aiCalls");
 const { createMemoryRouter } = require("./routes/memory");
+const { createActionsRouter } = require("./routes/actions");
 const { createPersistentMemoryStore } = require("./services/memory/persistentMemoryStore");
 const { createMemoryExtractor } = require("./services/memory/memoryExtractor");
 const { createToolRegistry } = require("./services/tools/toolRegistry");
 const {
+  INTERACTIVE_CHAT_CHANNEL_POLICY,
   createConfirmationService,
   createToolPolicy,
   resolveToolConfirmationSecret,
@@ -92,6 +95,7 @@ const {
 const { createToolAuditLogger } = require("./services/tools/toolAuditLogger");
 const { createToolOrchestrator } = require("./services/tools/toolOrchestrator");
 const { registerBuiltinTools } = require("./services/tools/builtinTools");
+const { createActionLifecycleService } = require("./services/tools/actionLifecycleService");
 const { createAiMediaBridge } = require("./services/aiMediaBridge");
 const { createAiMediaExecutor } = require("./services/aiMediaExecutor");
 const { createCentralIntelligence } = require("./services/intelligence");
@@ -306,6 +310,7 @@ const confirmationService = createConfirmationService({
 });
 const toolPolicy = createToolPolicy({
   confirmationService,
+  channelPolicies: INTERACTIVE_CHAT_CHANNEL_POLICY,
 });
 const toolRegistry = createToolRegistry();
 registerBuiltinTools({
@@ -314,13 +319,27 @@ registerBuiltinTools({
   UserModel: User,
   SessionModel: Session,
   persistentMemoryStore,
+  ScheduledAiCallModel: ScheduledAiCall,
+  AiCallPreferencesModel: AiCallPreferences,
+  onScheduleCancelled: (...args) => handleScheduledAiCallCancelled(...args),
+  enableActionTools: true,
 });
 toolRegistry.freeze();
+const actionLifecycleService = createActionLifecycleService({
+  AiActionModel: AiAction,
+  SessionModel: Session,
+  UserModel: User,
+  confirmationService,
+  resolveSessionSummary: getSessionSummary,
+  auditLogger: toolAuditLogger,
+});
 const toolOrchestrator = createToolOrchestrator({
   toolRegistry,
   toolPolicy,
   auditLogger: toolAuditLogger,
+  actionLifecycleService,
 });
+actionLifecycleService.setToolExecutor(toolOrchestrator.executeToolCall);
 const centralIntelligence = createCentralIntelligence({
   groqClient: groq,
   persistentMemoryStore,
@@ -1526,7 +1545,7 @@ function authRequired(req, res, next) {
 
     const decoded = jwt.verify(token, JWT_SECRET);
 
-    if (!decoded.userId) {
+    if (!decoded.userId || decoded.roomId || decoded.participantId || decoded.isGuest) {
       return res.status(401).json({ error: "Invalid user token." });
     }
 
@@ -2135,6 +2154,20 @@ app.delete("/api/sessions/:sessionId", authRequired, async (req, res) => {
     if (!session) {
       return res.status(404).json({ error: "Session not found." });
     }
+
+    await actionLifecycleService
+      .cancelPendingActionsBatch({
+        actorUserId: req.userId,
+        conversationId: session._id.toString(),
+        reason: "Chat session deleted.",
+      })
+      .catch((cleanupErr) => {
+        logSafeError("Pending action cleanup on session delete failed", cleanupErr, {
+          component: "server",
+          operation: "deleteSession",
+          correlationId: session._id.toString(),
+        });
+      });
 
     const user = await User.findById(req.userId);
 
@@ -2995,6 +3028,8 @@ const chatIntelligenceAdapter = createChatIntelligenceAdapter({
   intelligenceEngine: centralIntelligence,
   SessionModel: Session,
   UserModel: User,
+  AiCallPreferencesModel: AiCallPreferences,
+  actionLifecycleService,
   resolveSessionSummary: getSessionSummary,
   memoryExtractor,
   createSessionTitleFn: createSessionTitle,
@@ -3010,7 +3045,7 @@ app.post("/api/chat", authRequired, chatRateLimit, async (req, res) => {
   res.on("close", onClose);
 
   try {
-    const { sessionId, message, clientRequestId } = req.body || {};
+    const { sessionId, message, clientRequestId, timezone } = req.body || {};
     const headerIdemKey =
       typeof req.headers["x-idempotency-key"] === "string"
         ? req.headers["x-idempotency-key"]
@@ -3020,6 +3055,7 @@ app.post("/api/chat", authRequired, chatRateLimit, async (req, res) => {
       userId: req.userId,
       sessionId,
       message,
+      clientTimezone: typeof timezone === "string" ? timezone : null,
       clientRequestId: clientRequestId ?? headerIdemKey,
       signal: abortController.signal,
     });
@@ -3307,6 +3343,15 @@ app.use(
   })
 );
 
+app.use(
+  "/api/actions",
+  createActionsRouter({
+    authRequired,
+    createOperationRateLimit,
+    actionLifecycleService,
+  })
+);
+
 /* =========================
    VOICE ARCHIVE
 ========================= */
@@ -3459,9 +3504,11 @@ if (require.main === module) {
       await AiCallPreferences.createIndexes();
       await UserMemory.createIndexes();
       await UserMemoryPreferences.createIndexes();
+      await AiAction.createIndexes();
       await migrateLegacyDefaultAiPreferences();
       await sweepExpiredCallInvitations({ force: true });
       await recoverOrphanedAiCallsOnStartup();
+      await actionLifecycleService.recoverStaleInFlightActions();
       aiCallWorker.start();
       console.info(
         `✅ MongoDB Connected! Scheduled AI worker active (poll=${aiCallWorker.pollIntervalMs}ms).`
@@ -3491,6 +3538,7 @@ module.exports = {
   toolPolicy,
   toolOrchestrator,
   toolAuditLogger,
+  actionLifecycleService,
   app,
   server,
   io,
