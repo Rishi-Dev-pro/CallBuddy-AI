@@ -3,10 +3,14 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_RINGTONE_PREFERENCES,
   ensureRingtonePreferencesInitialized,
+  getAudioOutputStorageKey,
   getRingtonePreferencesStorageKey,
+  loadAudioOutputPreference,
   loadRingtonePreferences,
+  saveAudioOutputPreference,
   saveRingtonePreferences,
 } from "../src/services/ringtonePreferences.js";
+import { createRingtoneSynth } from "../src/services/ringtoneSynth.js";
 import { createIncomingCallTitleManager } from "../src/services/titleAlertManager.js";
 import {
   createRingtoneManager,
@@ -858,4 +862,138 @@ test("computeIncomingWatchdogDelayMs enforces safe min, max, and fallback bounds
   assert.equal(computeIncomingWatchdogDelayMs(now - 5000, now), INCOMING_WATCHDOG_MIN_MS);
   assert.equal(computeIncomingWatchdogDelayMs(now + 600_000, now), INCOMING_WATCHDOG_MAX_MS);
   assert.equal(computeIncomingWatchdogDelayMs(now + 22_000, now), 22_000);
+});
+
+test("audioOutputPreference persists per CallBuddy account and isolates accounts cleanly", () => {
+  const storage = createMemoryStorage();
+  assert.equal(getAudioOutputStorageKey(""), null);
+  assert.equal(loadAudioOutputPreference("", storage), "");
+  assert.equal(loadAudioOutputPreference("u_alpha", storage), "");
+  assert.equal(getAudioOutputStorageKey("u_alpha"), "callbuddy_audio_output_v1:u_alpha");
+
+  saveAudioOutputPreference("", "should_not_persist", storage);
+  assert.equal(storage.dump().size, 0);
+
+  saveAudioOutputPreference("u_alpha", "speaker_usb_1", storage);
+  saveAudioOutputPreference("u_beta", "headset_bt_2", storage);
+
+  assert.equal(loadAudioOutputPreference("u_alpha", storage), "speaker_usb_1");
+  assert.equal(loadAudioOutputPreference("u_beta", storage), "headset_bt_2");
+
+  saveAudioOutputPreference("u_alpha", "", storage);
+  assert.equal(loadAudioOutputPreference("u_alpha", storage), "");
+  assert.equal(loadAudioOutputPreference("u_beta", storage), "headset_bt_2");
+});
+
+test("Phase 4 premium ringtone synth wires DynamicsCompressor, falls back cleanly, and cleans up", () => {
+  const compressors = [];
+  const connectedDestinations = [];
+  const disconnectedNodes = [];
+  const oscillators = [];
+  const synth = createRingtoneSynth({
+    initialVolume: 1.5,
+    createAudioContextFn: () => ({
+      state: "running",
+      currentTime: 2,
+      destination: { id: "speakers" },
+      createGain() {
+        const gainNode = {
+          gain: {
+            value: 0.7,
+            setValueAtTime() {},
+            linearRampToValueAtTime() {},
+            exponentialRampToValueAtTime() {},
+            cancelScheduledValues() {},
+          },
+          connect(target) {
+            connectedDestinations.push({ from: "gain", target });
+          },
+          disconnect() {
+            disconnectedNodes.push(gainNode);
+          },
+        };
+        return gainNode;
+      },
+      createDynamicsCompressor() {
+        const node = {
+          threshold: { setValueAtTime() {} },
+          knee: { setValueAtTime() {} },
+          ratio: { setValueAtTime() {} },
+          attack: { setValueAtTime() {} },
+          release: { setValueAtTime() {} },
+          connect(target) {
+            connectedDestinations.push({ from: "compressor", target });
+          },
+          disconnect() {
+            disconnectedNodes.push(node);
+          },
+        };
+        compressors.push(node);
+        return node;
+      },
+      createOscillator() {
+        const osc = {
+          type: "sine",
+          frequency: { setValueAtTime() {} },
+          onended: null,
+          connect() {},
+          disconnect() {},
+          start() {},
+          stop() {},
+        };
+        oscillators.push(osc);
+        return osc;
+      },
+      close() {},
+    }),
+  });
+
+  const ctx = synth.ensureAudioContext();
+  assert.ok(ctx);
+  assert.equal(compressors.length, 1);
+  assert.equal(connectedDestinations[0].from, "gain");
+  assert.equal(connectedDestinations[0].target, compressors[0]);
+  assert.equal(connectedDestinations[1].from, "compressor");
+  assert.equal(connectedDestinations[1].target, ctx.destination);
+
+  synth.playCadenceCycle("ai", true);
+  // 6 notes * 4 harmonic partials each = 24 oscillators (0.5x warm body, 1x fundamental, 2x octave, 3x sparkle)
+  assert.equal(oscillators.length, 24);
+  synth.setVolume(0);
+  synth.stopAllNodes({ immediate: true });
+  synth.destroy();
+  assert.ok(disconnectedNodes.includes(compressors[0]));
+
+  // Fallback when createDynamicsCompressor throws mid-wiring disconnects & connects directly
+  const fallbackTargets = [];
+  const fallbackSynth = createRingtoneSynth({
+    createAudioContextFn: () => ({
+      state: "running",
+      currentTime: 0,
+      destination: { id: "direct_speakers" },
+      createGain() {
+        return {
+          gain: { setValueAtTime() {} },
+          connect(t) {
+            fallbackTargets.push(t);
+          },
+          disconnect() {},
+        };
+      },
+      createDynamicsCompressor() {
+        return {
+          connect() {
+            throw new Error("compressor unsupported");
+          },
+          disconnect() {},
+        };
+      },
+      createOscillator() {
+        return { connect() {}, disconnect() {}, start() {}, stop() {} };
+      },
+    }),
+  });
+  assert.ok(fallbackSynth.ensureAudioContext());
+  assert.equal(fallbackTargets.at(-1).id, "direct_speakers");
+  fallbackSynth.destroy();
 });

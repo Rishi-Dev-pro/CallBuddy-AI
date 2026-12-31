@@ -26,6 +26,7 @@ function createMemoryRouter({
 
   // Preferences routes MUST remain registered before /:id so "preferences" is never parsed as an ObjectId.
   router.get("/preferences", authRequired, memoryReadRateLimit, async (req, res) => {
+    res.set("Cache-Control", "no-store");
     try {
       const result = await persistentMemoryStore.getMemoryPreferences(req.userId);
       if (!result.ok) {
@@ -45,6 +46,7 @@ function createMemoryRouter({
   });
 
   router.patch("/preferences", authRequired, memoryMutationRateLimit, async (req, res) => {
+    res.set("Cache-Control", "no-store");
     try {
       const result = await persistentMemoryStore.updateMemoryPreferences(req.userId, req.body);
       if (!result.ok) {

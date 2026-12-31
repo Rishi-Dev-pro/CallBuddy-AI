@@ -645,3 +645,212 @@ test("Phase 10 remediation regressions: cold-start notification accept registers
 
   controller.destroy();
 });
+
+test("sw.js handles test_notification safely without callId and strips unsafe URLs", async () => {
+  const harness = createSwHarness({ focusedVisibleClient: true });
+  await harness.dispatch("push", {
+    data: {
+      json: () => ({
+        type: "test_notification",
+        sentAt: "2026-12-31T12:00:00Z",
+        url: "//evil.example.com/phish",
+      }),
+    },
+  });
+  assert.equal(harness.shownNotifications.length, 1);
+  assert.equal(harness.shownNotifications[0].title, "CallBuddy — Background Alerts Ready");
+  assert.equal(harness.shownNotifications[0].tag, "callbuddy-push-test");
+  assert.equal(harness.shownNotifications[0].data.url, "/");
+
+  await harness.dispatch("notificationclick", {
+    notification: harness.shownNotifications[0],
+    action: "",
+  });
+  assert.equal(harness.shownNotifications[0].closed, true);
+});
+
+test("pushSubscriptionManager distinguishes 404 backend skew, unset VAPID, active status, and test push", async () => {
+  const storage = createMemoryStorage();
+  let mode = "outdated_404";
+
+  const mockReg = {
+    pushManager: {
+      async getSubscription() {
+        return null;
+      },
+      async subscribe() {
+        return {
+          endpoint: "https://fcm.googleapis.com/fcm/send/test-sub-1",
+          toJSON() {
+            return {
+              endpoint: "https://fcm.googleapis.com/fcm/send/test-sub-1",
+              keys: { p256dh: "p256dh_val", auth: "auth_val" },
+            };
+          },
+        };
+      },
+    },
+    async update() {},
+  };
+
+  const mgr = createPushSubscriptionManager({
+    apiBaseUrl: "http://localhost:5000",
+    getAuthToken: () => "tok_diag",
+    getCurrentUser: () => ({ id: "507f1f77bcf86cd799439011" }),
+    storage,
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/130",
+      serviceWorker: {
+        async register() {
+          return mockReg;
+        },
+      },
+    },
+    win: { PushManager: function PushManager() {} },
+    fetchFn: async (url, init = {}) => {
+      if (url.includes("/api/push/status")) {
+        if (mode === "outdated_404") {
+          return { ok: false, status: 404, json: async () => ({ error: "Not found" }) };
+        }
+        if (mode === "vapid_unset") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              vapidConfigured: false,
+              vapidReason: "missing_vapid_keys",
+              activeSubscriptionCount: 0,
+              deviceSubscribed: false,
+              deliveryOperational: false,
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            vapidConfigured: true,
+            vapidReason: null,
+            activeSubscriptionCount: 1,
+            deviceSubscribed: true,
+            deliveryOperational: true,
+          }),
+        };
+      }
+      if (url.endsWith("/api/push/vapid-public-key")) {
+        if (mode === "outdated_404") {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
+        if (mode === "vapid_unset") {
+          return { ok: true, status: 200, json: async () => ({ configured: false, publicKey: null }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ configured: true, publicKey: "BEl6testKey" }),
+        };
+      }
+      if (url.endsWith("/api/push/test") && init.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, configured: true, attempted: 1, sent: 1, failed: 0 }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  const diag404 = await mgr.fetchPushDiagnostics();
+  assert.equal(diag404.backendOutdated, true);
+  assert.equal(mgr.getState().backendOutdated, true);
+  assert.match(mgr.getState().error, /missing \/api\/push routes/i);
+
+  const enable404 = await mgr.enablePushNotifications();
+  assert.equal(enable404.ok, false);
+  assert.equal(enable404.backendOutdated, true);
+  assert.match(mgr.getState().error, /needs to be updated/i);
+
+  mode = "vapid_unset";
+  const diagUnset = await mgr.fetchPushDiagnostics();
+  assert.equal(diagUnset.ok, true);
+  assert.equal(mgr.getState().backendOutdated, false);
+  assert.equal(mgr.getState().vapidConfigured, false);
+  assert.match(mgr.getState().error, /VAPID_PUBLIC_KEY/);
+
+  mode = "ready";
+  const diagReady = await mgr.fetchPushDiagnostics();
+  assert.equal(diagReady.ok, true);
+  assert.equal(mgr.getState().deliveryOperational, true);
+  assert.equal(mgr.getState().error, "");
+
+  const testRes = await mgr.sendTestPush();
+  assert.equal(testRes.ok, true);
+  assert.match(mgr.getState().testStatus, /Test notification dispatched/i);
+
+  // syncExistingSubscription must NOT overwrite vapidConfigured=false or wipe 404 skew
+  const activeSub = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/existing-sub",
+    toJSON() {
+      return {
+        endpoint: "https://fcm.googleapis.com/fcm/send/existing-sub",
+        keys: { p256dh: "p256dh_val", auth: "auth_val" },
+      };
+    },
+  };
+  const regWithSub = {
+    pushManager: {
+      async getSubscription() {
+        return activeSub;
+      },
+      async subscribe() {
+        return activeSub;
+      },
+    },
+    async update() {},
+  };
+  let syncMode = "vapid_unset";
+  const syncMgr = createPushSubscriptionManager({
+    apiBaseUrl: "http://localhost:5000",
+    getAuthToken: () => "tok_sync",
+    getCurrentUser: () => ({ id: "507f1f77bcf86cd799439022" }),
+    storage,
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/130",
+      serviceWorker: {
+        async register() {
+          return regWithSub;
+        },
+      },
+    },
+    win: { PushManager: function PushManager() {} },
+    fetchFn: async (url) => {
+      if (url.endsWith("/api/push/subscribe")) {
+        if (syncMode === "skew_404") {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
+        return { ok: true, status: 201, json: async () => ({ ok: true }) };
+      }
+      if (url.includes("/api/push/status")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, vapidConfigured: false, activeSubscriptionCount: 1 }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  const syncUnset = await syncMgr.syncExistingSubscription();
+  assert.equal(syncUnset.ok, true);
+  assert.equal(syncMgr.getState().vapidConfigured, false);
+  assert.match(syncMgr.getState().error, /VAPID_PUBLIC_KEY/);
+
+  syncMode = "skew_404";
+  const sync404 = await syncMgr.syncExistingSubscription();
+  assert.equal(sync404.ok, false);
+  assert.equal(syncMgr.getState().backendOutdated, true);
+  assert.match(syncMgr.getState().error, /missing \/api\/push routes/i);
+});

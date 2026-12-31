@@ -239,6 +239,34 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
     assert.equal(strangerUpgrade.data.preferences.recordTranscript, true);
     assert.equal(strangerUpgrade.data.preferences.shareTranscriptWithSender, true);
 
+    // Verify full reload / relogin persistence for all 3 consent fields without silent stripping
+    const strangerReload = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      token: createToken(stranger._id),
+    });
+    assert.equal(strangerReload.status, 200);
+    assert.equal(strangerReload.data.preferences.recordSummary, true);
+    assert.equal(strangerReload.data.preferences.recordTranscript, true);
+    assert.equal(strangerReload.data.preferences.shareTranscriptWithSender, true);
+
+    // Explicitly turning off individual fields persists across relogin
+    const strangerDisableRes = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      method: "PATCH",
+      token: createToken(stranger._id),
+      body: {
+        recordSummary: false,
+        recordTranscript: true,
+        shareTranscriptWithSender: false,
+      },
+    });
+    assert.equal(strangerDisableRes.status, 200);
+    const strangerRelogin = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      token: createToken(stranger._id),
+    });
+    assert.equal(strangerRelogin.status, 200);
+    assert.equal(strangerRelogin.data.preferences.recordSummary, false);
+    assert.equal(strangerRelogin.data.preferences.recordTranscript, true);
+    assert.equal(strangerRelogin.data.preferences.shareTranscriptWithSender, false);
+
     // Rishi sees only Rishi's own isolated preferences (never Alex's)
     const rishiGet = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
       token: createToken(rishi._id),

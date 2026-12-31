@@ -117,3 +117,41 @@ export function ensureRingtonePreferencesInitialized(userId, storage) {
     return { ...DEFAULT_RINGTONE_PREFERENCES };
   }
 }
+
+const AUDIO_OUTPUT_STORAGE_KEY_PREFIX = "callbuddy_audio_output_v1";
+
+export function getAudioOutputStorageKey(userId) {
+  const cleanUserId = typeof userId === "string" ? userId.trim() : "";
+  if (!cleanUserId) return null;
+  return `${AUDIO_OUTPUT_STORAGE_KEY_PREFIX}:${cleanUserId}`;
+}
+
+export function loadAudioOutputPreference(userId, storage) {
+  const key = getAudioOutputStorageKey(userId);
+  if (!key) return "";
+  const store = resolveStorage(storage);
+  if (!store || typeof store.getItem !== "function") return "";
+  try {
+    const raw = store.getItem(key);
+    return typeof raw === "string" ? raw.trim().slice(0, 256) : "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveAudioOutputPreference(userId, deviceId, storage) {
+  const cleanDeviceId = typeof deviceId === "string" ? deviceId.trim().slice(0, 256) : "";
+  const key = getAudioOutputStorageKey(userId);
+  const store = resolveStorage(storage);
+  if (!key || !store) return cleanDeviceId;
+  try {
+    if (!cleanDeviceId) {
+      store.removeItem?.(key);
+      return "";
+    }
+    store.setItem?.(key, cleanDeviceId);
+  } catch {
+    // Ignore storage quota / privacy mode errors cleanly
+  }
+  return cleanDeviceId;
+}

@@ -20,7 +20,17 @@ function parsePushPayload(event) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return null;
     }
-    if (typeof raw.type !== "string" || !isValidCallId(raw.callId)) {
+    if (typeof raw.type !== "string") {
+      return null;
+    }
+    if (raw.type === "test_notification") {
+      return {
+        type: "test_notification",
+        sentAt: typeof raw.sentAt === "string" ? raw.sentAt.slice(0, 64) : "",
+        url: "/",
+      };
+    }
+    if (!isValidCallId(raw.callId)) {
       return null;
     }
     return { ...raw, callId: raw.callId.trim() };
@@ -114,6 +124,22 @@ async function handlePushEvent(event) {
   const payload = parsePushPayload(event);
   if (!payload) return;
 
+  if (payload.type === "test_notification") {
+    await self.registration.showNotification("CallBuddy — Background Alerts Ready", {
+      body: "Push notifications are active and delivering to this device.",
+      tag: "callbuddy-push-test",
+      renotify: true,
+      requireInteraction: false,
+      icon: "/favicon.svg",
+      badge: "/favicon.svg",
+      data: {
+        type: "test_notification",
+        url: sanitizeSafeTargetUrl(payload.url, ""),
+      },
+    });
+    return;
+  }
+
   const callId = String(payload.callId).trim();
   if (payload.type === "call_ended") {
     await closeCallNotifications(callId);
@@ -149,10 +175,29 @@ async function handlePushEvent(event) {
 async function handleNotificationClickEvent(event) {
   const notif = event.notification;
   const data = notif?.data && typeof notif.data === "object" ? notif.data : {};
-  const callId = isValidCallId(data.callId) ? data.callId.trim() : "";
   if (notif && typeof notif.close === "function") {
     notif.close();
   }
+  if (data.type === "test_notification") {
+    if (!self.clients?.matchAll) return;
+    const windowClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    if (windowClients.length > 0) {
+      const target = windowClients.find((c) => c.focused) || windowClients[0];
+      if (typeof target.focus === "function") {
+        try {
+          await target.focus();
+        } catch {
+          // Ignore focus restriction cleanly
+        }
+      }
+      return;
+    }
+    if (typeof self.clients.openWindow === "function") {
+      await self.clients.openWindow("/");
+    }
+    return;
+  }
+  const callId = isValidCallId(data.callId) ? data.callId.trim() : "";
   if (!callId) return;
 
   const action =

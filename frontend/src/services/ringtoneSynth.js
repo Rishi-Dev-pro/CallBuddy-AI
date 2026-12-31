@@ -3,23 +3,23 @@ export const RINGTONE_CADENCE_INTERVAL_MS = 3400;
 export const RINGTONE_FADE_DURATION_SEC = 0.035;
 const FALLBACK_DISCONNECT_DELAY_MS = 80;
 
-// Original "Little Moments" music-box motifs (F major warmth; human vs subtle AI shimmer variation)
+// Original "Little Moments" music-box motifs (F major warmth; distinct Human chime vs luminous AI chime)
 export const LITTLE_MOMENTS_HUMAN_NOTES = Object.freeze([
-  Object.freeze({ frequency: 349.23, startOffsetSec: 0.0, durationSec: 0.26, gainLevel: 0.14 }), // F4
-  Object.freeze({ frequency: 440.0, startOffsetSec: 0.18, durationSec: 0.26, gainLevel: 0.14 }), // A4
-  Object.freeze({ frequency: 523.25, startOffsetSec: 0.36, durationSec: 0.34, gainLevel: 0.15 }), // C5
-  Object.freeze({ frequency: 587.33, startOffsetSec: 0.58, durationSec: 0.24, gainLevel: 0.14 }), // D5
-  Object.freeze({ frequency: 523.25, startOffsetSec: 0.76, durationSec: 0.26, gainLevel: 0.13 }), // C5
-  Object.freeze({ frequency: 440.0, startOffsetSec: 0.96, durationSec: 0.48, gainLevel: 0.14 }), // A4 bell tail
+  Object.freeze({ frequency: 349.23, startOffsetSec: 0.0, durationSec: 0.28, gainLevel: 0.25 }), // F4
+  Object.freeze({ frequency: 440.0, startOffsetSec: 0.17, durationSec: 0.28, gainLevel: 0.25 }), // A4
+  Object.freeze({ frequency: 523.25, startOffsetSec: 0.34, durationSec: 0.36, gainLevel: 0.27 }), // C5
+  Object.freeze({ frequency: 587.33, startOffsetSec: 0.55, durationSec: 0.26, gainLevel: 0.25 }), // D5
+  Object.freeze({ frequency: 523.25, startOffsetSec: 0.74, durationSec: 0.28, gainLevel: 0.24 }), // C5
+  Object.freeze({ frequency: 440.0, startOffsetSec: 0.94, durationSec: 0.52, gainLevel: 0.26 }), // A4 warm bell tail
 ]);
 
 export const LITTLE_MOMENTS_AI_NOTES = Object.freeze([
-  Object.freeze({ frequency: 349.23, startOffsetSec: 0.0, durationSec: 0.24, gainLevel: 0.13 }), // F4
-  Object.freeze({ frequency: 440.0, startOffsetSec: 0.17, durationSec: 0.24, gainLevel: 0.13 }), // A4
-  Object.freeze({ frequency: 523.25, startOffsetSec: 0.34, durationSec: 0.32, gainLevel: 0.14 }), // C5
-  Object.freeze({ frequency: 587.33, startOffsetSec: 0.54, durationSec: 0.24, gainLevel: 0.14 }), // D5
-  Object.freeze({ frequency: 659.25, startOffsetSec: 0.72, durationSec: 0.26, gainLevel: 0.13 }), // E5 lift
-  Object.freeze({ frequency: 698.46, startOffsetSec: 0.92, durationSec: 0.52, gainLevel: 0.14, shimmer: true }), // F5 crystalline bloom
+  Object.freeze({ frequency: 349.23, startOffsetSec: 0.0, durationSec: 0.24, gainLevel: 0.24 }), // F4
+  Object.freeze({ frequency: 523.25, startOffsetSec: 0.15, durationSec: 0.24, gainLevel: 0.25, shimmer: true }), // C5 fifth leap
+  Object.freeze({ frequency: 659.25, startOffsetSec: 0.31, durationSec: 0.30, gainLevel: 0.26, shimmer: true }), // E5 lift
+  Object.freeze({ frequency: 783.99, startOffsetSec: 0.49, durationSec: 0.26, gainLevel: 0.25, shimmer: true }), // G5 shimmer
+  Object.freeze({ frequency: 880.0, startOffsetSec: 0.68, durationSec: 0.28, gainLevel: 0.24, shimmer: true }), // A5 crest
+  Object.freeze({ frequency: 698.46, startOffsetSec: 0.88, durationSec: 0.56, gainLevel: 0.27, shimmer: true }), // F5 crystalline bloom
 ]);
 
 export function createRingtoneSynth({
@@ -31,6 +31,7 @@ export function createRingtoneSynth({
 } = {}) {
   let audioCtx = null;
   let masterGain = null;
+  let masterCompressor = null;
   let audioUnlocked = false;
   let destroyed = false;
   let volume = Math.max(0, Math.min(1, Number(initialVolume) || 0));
@@ -62,9 +63,35 @@ export function createRingtoneSynth({
       }
       audioCtx = ctx;
       masterGain = ctx.createGain();
+      const now = Number(ctx.currentTime || 0);
       const targetVol = Math.max(0.0001, Math.min(1, volume));
-      masterGain.gain?.setValueAtTime?.(targetVol, Number(ctx.currentTime || 0));
-      masterGain.connect?.(ctx.destination);
+      masterGain.gain?.setValueAtTime?.(targetVol, now);
+
+      // Protective master limiter/compressor prevents multi-harmonic clipping at high volume
+      if (typeof ctx.createDynamicsCompressor === "function") {
+        try {
+          masterCompressor = ctx.createDynamicsCompressor();
+          masterCompressor.threshold?.setValueAtTime?.(-14, now);
+          masterCompressor.knee?.setValueAtTime?.(18, now);
+          masterCompressor.ratio?.setValueAtTime?.(6, now);
+          masterCompressor.attack?.setValueAtTime?.(0.005, now);
+          masterCompressor.release?.setValueAtTime?.(0.18, now);
+          masterGain.connect?.(masterCompressor);
+          masterCompressor.connect?.(ctx.destination);
+        } catch {
+          try {
+            masterGain?.disconnect?.();
+            masterCompressor?.disconnect?.();
+          } catch {
+            // Ignore cleanup failure during compressor fallback
+          }
+          masterCompressor = null;
+          masterGain.connect?.(ctx.destination);
+        }
+      } else {
+        masterGain.connect?.(ctx.destination);
+      }
+
       if (ctx.state === "running") {
         audioUnlocked = true;
       }
@@ -173,6 +200,15 @@ export function createRingtoneSynth({
   }
 
   function scheduleMusicBoxNote({ frequency, startOffsetSec, durationSec, gainLevel, shimmer = false }) {
+    // Warm sub-octave body helps audibility on small laptop & phone speakers without harshness
+    schedulePartial({
+      frequency: frequency * 0.5,
+      startOffsetSec,
+      durationSec: durationSec * 0.9,
+      gainLevel: gainLevel * 0.22,
+      waveType: "triangle",
+    });
+
     // Fundamental sine tone for warm bell body
     schedulePartial({
       frequency,
@@ -182,13 +218,22 @@ export function createRingtoneSynth({
       waveType: "sine",
     });
 
-    // Subtle octave triangle overtone gives gentle music-box character without electronic harshness
+    // Octave triangle overtone gives rich celesta/music-box character
     schedulePartial({
       frequency: frequency * 2,
       startOffsetSec,
-      durationSec: durationSec * 0.7,
-      gainLevel: gainLevel * (shimmer ? 0.28 : 0.2),
+      durationSec: durationSec * 0.72,
+      gainLevel: gainLevel * (shimmer ? 0.32 : 0.24),
       waveType: "triangle",
+    });
+
+    // Delicate 3x crystalline harmonic shimmer for clarity
+    schedulePartial({
+      frequency: frequency * 3,
+      startOffsetSec,
+      durationSec: durationSec * 0.45,
+      gainLevel: gainLevel * (shimmer ? 0.14 : 0.08),
+      waveType: "sine",
     });
   }
 
@@ -273,6 +318,12 @@ export function createRingtoneSynth({
     }
     deferredCleanupTimers.clear();
 
+    try {
+      masterCompressor?.disconnect?.();
+      masterGain?.disconnect?.();
+    } catch {
+      // Ignore disconnect errors during destroy
+    }
     if (audioCtx && typeof audioCtx.close === "function") {
       try {
         const res = audioCtx.close();
@@ -285,6 +336,7 @@ export function createRingtoneSynth({
     }
     audioCtx = null;
     masterGain = null;
+    masterCompressor = null;
   }
 
   return {

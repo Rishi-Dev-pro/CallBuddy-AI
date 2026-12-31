@@ -796,6 +796,45 @@ test("Web Push service validates endpoints/keys, prevents instruction leakage, d
   assert.equal(sentCalls[0].payload.type, "incoming_call");
   assert.equal(sentCalls[0].payload.sponsorTag, "@rishi");
 
+  // Same device replacing endpoint deactivates/deletes old endpoint for that (userId, deviceId) cleanly
+  const replacementEndpoint = "https://fcm.googleapis.com/fcm/send/replaced_token_1";
+  const sReplace = await pushSvc.upsertSubscription({
+    userId,
+    body: {
+      deviceId: "web_device_123456",
+      platform: "web",
+      subscription: {
+        endpoint: replacementEndpoint,
+        keys: { p256dh: "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM", auth: "tBHItJI5svbpez7KI4CCXg" },
+      },
+    },
+  });
+  assert.equal(sReplace.ok, true);
+  const diagBeforeTest = await pushSvc.getUserPushDiagnostics({
+    userId,
+    deviceId: "web_device_123456",
+  });
+  assert.equal(diagBeforeTest.ok, true);
+  assert.equal(diagBeforeTest.diagnostics.vapidConfigured, true);
+  assert.equal(diagBeforeTest.diagnostics.deviceSubscribed, true);
+  assert.equal(diagBeforeTest.diagnostics.activeSubscriptionCount, 1);
+  assert.equal(
+    Array.from(subStore.map.values()).some((d) => d.endpoint === goodEndpoint),
+    false
+  );
+  assert.equal(JSON.stringify(diagBeforeTest).includes(syntheticPrivateKey), false);
+  assert.equal(JSON.stringify(diagBeforeTest).includes(replacementEndpoint), false);
+
+  const testPushRes = await pushSvc.sendTestPushNotification({
+    userId,
+    deviceId: "web_device_123456",
+  });
+  assert.equal(testPushRes.ok, true);
+  assert.equal(testPushRes.sent, 1);
+  assert.equal(testPushRes.deliveryOperational, true);
+  assert.equal(sentCalls.at(-1).payload.type, "test_notification");
+  sentCalls.length = 0; // Reset before incoming call assertions below
+
   // Terminal event sends call_ended dismissal payload to remaining valid sub
   const termRes = await pushSvc.sendTerminalCallPush({
     call: aiCallPayload,
@@ -823,6 +862,73 @@ test("Web Push service validates endpoints/keys, prevents instruction leakage, d
       const keyGet = await jsonReq(baseUrl, "/api/push/vapid-public-key", { token: tok });
       assert.equal(keyGet.status, 200);
       assert.equal(keyGet.headers.get("cache-control"), "no-store");
+
+      // Diagnostic status and test-push endpoints enforce auth, no-store & never leak secrets
+      assert.equal((await jsonReq(baseUrl, "/api/push/status")).status, 401);
+      assert.equal((await jsonReq(baseUrl, "/api/push/status", { token: guestTok })).status, 401);
+      const statusGet = await jsonReq(baseUrl, "/api/push/status?deviceId=web_device_rest_1", {
+        token: tok,
+      });
+      assert.equal(statusGet.status, 200);
+      assert.equal(statusGet.headers.get("cache-control"), "no-store");
+      assert.equal(typeof statusGet.data.vapidConfigured, "boolean");
+      assert.equal(typeof statusGet.data.deviceSubscribed, "boolean");
+      assert.equal(statusGet.data.privateKey, undefined);
+
+      assert.equal((await jsonReq(baseUrl, "/api/push/test", { method: "POST" })).status, 401);
+      assert.equal(
+        (await jsonReq(baseUrl, "/api/push/test", { method: "POST", token: guestTok })).status,
+        401
+      );
+      assert.equal(
+        (await jsonReq(baseUrl, "/api/push/status?deviceId=bad!", { token: tok })).status,
+        400
+      );
+      assert.equal(
+        (await jsonReq(baseUrl, "/api/push/status?extra=1", { token: tok })).status,
+        400
+      );
+      assert.equal(
+        (
+          await jsonReq(baseUrl, "/api/push/test", {
+            method: "POST",
+            token: tok,
+            body: { deviceId: "bad!" },
+          })
+        ).status,
+        400
+      );
+      assert.equal(
+        (
+          await jsonReq(baseUrl, "/api/push/test", {
+            method: "POST",
+            token: tok,
+            body: { unexpected: true },
+          })
+        ).status,
+        400
+      );
+      assert.equal(
+        (
+          await jsonReq(baseUrl, "/api/push/test", {
+            method: "POST",
+            token: tok,
+            body: JSON.parse('{"__proto__":{"polluted":true}}'),
+          })
+        ).status,
+        400
+      );
+      const testPost = await jsonReq(baseUrl, "/api/push/test", {
+        method: "POST",
+        token: tok,
+        body: { deviceId: "web_device_rest_1" },
+      });
+      assert.equal(testPost.status, 200);
+      assert.equal(testPost.headers.get("cache-control"), "no-store");
+      assert.equal(typeof testPost.data.ok, "boolean");
+      assert.equal(typeof testPost.data.configured, "boolean");
+      assert.equal(typeof testPost.data.attempted, "number");
+      assert.equal(typeof testPost.data.sent, "number");
 
       const badSub = await jsonReq(baseUrl, "/api/push/subscribe", {
         method: "POST",

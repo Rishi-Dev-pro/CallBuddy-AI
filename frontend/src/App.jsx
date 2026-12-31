@@ -31,7 +31,11 @@ import { API_URL, PUBLIC_APP_URL } from "./config/api";
 import { CALL_STATES, createCallStudioController } from "./services/callStudioController";
 import { createCallHistoryController } from "./services/callHistoryController.js";
 import { createRingtoneManager, RINGTONE_STATUS } from "./services/ringtoneManager.js";
-import { loadRingtonePreferences } from "./services/ringtonePreferences.js";
+import {
+  loadAudioOutputPreference,
+  loadRingtonePreferences,
+  saveAudioOutputPreference,
+} from "./services/ringtonePreferences.js";
 import { createIncomingCallTitleManager } from "./services/titleAlertManager.js";
 import {
   createNotificationAdapter,
@@ -42,6 +46,7 @@ import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudi
 import { CallHistoryDrawer } from "./components/CallHistoryDrawer.jsx";
 import { ScheduledAiCallPanel } from "./components/ScheduledAiCallPanel.jsx";
 import { AiCallPreferencesPanel } from "./components/AiCallPreferencesPanel.jsx";
+import { MemoryPreferencesSection } from "./components/MemoryPreferencesSection.jsx";
 import { RingtonePreferencesSection } from "./components/RingtonePreferencesSection.jsx";
 import ActionConfirmationCard from "./components/ActionConfirmationCard.jsx";
 import { detectLocalTimezone } from "./services/aiCallsApi.js";
@@ -191,7 +196,15 @@ function App({ token, currentUser, initialSession, onLogout }) {
     swRegistered: false,
     pushSupported: false,
     vapidConfigured: null,
+    vapidReason: null,
+    backendOutdated: false,
     subscribed: false,
+    deviceSubscribed: false,
+    activeSubscriptionCount: 0,
+    deliveryOperational: false,
+    lastFailureCode: null,
+    diagnosticsLoaded: false,
+    testStatus: "",
     busy: false,
     error: "",
   }));
@@ -288,6 +301,18 @@ function App({ token, currentUser, initialSession, onLogout }) {
   }, [sessionActions]);
 
   useEffect(() => {
+    const savedSinkId = currentUser?.id
+      ? loadAudioOutputPreference(currentUser.id, window.localStorage)
+      : "";
+    selectedAudioOutputIdRef.current = savedSinkId;
+    setSelectedAudioOutputId(savedSinkId);
+    const audioEl = remoteCallAudioRef.current;
+    if (audioEl && typeof audioEl.setSinkId === "function") {
+      audioEl.setSinkId(savedSinkId || "").catch(() => {});
+    }
+  }, [currentUser?.id]);
+
+  useEffect(() => {
     if (!token || !currentUser?.id) return undefined;
 
     const ringtoneManager = createRingtoneManager({
@@ -343,6 +368,7 @@ function App({ token, currentUser, initialSession, onLogout }) {
     setCallStateData(controller.getState());
 
     void controller.reconcilePendingCalls();
+    void pushManager.fetchPushDiagnostics();
     void pushManager.ensureServiceWorkerRegistration().then(() => {
       const caps = notificationAdapter.getCapabilities();
       setNotificationCapabilities(caps);
@@ -532,13 +558,25 @@ function App({ token, currentUser, initialSession, onLogout }) {
     }
   }, []);
 
+  const handleSendTestPush = useCallback(async () => {
+    const pushMgr = pushManagerRef.current;
+    if (pushMgr) {
+      await pushMgr.sendTestPush();
+    }
+  }, []);
+
   const handleSelectAudioOutput = useCallback(async (sinkId) => {
-    selectedAudioOutputIdRef.current = sinkId;
-    setSelectedAudioOutputId(sinkId);
+    const persistedId = saveAudioOutputPreference(
+      currentUserRef.current?.id,
+      sinkId,
+      window.localStorage
+    );
+    selectedAudioOutputIdRef.current = persistedId;
+    setSelectedAudioOutputId(persistedId);
     const audioEl = remoteCallAudioRef.current;
     if (audioEl && typeof audioEl.setSinkId === "function") {
       try {
-        await audioEl.setSinkId(sinkId);
+        await audioEl.setSinkId(persistedId);
       } catch {
         // Ignore OS device switch denial cleanly
       }
@@ -2396,6 +2434,12 @@ window.location.assign(roomLink);
 
             <AiCallPreferencesPanel key={currentUser?.id || token || "anon"} token={token} />
 
+            <MemoryPreferencesSection
+              key={`memory-${currentUser?.id || token || "anon"}`}
+              apiBaseUrl={API_URL}
+              token={token}
+            />
+
             <RingtonePreferencesSection
               key={`ringtone-${currentUser?.id || "anon"}`}
               userId={currentUser?.id || null}
@@ -2410,6 +2454,7 @@ window.location.assign(roomLink);
               onUnlockAudio={() => void ringtoneManagerRef.current?.primeFromUserGesture()}
               onEnableNotifications={handleEnableBackgroundNotifications}
               onDisableNotifications={handleDisableBackgroundNotifications}
+              onSendTestPush={handleSendTestPush}
             />
 
             <button

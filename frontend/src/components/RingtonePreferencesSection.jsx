@@ -15,6 +15,7 @@ export function RingtonePreferencesSection({
   onUnlockAudio,
   onEnableNotifications,
   onDisableNotifications,
+  onSendTestPush,
 }) {
   const prefs =
     ringtoneState?.preferences ||
@@ -34,6 +35,40 @@ export function RingtonePreferencesSection({
 
   const perm = notificationCapabilities?.permission || "unsupported";
   const pushSupported = Boolean(pushState?.pushSupported && notificationCapabilities?.notificationSupported);
+  const backendOutdated = Boolean(pushState?.backendOutdated);
+  const vapidConfigured = pushState?.vapidConfigured;
+
+  let badgeLabel = "NOT ENABLED";
+  if (perm === "unsupported") {
+    badgeLabel = "UNSUPPORTED";
+  } else if (perm === "denied") {
+    badgeLabel = "BLOCKED";
+  } else if (backendOutdated) {
+    badgeLabel = "SERVER UPDATE REQUIRED";
+  } else if (vapidConfigured === false) {
+    badgeLabel = "VAPID NOT CONFIGURED";
+  } else if (perm === "granted") {
+    badgeLabel = pushState?.subscribed ? "PUSH ACTIVE" : "BROWSER GRANTED";
+  }
+
+  let statusDescription =
+    "Receive OS notifications when CallBuddy is in a background tab. Live mic and audio stay in the active CallBuddy window.";
+  if (perm === "unsupported") {
+    statusDescription =
+      "This browser does not expose background Web Push notifications. In-app banners and ringtones will still work when the tab is open.";
+  } else if (perm === "denied") {
+    statusDescription =
+      "Notification permission is blocked in browser settings. Allow notifications for this site to receive background call alerts.";
+  } else if (backendOutdated) {
+    statusDescription =
+      "The connected backend server does not expose the Web Push endpoints yet. Update the backend server to enable background push alerts.";
+  } else if (vapidConfigured === false) {
+    statusDescription =
+      "The backend server has not configured VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY yet. In-app alerts work, but background OS push is inactive.";
+  } else if (perm === "granted" && pushState?.subscribed) {
+    statusDescription =
+      "Background Web Push is active on this device. You can verify delivery at any time with a test alert.";
+  }
 
   return (
     <section
@@ -137,23 +172,10 @@ export function RingtonePreferencesSection({
       <div className="ringtone-notification-card">
         <div className="ringtone-notification-row">
           <span>BACKGROUND CALL NOTIFICATIONS</span>
-          <code className="ringtone-perm-badge">
-            {perm === "granted"
-              ? pushState?.subscribed
-                ? "PUSH ACTIVE"
-                : "BROWSER GRANTED"
-              : perm === "denied"
-              ? "BLOCKED"
-              : perm === "unsupported"
-              ? "UNSUPPORTED"
-              : "NOT ENABLED"}
-          </code>
+          <code className="ringtone-perm-badge">{badgeLabel}</code>
         </div>
 
-        <p className="ai-preferences-explain">
-          Receive OS notifications when CallBuddy is in a background tab. Live mic and audio stay in
-          the active CallBuddy window.
-        </p>
+        <p className="ai-preferences-explain">{statusDescription}</p>
 
         {perm !== "unsupported" && (
           <div className="ringtone-preview-actions">
@@ -161,30 +183,58 @@ export function RingtonePreferencesSection({
               <button
                 type="button"
                 className="ringtone-enable-audio-btn"
-                disabled={Boolean(pushState?.busy) || perm === "denied"}
+                disabled={
+                  Boolean(pushState?.busy) ||
+                  perm === "denied" ||
+                  backendOutdated ||
+                  vapidConfigured === false
+                }
                 onClick={onEnableNotifications}
               >
                 <Bell size={14} />
                 {perm === "denied"
                   ? "ALLOW IN BROWSER SETTINGS"
+                  : backendOutdated
+                  ? "BACKEND UPDATE REQUIRED"
+                  : vapidConfigured === false
+                  ? "SERVER VAPID REQUIRED"
                   : pushState?.busy
                   ? "ENABLING..."
                   : "ENABLE BACKGROUND ALERTS"}
               </button>
             ) : (
               pushSupported && (
-                <button
-                  type="button"
-                  className="ringtone-preview-btn"
-                  disabled={Boolean(pushState?.busy)}
-                  onClick={onDisableNotifications}
-                >
-                  <BellOff size={14} />
-                  {pushState?.busy ? "UPDATING..." : "DISABLE PUSH ALERTS"}
-                </button>
+                <>
+                  {typeof onSendTestPush === "function" && (
+                    <button
+                      type="button"
+                      className="ringtone-preview-btn"
+                      disabled={Boolean(pushState?.busy) || backendOutdated || vapidConfigured === false}
+                      onClick={onSendTestPush}
+                    >
+                      <Bell size={14} />
+                      {pushState?.busy ? "SENDING..." : "SEND TEST PUSH"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ringtone-preview-btn"
+                    disabled={Boolean(pushState?.busy)}
+                    onClick={onDisableNotifications}
+                  >
+                    <BellOff size={14} />
+                    {pushState?.busy ? "UPDATING..." : "DISABLE PUSH ALERTS"}
+                  </button>
+                </>
               )
             )}
           </div>
+        )}
+
+        {pushState?.testStatus && (
+          <p className="ai-pref-notice" role="status">
+            {pushState.testStatus}
+          </p>
         )}
 
         {pushState?.error && (

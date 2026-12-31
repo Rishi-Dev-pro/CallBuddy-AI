@@ -3,7 +3,12 @@ const net = require("node:net");
 const webPush = require("web-push");
 const PushSubscription = require("../models/PushSubscription");
 const { DEVICE_PLATFORMS } = require("../models/Device");
-const { hasDangerousKeys, isPlainObject, validateObjectId } = require("./aiCallLocks");
+const {
+  hasDangerousKeys,
+  isPlainObject,
+  validateObjectId,
+  withScheduleLocks,
+} = require("./aiCallLocks");
 const { isValidDeviceId } = require("./devices");
 
 const PLATFORM_SET = new Set(DEVICE_PLATFORMS);
@@ -357,61 +362,75 @@ function createWebPushService({
       }
     }
 
-    const existing = await PushSubscriptionModel.findOne({ endpoint });
-    if (existing && existing.active !== false && String(existing.userId) !== cleanUserId) {
-      return {
-        ok: false,
-        statusCode: 409,
-        code: "PUSH_ENDPOINT_IN_USE",
-        error: "Push subscription endpoint is currently registered to another account.",
-      };
-    }
+    return withScheduleLocks([`push_sub:${cleanUserId}:${deviceId}`], async () => {
+      const existing = await PushSubscriptionModel.findOne({ endpoint });
+      if (existing && existing.active !== false && String(existing.userId) !== cleanUserId) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "PUSH_ENDPOINT_IN_USE",
+          error: "Push subscription endpoint is currently registered to another account.",
+        };
+      }
 
-    const saved = await PushSubscriptionModel.findOneAndUpdate(
-      {
-        endpoint,
-        $or: [{ userId: cleanUserId }, { active: false }],
-      },
-      {
-        $set: {
+      const saved = await PushSubscriptionModel.findOneAndUpdate(
+        {
+          endpoint,
+          $or: [{ userId: cleanUserId }, { active: false }],
+        },
+        {
+          $set: {
+            userId: cleanUserId,
+            deviceId,
+            platform,
+            endpoint,
+            keys,
+            expiresAt,
+            userAgent: safeUa,
+            active: true,
+            lastFailureCode: null,
+            failureCount: 0,
+          },
+        },
+        { upsert: !existing, returnDocument: "after", runValidators: true }
+      );
+      if (!saved) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "PUSH_ENDPOINT_IN_USE",
+          error: "Push subscription endpoint is currently registered to another account.",
+        };
+      }
+
+      // Replace older endpoints belonging to the exact same (userId, deviceId) pair cleanly
+      try {
+        await PushSubscriptionModel.deleteMany({
           userId: cleanUserId,
           deviceId,
-          platform,
-          endpoint,
-          keys,
-          expiresAt,
-          userAgent: safeUa,
-          active: true,
-          lastFailureCode: null,
-          failureCount: 0,
-        },
-      },
-      { upsert: !existing, returnDocument: "after", runValidators: true }
-    );
-    if (!saved) {
-      return {
-        ok: false,
-        statusCode: 409,
-        code: "PUSH_ENDPOINT_IN_USE",
-        error: "Push subscription endpoint is currently registered to another account.",
-      };
-    }
-
-    // Enforce bounded per-user active subscription count without blocking current save
-    try {
-      const userSubs = await PushSubscriptionModel.find({ userId: cleanUserId, active: true })
-        .sort({ updatedAt: -1 })
-        .select("_id")
-        .lean();
-      if (Array.isArray(userSubs) && userSubs.length > MAX_PUSH_SUBSCRIPTIONS_PER_USER) {
-        const pruneIds = userSubs.slice(MAX_PUSH_SUBSCRIPTIONS_PER_USER).map((s) => s._id);
-        await PushSubscriptionModel.deleteMany({ _id: { $in: pruneIds }, userId: cleanUserId });
+          _id: { $ne: saved._id },
+          endpoint: { $ne: endpoint },
+        });
+      } catch {
+        // Non-fatal cleanup
       }
-    } catch {
-      // Non-fatal pruning
-    }
 
-    return { ok: true, subscription: getSafePushSubscription(saved) };
+      // Enforce bounded per-user active subscription count without blocking current save
+      try {
+        const userSubs = await PushSubscriptionModel.find({ userId: cleanUserId, active: true })
+          .sort({ updatedAt: -1 })
+          .select("_id")
+          .lean();
+        if (Array.isArray(userSubs) && userSubs.length > MAX_PUSH_SUBSCRIPTIONS_PER_USER) {
+          const pruneIds = userSubs.slice(MAX_PUSH_SUBSCRIPTIONS_PER_USER).map((s) => s._id);
+          await PushSubscriptionModel.deleteMany({ _id: { $in: pruneIds }, userId: cleanUserId });
+        }
+      } catch {
+        // Non-fatal pruning
+      }
+
+      return { ok: true, subscription: getSafePushSubscription(saved) };
+    });
   }
 
   async function removeSubscription({ userId, endpoint = "", deviceId = "" }) {
@@ -467,19 +486,23 @@ function createWebPushService({
     };
   }
 
-  async function dispatchPayloadToUser({ userId, payloadObj, ttlSeconds = 30 }) {
+  async function dispatchPayloadToUser({ userId, payloadObj, ttlSeconds = 30, deviceId = "" }) {
     const vapidDetails = getVapidDetailsOrNull();
     if (!vapidDetails) {
-      return { configured: false, attempted: 0, sent: 0, removed: 0 };
+      return { configured: false, attempted: 0, sent: 0, removed: 0, failed: 0 };
     }
     const cleanUserId = validateObjectId(userId);
     if (!cleanUserId) {
-      return { configured: true, attempted: 0, sent: 0, removed: 0 };
+      return { configured: true, attempted: 0, sent: 0, removed: 0, failed: 0 };
     }
 
+    const cleanDeviceId = typeof deviceId === "string" && isValidDeviceId(deviceId.trim())
+      ? deviceId.trim()
+      : "";
     const nowDate = new Date(nowFn());
     const subs = await PushSubscriptionModel.find({
       userId: cleanUserId,
+      ...(cleanDeviceId ? { deviceId: cleanDeviceId } : {}),
       active: true,
       $or: [{ expiresAt: null }, { expiresAt: { $gt: nowDate } }],
     })
@@ -487,18 +510,20 @@ function createWebPushService({
       .lean();
 
     if (!Array.isArray(subs) || subs.length === 0) {
-      return { configured: true, attempted: 0, sent: 0, removed: 0 };
+      return { configured: true, attempted: 0, sent: 0, removed: 0, failed: 0 };
     }
 
     const serialized = JSON.stringify(payloadObj);
     let sent = 0;
     let removed = 0;
+    let failed = 0;
 
     await Promise.allSettled(
       subs.map(async (sub) => {
         try {
           const validEndpoint = validatePushEndpointUrl(sub.endpoint, { env });
           if (!validEndpoint) {
+            failed += 1;
             return;
           }
           if (typeof dnsLookupFn === "function") {
@@ -509,6 +534,7 @@ function createWebPushService({
               resolvedList.length === 0 ||
               resolvedList.some((r) => !isPublicIpAddress(r?.address || ""))
             ) {
+              failed += 1;
               return;
             }
           }
@@ -526,25 +552,125 @@ function createWebPushService({
             }
           );
           sent += 1;
+    if (sub.lastFailureCode || Number(sub.failureCount || 0) > 0) {
+      await PushSubscriptionModel.updateOne(
+        { _id: sub._id },
+        { $set: { lastFailureCode: null, failureCount: 0, lastSuccessAt: new Date(nowFn()) } }
+      ).catch(() => {});
+    } else {
+      await PushSubscriptionModel.updateOne(
+        { _id: sub._id },
+        { $set: { lastSuccessAt: new Date(nowFn()) } }
+      ).catch(() => {});
+    }
         } catch (err) {
           const statusCode = Number(err?.statusCode || err?.status || 0);
           if (statusCode === 404 || statusCode === 410) {
             removed += 1;
             await PushSubscriptionModel.deleteOne({ _id: sub._id }).catch(() => {});
           } else {
+            failed += 1;
             await PushSubscriptionModel.updateOne(
               { _id: sub._id },
               { $set: { lastFailureCode: statusCode || 500 }, $inc: { failureCount: 1 } }
             ).catch(() => {});
             logger?.warn?.(
-              `Web Push delivery error (${statusCode || "network"}) for call ${payloadObj.callId}`
+              `Web Push delivery error (${statusCode || "network"}) for ${payloadObj.callId || payloadObj.type || "notification"}`
             );
           }
         }
       })
     );
 
-    return { configured: true, attempted: subs.length, sent, removed };
+    return { configured: true, attempted: subs.length, sent, removed, failed };
+  }
+
+  async function getUserPushDiagnostics({ userId, deviceId = "" }) {
+    const cleanUserId = validateObjectId(userId);
+    if (!cleanUserId) {
+      return { ok: false, statusCode: 401, code: "UNAUTHENTICATED", error: "Authentication required." };
+    }
+    let cleanDeviceId = "";
+    if (deviceId !== undefined && deviceId !== null && deviceId !== "") {
+      if (typeof deviceId !== "string" || !isValidDeviceId(deviceId.trim())) {
+        return { ok: false, statusCode: 400, code: "INVALID_DEVICE_ID", error: "Invalid deviceId format." };
+      }
+      cleanDeviceId = deviceId.trim();
+    }
+
+    const cfg = resolveVapidConfig(env);
+    const nowDate = new Date(nowFn());
+    const subs = await PushSubscriptionModel.find({
+      userId: cleanUserId,
+      active: true,
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: nowDate } }],
+    })
+      .sort({ updatedAt: -1 })
+      .limit(MAX_PUSH_SUBSCRIPTIONS_PER_USER)
+      .select("_id deviceId lastFailureCode failureCount updatedAt")
+      .lean();
+    const list = Array.isArray(subs) ? subs : [];
+    const scopedList = cleanDeviceId
+      ? list.filter((s) => String(s.deviceId || "") === cleanDeviceId)
+      : list;
+    const deviceSubscribed = cleanDeviceId ? scopedList.length > 0 : list.length > 0;
+    const latestFailureSub = scopedList.find(
+      (s) => s.lastFailureCode !== null && s.lastFailureCode !== undefined
+    );
+    const maxFailureCount = scopedList.reduce(
+      (maxVal, s) => Math.max(maxVal, Number(s.failureCount || 0)),
+      0
+    );
+    const deliveryOperational = Boolean(
+      cfg.configured && scopedList.length > 0 && !latestFailureSub
+    );
+    return {
+      ok: true,
+      diagnostics: {
+        vapidConfigured: cfg.configured,
+        vapidReason: cfg.reason,
+        publicKey: cfg.publicKey,
+        subjectType: cfg.subject
+          ? cfg.subject.startsWith("mailto:")
+            ? "mailto"
+            : "https"
+          : null,
+        activeSubscriptionCount: list.length,
+        deviceSubscribed,
+        lastFailureCode: latestFailureSub ? latestFailureSub.lastFailureCode : null,
+        failureCount: maxFailureCount,
+        deliveryOperational,
+      },
+    };
+  }
+
+  async function sendTestPushNotification({ userId, deviceId = "" }) {
+    const cleanUserId = validateObjectId(userId);
+    if (!cleanUserId) {
+      return { ok: false, statusCode: 401, code: "UNAUTHENTICATED", error: "Authentication required." };
+    }
+    let cleanDeviceId = "";
+    if (deviceId !== undefined && deviceId !== null && deviceId !== "") {
+      if (typeof deviceId !== "string" || !isValidDeviceId(deviceId.trim())) {
+        return { ok: false, statusCode: 400, code: "INVALID_DEVICE_ID", error: "Invalid deviceId format." };
+      }
+      cleanDeviceId = deviceId.trim();
+    }
+    const result = await dispatchPayloadToUser({
+      userId: cleanUserId,
+      deviceId: cleanDeviceId,
+      ttlSeconds: 30,
+      payloadObj: {
+        type: "test_notification",
+        sentAt: new Date(nowFn()).toISOString(),
+        url: "/",
+      },
+    });
+    return {
+      ok: result.configured && result.sent > 0,
+      ...result,
+      deliveryOperational: Boolean(result.configured && result.sent > 0 && result.failed === 0),
+    };
   }
 
   async function sendIncomingCallPush({ call }) {
@@ -588,10 +714,12 @@ function createWebPushService({
 
   return {
     getVapidStatus,
+    getUserPushDiagnostics,
     upsertSubscription,
     removeSubscription,
     sendIncomingCallPush,
     sendTerminalCallPush,
+    sendTestPushNotification,
   };
 }
 

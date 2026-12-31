@@ -187,7 +187,14 @@ export function AiCallPreferencesPanel({ token }) {
       );
     } catch (err) {
       if (activeTokenRef.current !== requestToken) return;
-      setError(err.message || "Could not save AI call privacy settings.");
+      const rawMessage = err?.message || "Could not save AI call privacy settings.";
+      if (rawMessage.includes("Unsupported preference field(s)")) {
+        setError(
+          `${rawMessage} Your connected backend server is running an older API version that needs to be updated to persist consent and transcript preferences.`
+        );
+      } else {
+        setError(rawMessage);
+      }
     } finally {
       if (activeTokenRef.current === requestToken) {
         setSaving(false);
