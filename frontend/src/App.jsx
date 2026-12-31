@@ -10,6 +10,7 @@ import {
   Clock3,
   Cpu,
   FileText,
+  History,
   LogOut,
   Mail,
   Mic,
@@ -28,7 +29,9 @@ import {
 import "./App.css";
 import { API_URL, PUBLIC_APP_URL } from "./config/api";
 import { CALL_STATES, createCallStudioController } from "./services/callStudioController";
+import { createCallHistoryController } from "./services/callHistoryController.js";
 import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
+import { CallHistoryDrawer } from "./components/CallHistoryDrawer.jsx";
 import { ScheduledAiCallPanel } from "./components/ScheduledAiCallPanel.jsx";
 import { AiCallPreferencesPanel } from "./components/AiCallPreferencesPanel.jsx";
 import ActionConfirmationCard from "./components/ActionConfirmationCard.jsx";
@@ -156,9 +159,28 @@ function App({ token, currentUser, initialSession, onLogout }) {
   });
 
   const callControllerRef = useRef(null);
+  const historyControllerRef = useRef(null);
   const remoteCallAudioRef = useRef(null);
   const tokenRef = useRef(token);
   const currentUserRef = useRef(currentUser);
+  const onLogoutRef = useRef(onLogout);
+  const [callHistoryState, setCallHistoryState] = useState({
+    isOpen: false,
+    callerTypeFilter: "all",
+    directionFilter: "all",
+    calls: [],
+    filteredCalls: [],
+    hasMore: false,
+    nextCursor: null,
+    loading: false,
+    loadingMore: false,
+    listError: "",
+    selectedCallId: null,
+    detailLoading: false,
+    detailError: "",
+    selectedDetail: null,
+    transcriptState: { status: "idle" },
+  });
 
   const authHeaders = useMemo(
     () => ({
@@ -189,7 +211,35 @@ function App({ token, currentUser, initialSession, onLogout }) {
   useEffect(() => {
     tokenRef.current = token;
     currentUserRef.current = currentUser;
-  }, [token, currentUser]);
+    onLogoutRef.current = onLogout;
+  }, [token, currentUser, onLogout]);
+
+  useEffect(() => {
+    if (!token || !currentUser?.id) {
+      historyControllerRef.current?.destroy?.();
+      historyControllerRef.current = null;
+      return undefined;
+    }
+
+    const historyCtrl = createCallHistoryController({
+      getAuthToken: () => tokenRef.current,
+      getCurrentUserId: () => currentUserRef.current?.id || null,
+      onAuthExpired: () => {
+        onLogoutRef.current?.();
+      },
+      onStateChange: (nextState) => {
+        setCallHistoryState(nextState);
+      },
+    });
+    historyControllerRef.current = historyCtrl;
+
+    return () => {
+      historyCtrl.destroy();
+      if (historyControllerRef.current === historyCtrl) {
+        historyControllerRef.current = null;
+      }
+    };
+  }, [token, currentUser?.id]);
 
   useEffect(() => {
     sessionIdRef.current = sessionId;
@@ -251,6 +301,7 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const railItems = [
     { icon: Bot, label: "Chat", key: "chat" },
     { icon: PhoneCall, label: "Call Studio", key: "calls" },
+    { icon: History, label: "Call History", key: "call-history" },
     { icon: Cpu, label: "Memory", key: "memory" },
     { icon: ShieldCheck, label: "Actions", key: "actions" },
     { icon: Archive, label: "Archive", key: "archive" },
@@ -1029,6 +1080,7 @@ window.location.assign(roomLink);
       setIsMemoryOpen(false);
       setIsActionsOpen(false);
       setIsSettingsOpen(false);
+      historyControllerRef.current?.closeDrawer();
       return;
     }
 
@@ -1039,6 +1091,21 @@ window.location.assign(roomLink);
       setIsMemoryOpen(false);
       setIsActionsOpen(false);
       setIsSettingsOpen(false);
+      historyControllerRef.current?.closeDrawer();
+      return;
+    }
+
+    if (itemKey === "call-history") {
+      setIsArchiveOpen(false);
+      setIsVoiceArchiveOpen(false);
+      setIsMemoryOpen(false);
+      setIsActionsOpen(false);
+      setIsSettingsOpen(false);
+      if (historyControllerRef.current?.getState()?.isOpen) {
+        historyControllerRef.current?.closeDrawer();
+      } else {
+        void historyControllerRef.current?.openDrawer();
+      }
       return;
     }
 
@@ -1049,6 +1116,7 @@ window.location.assign(roomLink);
       setIsMemoryOpen(false);
       setIsActionsOpen(false);
       setIsSettingsOpen(false);
+      historyControllerRef.current?.closeDrawer();
       loadSessions();
       return;
     }
@@ -1060,6 +1128,7 @@ window.location.assign(roomLink);
       setIsMemoryOpen(false);
       setIsActionsOpen(false);
       setIsSettingsOpen(false);
+      historyControllerRef.current?.closeDrawer();
       loadVoiceRooms();
       return;
     }
@@ -1071,6 +1140,7 @@ window.location.assign(roomLink);
       setIsVoiceArchiveOpen(false);
       setIsActionsOpen(false);
       setIsSettingsOpen(false);
+      historyControllerRef.current?.closeDrawer();
       return;
     }
 
@@ -1081,6 +1151,7 @@ window.location.assign(roomLink);
       setIsVoiceArchiveOpen(false);
       setIsMemoryOpen(false);
       setIsSettingsOpen(false);
+      historyControllerRef.current?.closeDrawer();
       void loadAllActionsHistory();
       return;
     }
@@ -1091,6 +1162,7 @@ window.location.assign(roomLink);
       setIsVoiceArchiveOpen(false);
       setIsMemoryOpen(false);
       setIsActionsOpen(false);
+      historyControllerRef.current?.closeDrawer();
     }
   };
 
@@ -1184,6 +1256,7 @@ window.location.assign(roomLink);
             <button
               className={`rail-button ${
                 activeView === key ||
+                (key === "call-history" && callHistoryState.isOpen) ||
                 (key === "archive" && isArchiveOpen) ||
                 (key === "voice-archive" && isVoiceArchiveOpen) ||
                 (key === "memory" && isMemoryOpen) ||
@@ -1367,7 +1440,17 @@ window.location.assign(roomLink);
                 BACK TO CONVERSATION
               </button>
 
-              <span>CALL STUDIO / DEMO MODE</span>
+              <div className="call-studio-topline-actions">
+                <button
+                  type="button"
+                  className="call-studio-history-btn"
+                  onClick={() => handleRailClick("call-history")}
+                >
+                  <History size={14} />
+                  CALL HISTORY
+                </button>
+                <span>CALL STUDIO / DEMO MODE</span>
+              </div>
             </div>
 
             <div className="call-studio-grid">
@@ -1492,6 +1575,7 @@ window.location.assign(roomLink);
                   token={token}
                   currentUser={currentUser}
                   onOpenPreferences={() => setIsSettingsOpen(true)}
+                  onOpenCallHistory={(callId) => void historyControllerRef.current?.openCallById(callId)}
                   refreshSignal={reconnectSeq}
                 />
               </div>
@@ -1951,6 +2035,22 @@ window.location.assign(roomLink);
         </div>
       )}
 
+      <CallHistoryDrawer
+        historyState={callHistoryState}
+        onClose={() => historyControllerRef.current?.closeDrawer()}
+        onRefresh={() => void historyControllerRef.current?.reload()}
+        onTypeFilterChange={(type) => void historyControllerRef.current?.setCallerTypeFilter(type)}
+        onDirectionFilterChange={(dir) => historyControllerRef.current?.setDirectionFilter(dir)}
+        onLoadMore={() => void historyControllerRef.current?.loadMore()}
+        onSelectCall={(callId) => void historyControllerRef.current?.selectCall(callId)}
+        onClearSelectedCall={() => historyControllerRef.current?.clearSelectedCall()}
+        onRefreshDetail={() => void historyControllerRef.current?.refreshSelectedDetail()}
+        onRetryTranscript={() => void historyControllerRef.current?.reloadTranscript()}
+        onRequestDeleteTranscript={() => historyControllerRef.current?.openDeleteConfirmation()}
+        onCancelDeleteTranscript={() => historyControllerRef.current?.cancelDeleteConfirmation()}
+        onConfirmDeleteTranscript={() => void historyControllerRef.current?.confirmDeleteTranscript()}
+      />
+
       {isSettingsOpen && (
         <div className="settings-overlay" onClick={() => setIsSettingsOpen(false)}>
           <aside
@@ -2013,7 +2113,7 @@ window.location.assign(roomLink);
               </div>
             </div>
 
-            <AiCallPreferencesPanel token={token} />
+            <AiCallPreferencesPanel key={currentUser?.id || token || "anon"} token={token} />
 
             <button
               className="logout-button"
@@ -2025,6 +2125,7 @@ window.location.assign(roomLink);
 
                 if (confirmed) {
                   callControllerRef.current?.destroy({ reason: "peer_disconnected" });
+                  historyControllerRef.current?.resetForAccountChange();
                   onLogout();
                 }
               }}

@@ -211,8 +211,41 @@ test("API adapters handle discovery search, schedule create/list/cancel, AI_CALL
   assert.equal(disabledPatch.aiCallsEnabled, false);
   assert.equal(disabledPatch.permissionMode, "disabled");
   assert.equal(disabledPatch.maxCallsPerDay, 20);
+  assert.equal(disabledPatch.recordTranscript, false);
+  assert.equal(disabledPatch.shareTranscriptWithSender, false);
   assert.equal(disabledPatch.quietHours.startMinute, 22 * 60 + 30);
   assert.equal(disabledPatch.quietHours.endMinute, 7 * 60 + 15);
   assert.deepEqual(disabledPatch.allowedSenderTags, ["@alex"]);
   assert.deepEqual(disabledPatch.blockedSenderTags, ["@spamer_1"]);
+
+  // Independent H2 transcript consent toggles: enabling one never enables the other
+  const recordOnlyPatch = buildPreferencesPatchPayload({
+    recordTranscript: true,
+    shareTranscriptWithSender: false,
+  });
+  assert.equal(recordOnlyPatch.recordTranscript, true);
+  assert.equal(recordOnlyPatch.shareTranscriptWithSender, false);
+
+  const shareOnlyPatch = buildPreferencesPatchPayload({
+    recordTranscript: false,
+    shareTranscriptWithSender: true,
+  });
+  assert.equal(shareOnlyPatch.recordTranscript, false);
+  assert.equal(shareOnlyPatch.shareTranscriptWithSender, true);
+
+  // Failed preference PATCH surfaces error cleanly without returning fake updated preferences
+  mockResponse = {
+    ok: false,
+    status: 500,
+    json: async () => ({ code: "PREFS_UNAVAILABLE", error: "Could not update AI call preferences." }),
+  };
+  await assert.rejects(
+    updateAiCallPreferencesRequest({
+      token: "t1",
+      baseUrl: "http://127.0.0.1:5000",
+      updates: { recordTranscript: true },
+      fetchImpl: fakeFetch,
+    }),
+    (err) => err.status === 500 && /Could not update/i.test(err.message)
+  );
 });

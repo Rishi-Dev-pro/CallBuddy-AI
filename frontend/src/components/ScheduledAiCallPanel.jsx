@@ -47,6 +47,7 @@ export function ScheduledAiCallPanel({
   token,
   currentUser,
   onOpenPreferences,
+  onOpenCallHistory,
   refreshSignal = 0,
 }) {
   const detectedTimezone = useMemo(() => detectLocalTimezone(), []);
@@ -607,17 +608,29 @@ export function ScheduledAiCallPanel({
                       </p>
                     )}
 
-                  {cancellable && (
+                  {(cancellable || (item.callSessionId && onOpenCallHistory)) && (
                     <div className="scheduled-call-item-actions">
-                      <button
-                        type="button"
-                        className="call-action-reject"
-                        disabled={cancellingId === item.id}
-                        onClick={() => void handleCancelCall(item.id)}
-                      >
-                        <Trash2 size={13} />
-                        {cancellingId === item.id ? "CANCELLING..." : "CANCEL SCHEDULE"}
-                      </button>
+                      {item.callSessionId && onOpenCallHistory && (
+                        <button
+                          type="button"
+                          className="call-action-studio"
+                          onClick={() => onOpenCallHistory(item.callSessionId)}
+                        >
+                          <FileText size={13} />
+                          VIEW CALL &amp; TRANSCRIPT
+                        </button>
+                      )}
+                      {cancellable && (
+                        <button
+                          type="button"
+                          className="call-action-reject"
+                          disabled={cancellingId === item.id}
+                          onClick={() => void handleCancelCall(item.id)}
+                        >
+                          <Trash2 size={13} />
+                          {cancellingId === item.id ? "CANCELLING..." : "CANCEL SCHEDULE"}
+                        </button>
+                      )}
                     </div>
                   )}
                 </article>

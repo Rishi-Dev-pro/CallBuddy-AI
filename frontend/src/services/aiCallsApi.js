@@ -154,6 +154,8 @@ export function buildPreferencesPatchPayload(draft = {}) {
     allowedCategories: Array.isArray(draft.allowedCategories) ? [...draft.allowedCategories] : [],
     maxCallsPerDay: clampedMax,
     recordSummary: Boolean(draft.recordSummary),
+    recordTranscript: Boolean(draft.recordTranscript),
+    shareTranscriptWithSender: Boolean(draft.shareTranscriptWithSender),
     allowedSenderTags: normalizePreferenceTagList(draft.allowedSenderTags),
     blockedSenderTags: normalizePreferenceTagList(draft.blockedSenderTags),
     quietHours: {
@@ -254,6 +256,7 @@ async function apiFetchJson({
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
+    ...(method === "GET" ? { cache: "no-store" } : {}),
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
 

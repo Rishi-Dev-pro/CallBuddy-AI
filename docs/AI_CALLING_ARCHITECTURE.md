@@ -215,13 +215,14 @@ All three platforms share one `User._id`, `@tag`, MongoDB, Express REST API, Soc
 - **Task 4.2 (Completed):** Authenticated REST APIs (`POST/GET/DELETE /api/ai-calls`, `GET /api/ai-calls/:id`, `GET/PATCH /api/ai-calls/preferences`), explicit opt-in default (`aiCallsEnabled: false`) + compatibility guard, durable `aiCallWorker.js` polling loop, and Call Studio scheduling + recipient privacy UI.
 - **Task 4.3 (Completed):** Headless `werift` WebRTC AI Media Peer + pluggable Server TTS (`aiTextToSpeech.js`) + AI `CallSession` integration (`callerType: "ai"`, `onBehalfOfUserId`, `aiMediaBridge.js`) + real-time AI conversation engine (`aiSpeechRecognition.js` -> Groq LLM -> TTS -> Opus RTP with barge-in) + live UI status controls.
 - **Task 4.4 / Phase 4+ (Next Pending):** End-to-end physical-device cross-network scheduled AI call QA, hosted TURN relay provisioning/verification across cellular NATs, and background push dispatch (`FCM` / WNS / Web Push).
-- **Phase 9.1 — H2 (Implemented in Working Tree; Backend Infrastructure Only):** Consent-governed persistent AI call transcripts (`AiCallTranscript`, `aiCallTranscripts.js`).
+- **Phase 9.1 — H2 (Committed `aebccd4`):** Consent-governed persistent AI call transcripts (`AiCallTranscript`, `aiCallTranscripts.js`).
+- **Phase 9.1 — H3 (Implemented in Working Tree; Frontend Experience):** Unified Call History drawer, human & AI Call Detail panel, AI Transcript Viewer, recipient-only deletion flow, and independent transcript consent preferences (`CallHistoryDrawer.jsx`, `AiTranscriptViewer.jsx`, `AiCallPreferencesPanel.jsx`, `callHistoryApi.js`, `callHistoryController.js`).
 
 ---
 
-## 11. Consent-Governed Transcript Persistence (`Phase 9.1 H2 — Backend Only`)
+## 11. Consent-Governed Transcript Persistence (`Phase 9.1 H2 — Backend`)
 
-Frontend transcript viewer UI and consent toggle controls belong to **H3** and do not exist yet.
+Backend transcript storage and authorization enforcement live in `AiCallTranscript.js`, `aiCallTranscripts.js`, `aiConversationEngine.js`, `aiMediaExecutor.js`, and `routes/aiCalls.js`.
 
 - **Independent Opt-In Preferences (`AiCallPreferences`):**
   - `recordTranscript: false` (default) controls persistent capture independently of `recordSummary: false`.
@@ -249,4 +250,24 @@ Frontend transcript viewer UI and consent toggle controls belong to **H3** and d
   - `DELETE /api/ai-calls/:id/transcript` allows only the authorized recipient (`recipientId`) to delete the `AiCallTranscript` document (`404` otherwise), leaving `CallSession` history and `ScheduledAiCall` intact.
 - **Retention Configuration:**
   - Defaults to `AI_TRANSCRIPT_RETENTION_DAYS=30` (clamped `1..365`, conservative product default—not a legal retention guarantee), enforced deterministically at query time (`expiresAt > now`) and via MongoDB TTL index `{ expiresAt: 1 }, { expireAfterSeconds: 0 }`.
-- **Known Limitations:** Single-process in-memory queue (`SIGTERM` flush runs during graceful shutdown, while `SIGKILL` leaves partial turns already saved up to the crash with `persistenceState: "active"`); frontend UI/toggles remain pending in H3.
+- **Backend Known Limitations:** Single-process in-memory queue (`SIGTERM` flush runs during graceful shutdown, while `SIGKILL` leaves partial turns already saved up to the crash with `persistenceState: "active"`).
+
+---
+
+## 12. Unified Call History, Details & Transcript Frontend (`Phase 9.1 H3`)
+
+- **Architecture (`CallHistoryDrawer.jsx`, `AiTranscriptViewer.jsx`, `callHistoryApi.js`, `callHistoryController.js`):**
+  - `createCallHistoryController()` manages cursor-paginated history state, type/direction filtering, terminal call detail caching, AI transcript viewing, and deletion confirmation strictly in memory — instantiated in `App.jsx` per `(token, currentUser.id)` lifecycle and wiped immediately on account switch, logout, or `401` expiration.
+  - Uses existing Archive / Voice Archive overlay styling (`App.css`) and links directly from `.mode-rail` (`Call History`), `Call Studio`, and `ScheduledAiCallPanel` (`VIEW CALL & TRANSCRIPT` when `callSessionId` exists).
+- **API Integration:**
+  - `GET /api/calls/history`: `callerType=all|human|ai`, `cursor`, `limit <= 50` (`hasMore`, `nextCursor`, client page deduplication by canonical `id`, overlapping `loadMore` prevention, `AbortController` + sequence-number stale-response rejection).
+  - `GET /api/calls/:id`: authoritative participant/sponsor/recipient detail (`viewerRole`), honest `durationSeconds` (`null` never fabricated), timeline timestamps, and linked `scheduledCall` hydration.
+  - `GET /api/ai-calls/:id/transcript`: fetched with `{ cache: "no-store" }`; never cached in `localStorage`, URL params, or detail caches.
+  - `DELETE /api/ai-calls/:id/transcript`: triggered only after explicit inline confirmation by `viewerRole === "recipient"`, handling `200` and already-deleted `404` gracefully while leaving `CallSession` intact.
+  - `GET` / `PATCH /api/ai-calls/preferences`: exposes independent `recordTranscript` and `shareTranscriptWithSender` checkboxes (both default `false`, decoupled, explicit note that consent is snapshotted at call start, and visible saved server-state summary unaffected by failed PATCHes).
+- **UI Authorization Assumptions & Security:**
+  - Frontend never relies on client-side IDs or UI state for authorization; backend uniform `404`/`403` responses render honest unavailable states without guessing whether recording was disabled, unshared, expired, or deleted.
+  - Transcript turns render exclusively as plain React text (never HTML), exclude `cancelled_before_playback`, and distinguish `playback_submitted` (`SUBMITTED · UNCONFIRMED`) from `played` (`PLAYED`).
+- **Frontend Known Limitations:**
+  - Backend `/api/calls/history` supports server-side `callerType` and `status` filtering but does not provide a `direction` query parameter; therefore `Incoming` / `Outgoing` direction filtering filters fetched pages client-side by `viewerRole` (`callee`/`recipient` vs `caller`/`sponsor`), with `Load More` remaining available whenever `hasMore` is `true`.
+  - Pre-call scheduled AI entries that have never initiated a `CallSession` remain in `ScheduledAiCallPanel` (`GET /api/ai-calls`) rather than `/api/calls/history`.

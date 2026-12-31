@@ -235,6 +235,7 @@ function RootRouter() {
 
   return (
     <App
+      key={authState.user.id || authState.token}
       token={authState.token}
       currentUser={authState.user}
       initialSession={authState.session}

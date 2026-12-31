@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ShieldCheck, X } from "lucide-react";
 import {
   AI_CALL_CATEGORIES,
@@ -24,15 +24,21 @@ export function AiCallPreferencesPanel({ token }) {
   const timezoneOptions = useMemo(() => getTimezoneOptions(), []);
 
   const [loading, setLoading] = useState(Boolean(token));
+  const [hasLoadedFromServer, setHasLoadedFromServer] = useState(false);
+  const [loadedToken, setLoadedToken] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const activeTokenRef = useRef(token);
 
   const [aiCallsEnabled, setAiCallsEnabled] = useState(false);
   const [permissionMode, setPermissionMode] = useState("anyone");
   const [timezone, setTimezone] = useState(detectedTimezone);
   const [maxCallsPerDay, setMaxCallsPerDay] = useState(3);
   const [recordSummary, setRecordSummary] = useState(false);
+  const [recordTranscript, setRecordTranscript] = useState(false);
+  const [shareTranscriptWithSender, setShareTranscriptWithSender] = useState(false);
+  const [savedConsentState, setSavedConsentState] = useState(null);
   const [allowedCategories, setAllowedCategories] = useState(["reminder", "check_in", "custom"]);
   const [quietHoursEnabled, setQuietHoursEnabled] = useState(false);
   const [quietHoursStartTime, setQuietHoursStartTime] = useState("22:00");
@@ -43,13 +49,23 @@ export function AiCallPreferencesPanel({ token }) {
   const [allowTagInput, setAllowTagInput] = useState("");
   const [blockTagInput, setBlockTagInput] = useState("");
 
-  const applyServerPreferences = (prefs) => {
+  const applyServerPreferences = useCallback((prefs, sourceToken = token) => {
     if (!prefs) return;
     setAiCallsEnabled(Boolean(prefs.aiCallsEnabled));
     setPermissionMode(prefs.permissionMode || "anyone");
     setTimezone(prefs.timezone || "UTC");
     setMaxCallsPerDay(Number.isFinite(prefs.maxCallsPerDay) ? prefs.maxCallsPerDay : 3);
     setRecordSummary(Boolean(prefs.recordSummary));
+    const savedRecordTranscript = Boolean(prefs.recordTranscript === true);
+    const savedShareTranscript = Boolean(prefs.shareTranscriptWithSender === true);
+    setRecordTranscript(savedRecordTranscript);
+    setShareTranscriptWithSender(savedShareTranscript);
+    setSavedConsentState({
+      recordTranscript: savedRecordTranscript,
+      shareTranscriptWithSender: savedShareTranscript,
+    });
+    setLoadedToken(sourceToken || null);
+    setHasLoadedFromServer(true);
     setAllowedCategories(
       Array.isArray(prefs.allowedCategories) ? prefs.allowedCategories : ["reminder", "check_in", "custom"]
     );
@@ -58,25 +74,50 @@ export function AiCallPreferencesPanel({ token }) {
     setQuietHoursEndTime(minutesToTimeInput(prefs.quietHours?.endMinute ?? 420));
     setAllowedSenderTags(extractTagsFromProfiles(prefs.allowedSenders));
     setBlockedSenderTags(extractTagsFromProfiles(prefs.blockedSenders));
+  }, [token]);
+
+  const handleRetryLoad = async () => {
+    if (!token) return;
+    const requestToken = token;
+    setLoading(true);
+    setError("");
+    try {
+      const res = await getAiCallPreferencesRequest({ token: requestToken });
+      if (activeTokenRef.current !== requestToken) return;
+      applyServerPreferences(res.preferences, requestToken);
+      setError("");
+    } catch (err) {
+      if (activeTokenRef.current !== requestToken) return;
+      setHasLoadedFromServer(false);
+      setLoadedToken(null);
+      setError(err.message || "Could not load AI call privacy settings.");
+    } finally {
+      if (activeTokenRef.current === requestToken) {
+        setLoading(false);
+      }
+    }
   };
 
   useEffect(() => {
+    activeTokenRef.current = token;
     if (!token) return undefined;
+    const requestToken = token;
     let cancelled = false;
 
-    getAiCallPreferencesRequest({ token })
+    getAiCallPreferencesRequest({ token: requestToken })
       .then((res) => {
-        if (cancelled) return;
-        applyServerPreferences(res.preferences);
+        if (cancelled || activeTokenRef.current !== requestToken) return;
+        applyServerPreferences(res.preferences, requestToken);
         setError("");
       })
       .catch((err) => {
-        if (!cancelled) {
-          setError(err.message || "Could not load AI call privacy settings.");
-        }
+        if (cancelled || activeTokenRef.current !== requestToken) return;
+        setHasLoadedFromServer(false);
+        setLoadedToken(null);
+        setError(err.message || "Could not load AI call privacy settings.");
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && activeTokenRef.current === requestToken) {
           setLoading(false);
         }
       });
@@ -84,7 +125,10 @@ export function AiCallPreferencesPanel({ token }) {
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [applyServerPreferences, token]);
+
+  const isLoadedForToken = Boolean(token) && hasLoadedFromServer && loadedToken === token;
+  const visibleSavedConsent = isLoadedForToken ? savedConsentState : null;
 
   const toggleCategory = (categoryValue) => {
     setNotice("");
@@ -111,8 +155,9 @@ export function AiCallPreferencesPanel({ token }) {
 
   const handleSave = async (event) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || !isLoadedForToken || !token) return;
 
+    const requestToken = token;
     setSaving(true);
     setError("");
     setNotice("");
@@ -124,23 +169,29 @@ export function AiCallPreferencesPanel({ token }) {
         allowedCategories,
         maxCallsPerDay: Number(maxCallsPerDay),
         recordSummary,
+        recordTranscript,
+        shareTranscriptWithSender,
         allowedSenderTags,
         blockedSenderTags,
         quietHoursEnabled,
         quietHoursStartTime,
         quietHoursEndTime,
       });
-      const res = await updateAiCallPreferencesRequest({ token, updates });
-      applyServerPreferences(res.preferences);
+      const res = await updateAiCallPreferencesRequest({ token: requestToken, updates });
+      if (activeTokenRef.current !== requestToken) return;
+      applyServerPreferences(res.preferences, requestToken);
       setNotice(
         res.preferences?.aiCallsEnabled
           ? "Saved. Scheduled CallBuddy AI calls are now opted in with your consent rules."
           : "Saved. Scheduled AI calls remain disabled—pending AI calls will be blocked at execution time."
       );
     } catch (err) {
+      if (activeTokenRef.current !== requestToken) return;
       setError(err.message || "Could not save AI call privacy settings.");
     } finally {
-      setSaving(false);
+      if (activeTokenRef.current === requestToken) {
+        setSaving(false);
+      }
     }
   };
 
@@ -181,6 +232,19 @@ export function AiCallPreferencesPanel({ token }) {
 
       {loading ? (
         <p className="tag-search-state">LOADING AI PRIVACY PREFERENCES...</p>
+      ) : !isLoadedForToken ? (
+        <div className="ai-pref-unavailable-box">
+          <p className="tag-search-state">
+            SAVED SETTINGS COULD NOT BE LOADED. SAVING IS DISABLED TO PROTECT EXISTING CONSENT RULES.
+          </p>
+          <button
+            type="button"
+            className="call-action-studio"
+            onClick={() => void handleRetryLoad()}
+          >
+            RETRY LOADING SETTINGS
+          </button>
+        </div>
       ) : (
         <>
           <label className="ai-pref-toggle-row">
@@ -270,6 +334,77 @@ export function AiCallPreferencesPanel({ token }) {
               }}
             />
           </label>
+
+          <div className="ai-pref-consent-group">
+            <div className="ai-pref-consent-heading">
+              <span>AI CALL TRANSCRIPT CONSENT (DISABLED BY DEFAULT)</span>
+              {visibleSavedConsent ? (
+                <small>
+                  SAVED: RECORD{" "}
+                  <b>{visibleSavedConsent.recordTranscript ? "ON" : "OFF"}</b> · SHARE{" "}
+                  <b>{visibleSavedConsent.shareTranscriptWithSender ? "ON" : "OFF"}</b>
+                  {(recordTranscript !== visibleSavedConsent.recordTranscript ||
+                    shareTranscriptWithSender !== visibleSavedConsent.shareTranscriptWithSender) && (
+                    <button
+                      type="button"
+                      className="ai-pref-revert-btn"
+                      onClick={() => {
+                        setRecordTranscript(visibleSavedConsent.recordTranscript);
+                        setShareTranscriptWithSender(visibleSavedConsent.shareTranscriptWithSender);
+                        setError("");
+                        setNotice("");
+                      }}
+                    >
+                      REVERT UNSAVED
+                    </button>
+                  )}
+                </small>
+              ) : (
+                <small>SAVED ON SERVER: UNAVAILABLE</small>
+              )}
+            </div>
+
+            <label className="ai-pref-toggle-row">
+              <div>
+                <span>RECORD AI CALL TRANSCRIPT</span>
+                <small className="ai-pref-subnote">
+                  Allow CallBuddy to persist the conversation transcript for authorized viewing
+                  within the retention window.
+                </small>
+              </div>
+              <input
+                type="checkbox"
+                checked={recordTranscript}
+                onChange={(e) => {
+                  setRecordTranscript(e.target.checked);
+                  setNotice("");
+                }}
+              />
+            </label>
+
+            <label className="ai-pref-toggle-row">
+              <div>
+                <span>SHARE AI CALL TRANSCRIPT WITH SENDER</span>
+                <small className="ai-pref-subnote">
+                  Allow the sender/sponsor to read transcripts only when transcript recording is
+                  also enabled.
+                </small>
+              </div>
+              <input
+                type="checkbox"
+                checked={shareTranscriptWithSender}
+                onChange={(e) => {
+                  setShareTranscriptWithSender(e.target.checked);
+                  setNotice("");
+                }}
+              />
+            </label>
+
+            <p className="ai-pref-subnote">
+              Consent choices are independent and are snapshotted when each AI call starts—updating
+              preferences applies to future calls only.
+            </p>
+          </div>
 
           <label className="ai-pref-toggle-row">
             <span>QUIET HOURS ({timezone})</span>
@@ -382,7 +517,7 @@ export function AiCallPreferencesPanel({ token }) {
             </div>
           </div>
 
-          <button type="submit" className="ai-pref-save-btn" disabled={saving}>
+          <button type="submit" className="ai-pref-save-btn" disabled={saving || !isLoadedForToken}>
             {saving ? "SAVING PRIVACY SETTINGS..." : "SAVE AI PRIVACY SETTINGS"}
           </button>
         </>
