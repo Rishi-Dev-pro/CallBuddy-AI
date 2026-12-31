@@ -1,0 +1,93 @@
+export const DEFAULT_RINGTONE_PREFERENCES = Object.freeze({
+  enabled: true,
+  aiDistinctCadence: true,
+  volume: 0.7,
+});
+
+const STORAGE_KEY_PREFIX = "callbuddy_ringtone_prefs_";
+
+export function getRingtonePreferencesStorageKey(userId) {
+  if (userId === null || userId === undefined) return null;
+  const normalized = String(userId).trim();
+  if (!normalized) return null;
+  return `${STORAGE_KEY_PREFIX}${normalized}`;
+}
+
+export function sanitizeRingtoneVolume(value, fallback = DEFAULT_RINGTONE_PREFERENCES.volume) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+    return fallback;
+  }
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) {
+    return fallback;
+  }
+  const clamped = Math.min(1, Math.max(0, numeric));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function sanitizeRingtonePreferences(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  return {
+    enabled:
+      typeof source.enabled === "boolean"
+        ? source.enabled
+        : DEFAULT_RINGTONE_PREFERENCES.enabled,
+    aiDistinctCadence:
+      typeof source.aiDistinctCadence === "boolean"
+        ? source.aiDistinctCadence
+        : DEFAULT_RINGTONE_PREFERENCES.aiDistinctCadence,
+    volume: sanitizeRingtoneVolume(source.volume, DEFAULT_RINGTONE_PREFERENCES.volume),
+  };
+}
+
+function resolveStorage(storage) {
+  if (storage !== undefined) return storage;
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadRingtonePreferences(userId, storage) {
+  const key = getRingtonePreferencesStorageKey(userId);
+  const store = resolveStorage(storage);
+  if (!key || !store || typeof store.getItem !== "function") {
+    return { ...DEFAULT_RINGTONE_PREFERENCES };
+  }
+
+  try {
+    const raw = store.getItem(key);
+    if (!raw) {
+      return { ...DEFAULT_RINGTONE_PREFERENCES };
+    }
+    const parsed = JSON.parse(raw);
+    return sanitizeRingtonePreferences(parsed);
+  } catch {
+    return { ...DEFAULT_RINGTONE_PREFERENCES };
+  }
+}
+
+export function saveRingtonePreferences(userId, nextOrPatch, storage) {
+  const current = loadRingtonePreferences(userId, storage);
+  const patch =
+    nextOrPatch && typeof nextOrPatch === "object" && !Array.isArray(nextOrPatch)
+      ? nextOrPatch
+      : {};
+  const merged = sanitizeRingtonePreferences({
+    ...current,
+    ...patch,
+  });
+
+  const key = getRingtonePreferencesStorageKey(userId);
+  const store = resolveStorage(storage);
+  if (key && store && typeof store.setItem === "function") {
+    try {
+      store.setItem(key, JSON.stringify(merged));
+    } catch {
+      // Ignore storage quota / restricted environment errors safely
+    }
+  }
+
+  return merged;
+}

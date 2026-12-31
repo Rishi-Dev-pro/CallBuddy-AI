@@ -2707,9 +2707,20 @@ textarea:focus-visible {
   background: rgba(183, 255, 54, 0.07);
 }
 
+@keyframes incomingCallPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(58, 157, 255, 0.34);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(58, 157, 255, 0.06);
+  }
+}
+
 .call-stage-card.is-incoming {
   border-color: rgba(58, 157, 255, 0.55);
   background: rgba(58, 157, 255, 0.1);
+  animation: incomingCallPulse 1.8s ease-in-out infinite;
 }
 
 .call-stage-identity {
@@ -2970,6 +2981,7 @@ textarea:focus-visible {
 
 .global-call-banner.state-incoming {
   border-color: rgba(58, 157, 255, 0.72);
+  animation: incomingCallPulse 1.8s ease-in-out infinite;
 }
 
 .global-call-banner.is-ai-call,
@@ -4269,4 +4281,98 @@ textarea:focus-visible {
   padding: 10px;
   border: 1px solid rgba(255, 189, 89, 0.35);
   background: rgba(255, 189, 89, 0.06);
+}
+
+/* Phase 10.1 Incoming Ringtone & Audio Unlock Controls */
+.ringtone-tab-note {
+  display: inline-flex;
+  align-items: center;
+  color: #9bb8d4;
+  font: 10px "DM Mono", monospace;
+  letter-spacing: 0.04em;
+}
+
+.ringtone-audio-blocked-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid rgba(255, 189, 89, 0.45);
+  background: rgba(255, 189, 89, 0.12);
+  color: #ffd996;
+  font: 9px "DM Mono", monospace;
+  letter-spacing: 0.06em;
+}
+
+.ringtone-enable-audio-btn {
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 11px;
+  border: 1px solid rgba(183, 255, 54, 0.55);
+  background: rgba(183, 255, 54, 0.14);
+  color: var(--lime);
+  font: 9px "DM Mono", monospace;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+
+.ringtone-enable-audio-btn:hover {
+  background: rgba(183, 255, 54, 0.24);
+}
+
+.ringtone-volume-field input[type="range"] {
+  padding: 4px 0;
+  accent-color: var(--lime);
+  cursor: pointer;
+}
+
+.ringtone-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ringtone-preview-btn {
+  flex: 1 1 120px;
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid rgba(222, 229, 211, 0.22);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e4edd9;
+  font: 9px "DM Mono", monospace;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+
+.ringtone-preview-btn:hover:not(:disabled) {
+  border-color: rgba(183, 255, 54, 0.45);
+  color: var(--lime);
+}
+
+.ringtone-preview-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ringtone-settings-blocked {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid rgba(255, 189, 89, 0.35);
+  background: rgba(255, 189, 89, 0.08);
+  color: #ffd996;
+  font: 11px/1.4 "Manrope", sans-serif;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .call-stage-card.is-incoming,
+  .global-call-banner.state-incoming {
+    animation: none;
+  }
 }

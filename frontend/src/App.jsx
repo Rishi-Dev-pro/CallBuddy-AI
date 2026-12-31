@@ -30,10 +30,14 @@ import "./App.css";
 import { API_URL, PUBLIC_APP_URL } from "./config/api";
 import { CALL_STATES, createCallStudioController } from "./services/callStudioController";
 import { createCallHistoryController } from "./services/callHistoryController.js";
+import { createRingtoneManager, RINGTONE_STATUS } from "./services/ringtoneManager.js";
+import { loadRingtonePreferences } from "./services/ringtonePreferences.js";
+import { createIncomingCallTitleManager } from "./services/titleAlertManager.js";
 import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
 import { CallHistoryDrawer } from "./components/CallHistoryDrawer.jsx";
 import { ScheduledAiCallPanel } from "./components/ScheduledAiCallPanel.jsx";
 import { AiCallPreferencesPanel } from "./components/AiCallPreferencesPanel.jsx";
+import { RingtonePreferencesSection } from "./components/RingtonePreferencesSection.jsx";
 import ActionConfirmationCard from "./components/ActionConfirmationCard.jsx";
 import { detectLocalTimezone } from "./services/aiCallsApi.js";
 import {
@@ -138,7 +142,7 @@ function App({ token, currentUser, initialSession, onLogout }) {
   const chatRecorderRef = useRef(null);
   const chatRecordChunksRef = useRef([]);
 
-  const [callStateData, setCallStateData] = useState({
+  const [callStateData, setCallStateData] = useState(() => ({
     callState: CALL_STATES.IDLE,
     socketConnected: false,
     searchQuery: "",
@@ -156,9 +160,22 @@ function App({ token, currentUser, initialSession, onLogout }) {
     callError: "",
     notice: "",
     remoteStream: null,
-  });
+    ringtoneState: {
+      mode: "idle",
+      activeCallId: null,
+      activeCallerType: null,
+      playbackStatus: RINGTONE_STATUS.IDLE,
+      autoplayBlocked: false,
+      suppressedByOtherTab: false,
+      audioUnlocked: false,
+      preferences: loadRingtonePreferences(currentUser?.id),
+      isPlaying: false,
+    },
+  }));
 
   const callControllerRef = useRef(null);
+  const ringtoneManagerRef = useRef(null);
+  const titleManagerRef = useRef(null);
   const historyControllerRef = useRef(null);
   const remoteCallAudioRef = useRef(null);
   const tokenRef = useRef(token);
@@ -252,6 +269,14 @@ function App({ token, currentUser, initialSession, onLogout }) {
   useEffect(() => {
     if (!token || !currentUser?.id) return undefined;
 
+    const ringtoneManager = createRingtoneManager({
+      userId: currentUser.id,
+      storage: window.localStorage,
+    });
+    const titleManager = createIncomingCallTitleManager();
+    ringtoneManagerRef.current = ringtoneManager;
+    titleManagerRef.current = titleManager;
+
     const socket = io(API_URL, {
       auth: { token },
       transports: ["websocket", "polling"],
@@ -263,6 +288,8 @@ function App({ token, currentUser, initialSession, onLogout }) {
       getCurrentUser: () => currentUserRef.current,
       socket,
       storage: window.localStorage,
+      ringtoneManager,
+      titleManager,
       onStateChange: (nextState) => {
         setCallStateData(nextState);
       },
@@ -271,10 +298,43 @@ function App({ token, currentUser, initialSession, onLogout }) {
     callControllerRef.current = controller;
     setCallStateData(controller.getState());
 
+    const handleGestureUnlock = () => {
+      const rm = ringtoneManagerRef.current;
+      if (!rm || rm !== ringtoneManager) return;
+      const snapshot = rm.getState();
+      if (
+        (snapshot.audioUnlocked && !snapshot.autoplayBlocked) ||
+        snapshot.playbackStatus === RINGTONE_STATUS.UNSUPPORTED ||
+        !snapshot.preferences?.enabled
+      ) {
+        return;
+      }
+      void rm.primeFromUserGesture();
+    };
+
+    document.addEventListener("pointerdown", handleGestureUnlock, {
+      capture: true,
+      passive: true,
+    });
+    document.addEventListener("keydown", handleGestureUnlock, {
+      capture: true,
+      passive: true,
+    });
+
     return () => {
+      document.removeEventListener("pointerdown", handleGestureUnlock, { capture: true });
+      document.removeEventListener("keydown", handleGestureUnlock, { capture: true });
       controller.destroy({ reason: "peer_disconnected" });
       if (callControllerRef.current === controller) {
         callControllerRef.current = null;
+      }
+      ringtoneManager.destroy();
+      if (ringtoneManagerRef.current === ringtoneManager) {
+        ringtoneManagerRef.current = null;
+      }
+      titleManager.destroy();
+      if (titleManagerRef.current === titleManager) {
+        titleManagerRef.current = null;
       }
       socket.disconnect();
     };
@@ -1189,6 +1249,7 @@ window.location.assign(roomLink);
           onHangup={(reason) => callControllerRef.current?.hangupCall(reason)}
           onDismissError={() => callControllerRef.current?.dismissError()}
           onOpenCallStudio={() => handleRailClick("calls")}
+          onUnlockAudio={() => callControllerRef.current?.unlockRingtoneAudio()}
         />
       )}
 
@@ -1505,6 +1566,7 @@ window.location.assign(roomLink);
                   onToggleMute={() => callControllerRef.current?.toggleMute()}
                   onHangup={(reason) => callControllerRef.current?.hangupCall(reason)}
                   onDismissError={() => callControllerRef.current?.dismissError()}
+                  onUnlockAudio={() => callControllerRef.current?.unlockRingtoneAudio()}
                 />
 
                 <form className="voice-room-create-card" onSubmit={createVoiceRoom}>
@@ -2115,6 +2177,18 @@ window.location.assign(roomLink);
 
             <AiCallPreferencesPanel key={currentUser?.id || token || "anon"} token={token} />
 
+            <RingtonePreferencesSection
+              key={`ringtone-${currentUser?.id || "anon"}`}
+              userId={currentUser?.id || null}
+              ringtoneState={callStateData.ringtoneState}
+              onUpdatePreferences={(patch) => ringtoneManagerRef.current?.updatePreferences(patch)}
+              onStartPreview={({ callerType }) =>
+                void ringtoneManagerRef.current?.startPreview({ callerType })
+              }
+              onStopPreview={() => ringtoneManagerRef.current?.stopPreview()}
+              onUnlockAudio={() => void ringtoneManagerRef.current?.primeFromUserGesture()}
+            />
+
             <button
               className="logout-button"
               type="button"
@@ -2124,6 +2198,8 @@ window.location.assign(roomLink);
                 );
 
                 if (confirmed) {
+                  ringtoneManagerRef.current?.stop({ reason: "resolved", immediate: true });
+                  titleManagerRef.current?.stop();
                   callControllerRef.current?.destroy({ reason: "peer_disconnected" });
                   historyControllerRef.current?.resetForAccountChange();
                   onLogout();

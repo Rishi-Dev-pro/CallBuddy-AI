@@ -10,6 +10,8 @@ import {
   PhoneOff,
   Search,
   UserRound,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import {
@@ -57,6 +59,7 @@ export function GlobalCallBanner({
   onHangup,
   onDismissError,
   onOpenCallStudio,
+  onUnlockAudio,
 }) {
   const {
     callState,
@@ -67,6 +70,7 @@ export function GlobalCallBanner({
     isMuted,
     callError,
     aiCallState,
+    ringtoneState,
   } = callStateData || {};
 
   const showBanner =
@@ -128,10 +132,27 @@ export function GlobalCallBanner({
               ? `${peer.name} (on behalf of ${peer.sponsorTag})`
               : `${peer.name} (${peer.tag})`}
           </strong>
+
+          {callState === CALL_STATES.INCOMING && ringtoneState?.suppressedByOtherTab && (
+            <span className="ringtone-tab-note">Ringing in another CallBuddy tab</span>
+          )}
         </div>
       </div>
 
       <div className="global-call-banner-actions">
+        {callState === CALL_STATES.INCOMING &&
+          ringtoneState?.autoplayBlocked &&
+          typeof onUnlockAudio === "function" && (
+            <button
+              type="button"
+              className="ringtone-enable-audio-btn"
+              onClick={onUnlockAudio}
+              aria-label="Enable ringtone audio alert"
+            >
+              <Volume2 size={14} />
+              ENABLE AUDIO
+            </button>
+          )}
         {callState === CALL_STATES.INCOMING && (
           <>
             <button
@@ -227,6 +248,7 @@ export function CallStudioCallingPanel({
   onToggleMute,
   onHangup,
   onDismissError,
+  onUnlockAudio,
 }) {
   const {
     callState,
@@ -245,6 +267,7 @@ export function CallStudioCallingPanel({
     callError,
     notice,
     aiCallState,
+    ringtoneState,
   } = callStateData;
 
   const isBusy =
@@ -315,10 +338,30 @@ export function CallStudioCallingPanel({
               {peer.isAi && peer.sponsorTag && (
                 <span className="ai-call-pill">ON BEHALF OF {peer.sponsorTag}</span>
               )}
+              {ringtoneState?.suppressedByOtherTab && (
+                <span className="ringtone-tab-note">Ringing in another tab</span>
+              )}
+              {ringtoneState?.autoplayBlocked && (
+                <span className="ringtone-audio-blocked-chip">
+                  <VolumeX size={12} />
+                  RINGTONE MUTED BY BROWSER
+                </span>
+              )}
             </div>
           </div>
 
           <div className="call-stage-actions">
+            {ringtoneState?.autoplayBlocked && typeof onUnlockAudio === "function" && (
+              <button
+                type="button"
+                className="ringtone-enable-audio-btn"
+                onClick={onUnlockAudio}
+                aria-label="Enable ringtone audio alert"
+              >
+                <Volume2 size={14} />
+                ENABLE AUDIO ALERT
+              </button>
+            )}
             <button
               type="button"
               className="call-btn-accept"

@@ -1,5 +1,7 @@
 import { createOneToOneCallRtcClient } from "./oneToOneCallRtc.js";
 import { createTagSearchManager, registerWebBrowserDevice } from "./callDiscoveryService.js";
+import { createRingtoneManager } from "./ringtoneManager.js";
+import { createIncomingCallTitleManager } from "./titleAlertManager.js";
 import {
   CALL_STATES,
   TERMINAL_STATUS_TO_MESSAGE,
@@ -21,6 +23,20 @@ export {
   validateClientSearchQuery,
 };
 
+export const INCOMING_WATCHDOG_MIN_MS = 5000;
+export const INCOMING_WATCHDOG_MAX_MS = 120000;
+export const INCOMING_WATCHDOG_FALLBACK_MS = 35000;
+
+export function computeIncomingWatchdogDelayMs(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return INCOMING_WATCHDOG_FALLBACK_MS;
+  const parsedMs = typeof expiresAt === "number" ? expiresAt : Date.parse(expiresAt);
+  if (!Number.isFinite(parsedMs)) {
+    return INCOMING_WATCHDOG_FALLBACK_MS;
+  }
+  const remainingMs = parsedMs - nowMs;
+  return Math.min(INCOMING_WATCHDOG_MAX_MS, Math.max(INCOMING_WATCHDOG_MIN_MS, remainingMs));
+}
+
 /**
  * Coordinates 1-to-1 CallBuddy @tag calling, presence updates, endpoint ownership,
  * and WebRTC media lifecycle inside Call Studio.
@@ -35,8 +51,23 @@ export function createCallStudioController({
   searchDebounceMs = 250,
   rtcClientFactory = createOneToOneCallRtcClient,
   rtcOptions = {},
+  ringtoneManager = null,
+  titleManager = null,
+  nowFn = () => Date.now(),
+  setTimeoutFn = (...args) => globalThis.setTimeout(...args),
+  clearTimeoutFn = (...args) => globalThis.clearTimeout(...args),
   onStateChange = () => {},
 } = {}) {
+  const ownsRingtoneManager = !ringtoneManager;
+  const resolvedRingtoneManager =
+    ringtoneManager ||
+    createRingtoneManager({
+      userId: getCurrentUser?.()?.id || null,
+      storage,
+    });
+  const ownsTitleManager = !titleManager;
+  const resolvedTitleManager = titleManager || createIncomingCallTitleManager();
+
   let state = {
     callState: CALL_STATES.IDLE,
     socketConnected: Boolean(socket?.connected),
@@ -56,6 +87,7 @@ export function createCallStudioController({
     notice: "",
     remoteStream: null,
     aiCallState: null,
+    ringtoneState: resolvedRingtoneManager.getState(),
   };
 
   let activeEndpointCallId = null;
@@ -73,9 +105,13 @@ export function createCallStudioController({
   let destroyed = false;
   let listenersBound = false;
 
+  let incomingWatchdogTimer = null;
+
   function emitState() {
+    const ringtoneSnapshot = resolvedRingtoneManager.getState();
     onStateChange({
       ...state,
+      ringtoneState: ringtoneSnapshot,
       searchResults: [...state.searchResults],
       presenceByUserId: { ...state.presenceByUserId },
     });
@@ -84,6 +120,45 @@ export function createCallStudioController({
   function updateState(patch) {
     state = { ...state, ...patch };
     emitState();
+  }
+
+  const ringtoneUnsubscribe =
+    typeof resolvedRingtoneManager.subscribe === "function"
+      ? resolvedRingtoneManager.subscribe((nextRingtoneState) => {
+          if (destroyed) return;
+          state = { ...state, ringtoneState: nextRingtoneState };
+          emitState();
+        })
+      : () => {};
+
+  function stopIncomingWatchdog() {
+    if (incomingWatchdogTimer !== null) {
+      clearTimeoutFn(incomingWatchdogTimer);
+      incomingWatchdogTimer = null;
+    }
+  }
+
+  function stopIncomingAlerts({ reason = "resolved" } = {}) {
+    stopIncomingWatchdog();
+    resolvedRingtoneManager.stop?.({ reason });
+    resolvedTitleManager.stop?.();
+  }
+
+  function startIncomingWatchdog(call) {
+    stopIncomingWatchdog();
+    if (destroyed || !call?.id) return;
+    const delayMs = computeIncomingWatchdogDelayMs(call.expiresAt, nowFn());
+    incomingWatchdogTimer = setTimeoutFn(() => {
+      incomingWatchdogTimer = null;
+      if (destroyed) return;
+      if (state.callState !== CALL_STATES.INCOMING || state.activeCall?.id !== call.id) {
+        return;
+      }
+      resetToIdle({
+        notice: TERMINAL_STATUS_TO_MESSAGE.missed,
+        callError: "",
+      });
+    }, delayMs);
   }
 
   function stopDurationTimer() {
@@ -149,6 +224,7 @@ export function createCallStudioController({
   }
 
   function resetToIdle(extraPatch = {}) {
+    stopIncomingAlerts({ reason: "resolved" });
     stopDurationTimer();
     clearEndpointOwnership();
     updateState({
@@ -356,6 +432,15 @@ export function createCallStudioController({
       callError: "",
       notice: "",
     });
+
+    const callerType = call.callerType === "ai" ? "ai" : "human";
+    resolvedTitleManager.start?.({ callerType });
+    startIncomingWatchdog(call);
+    void resolvedRingtoneManager.startIncoming?.({
+      callId: call.id,
+      callerType,
+      expiresAt: call.expiresAt || null,
+    });
   }
 
   function handleCallAccepted(payload) {
@@ -471,6 +556,11 @@ export function createCallStudioController({
     if (destroyed) return;
     hasDisconnectedBefore = true;
     registeredSocketDeviceId = null;
+    if (state.callState === CALL_STATES.INCOMING && state.activeCall?.id) {
+      // Allow reconnect-sync to re-deliver still-active invitations after brief socket drops
+      seenIncomingCallIds.delete(state.activeCall.id);
+    }
+    stopIncomingAlerts({ reason: "resolved" });
     const hadActive = state.callState !== CALL_STATES.IDLE && state.callState !== CALL_STATES.ERROR;
     rtcClient.cleanup();
     stopDurationTimer();
@@ -723,6 +813,7 @@ export function createCallStudioController({
 
     const callId = state.activeCall.id;
     inFlightAcceptCallId = callId;
+    stopIncomingAlerts({ reason: "resolved" });
     updateState({
       callState: CALL_STATES.CONNECTING,
       connectionStatus: "connecting",
@@ -770,6 +861,7 @@ export function createCallStudioController({
       return Promise.resolve({ ok: false });
     }
     const callId = state.activeCall.id;
+    stopIncomingAlerts({ reason: "resolved" });
     updateState({ callState: CALL_STATES.ENDING, connectionStatus: "declining" });
 
     return new Promise((resolve) => {
@@ -845,6 +937,18 @@ export function createCallStudioController({
   function destroy({ reason = "peer_disconnected" } = {}) {
     if (destroyed) return;
     destroyed = true;
+    ringtoneUnsubscribe();
+    stopIncomingWatchdog();
+    if (ownsRingtoneManager) {
+      resolvedRingtoneManager.destroy?.();
+    } else {
+      resolvedRingtoneManager.stop?.({ reason: "resolved", immediate: true });
+    }
+    if (ownsTitleManager) {
+      resolvedTitleManager.destroy?.();
+    } else {
+      resolvedTitleManager.stop?.();
+    }
     searchManager.destroy();
     stopDurationTimer();
     resolvePendingCancelWaiters({ ok: false });
@@ -867,6 +971,7 @@ export function createCallStudioController({
   function getState() {
     return {
       ...state,
+      ringtoneState: resolvedRingtoneManager.getState(),
       searchResults: [...state.searchResults],
       presenceByUserId: { ...state.presenceByUserId },
       rtcState: rtcClient.getState(),
@@ -884,6 +989,7 @@ export function createCallStudioController({
     toggleMute,
     hangupCall,
     dismissError,
+    unlockRingtoneAudio: () => resolvedRingtoneManager.primeFromUserGesture?.(),
     destroy,
     getState,
   };
