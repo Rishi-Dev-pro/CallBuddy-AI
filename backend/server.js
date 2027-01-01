@@ -2693,9 +2693,23 @@ app.post("/api/calls/:id/accept", authRequired, callHttpActionRateLimit, async (
           String(existing.calleeId) === String(req.userId)
         ) {
           if (rawDeviceId && existing.calleeDeviceId === rawDeviceId) {
+            const meta = ownedAcceptedCallSessions.get(String(existing._id));
+            const calleeEndpoint = meta?.endpoints?.callee;
+            const unboundCalleeKey =
+              existing.callerType !== "ai" &&
+              existing.activeOwnerId === SERVER_INSTANCE_ID &&
+              !existing.connectedAt &&
+              meta?.leaseUntil > Date.now() &&
+              !meta.mediaEstablished &&
+              calleeEndpoint &&
+              !calleeEndpoint.socket &&
+              !calleeEndpoint.socketId
+                ? calleeEndpoint.key
+                : null;
             return res.json({
               ok: true,
               idempotent: true,
+              ...(unboundCalleeKey ? { recoveryKey: unboundCalleeKey } : {}),
               call: getSafeCallSession(existing),
             });
           }

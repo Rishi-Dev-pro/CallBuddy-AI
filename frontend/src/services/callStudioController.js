@@ -859,27 +859,38 @@ export function createCallStudioController({
       if (realtimeReady && socket?.connected) {
         return acceptIncomingCall();
       }
+      if (inFlightAcceptCallId) return { ok: false };
       const token = getAuthToken?.();
       const userId = getCurrentUser?.()?.id;
-      const registeredDeviceId =
-        pendingPresenceDeviceId ||
-        (userId && storage
-          ? (await registerWebBrowserDevice({
-              apiBaseUrl,
-              fetchFn,
-              token,
-              userId,
-              storage,
-            })) || getOrCreateWebDeviceId(userId, storage)
-          : "");
-      const res = await postCallNotificationActionRequest({
-        apiBaseUrl,
-        fetchFn,
-        token,
-        callId: normalizedId,
-        action: "accept",
-        deviceId: registeredDeviceId || "",
-      });
+      inFlightAcceptCallId = normalizedId;
+      let res;
+      try {
+        const registeredDeviceId =
+          pendingPresenceDeviceId ||
+          (userId && storage
+            ? (await registerWebBrowserDevice({
+                apiBaseUrl,
+                fetchFn,
+                token,
+                userId,
+                storage,
+              })) || getOrCreateWebDeviceId(userId, storage)
+            : "");
+        if (destroyed) return { ok: false };
+        res = await postCallNotificationActionRequest({
+          apiBaseUrl,
+          fetchFn,
+          token,
+          callId: normalizedId,
+          action: "accept",
+          deviceId: registeredDeviceId || "",
+        });
+      } finally {
+        if (inFlightAcceptCallId === normalizedId) {
+          inFlightAcceptCallId = null;
+        }
+      }
+      if (destroyed) return { ok: false };
       if (!res.ok || !res.call) {
         const msg = translateCallError(res.code, res.error);
         resetToIdle({ callState: CALL_STATES.ERROR, callError: msg });
@@ -891,12 +902,19 @@ export function createCallStudioController({
       updateState({
         callState: CALL_STATES.CONNECTING,
         activeCall: res.call,
+        remoteParticipant: getRemoteParticipantFromCall(res.call, getCurrentUser?.()?.id),
+        isCaller: false,
         connectionStatus: "connecting",
         callError: "",
+        notice: "",
       });
       if (socket?.connected) {
-        await flushPendingPresenceRegister();
-        startWebRtcSession({ call: res.call, isCaller: false });
+        if (res.call.callerType === "ai") {
+          await flushPendingPresenceRegister();
+          startWebRtcSession({ call: res.call, isCaller: false });
+        } else {
+          handleSocketConnect();
+        }
       }
       return { ok: true, call: res.call };
     }
@@ -908,8 +926,8 @@ export function createCallStudioController({
     const call = payload?.call;
     if (destroyed || !call?.id) return;
     const currentUserId = String(getCurrentUser?.()?.id || "");
-    const isCallerSide = Boolean(call.callerId) && String(call.callerId) === currentUserId;
-    const isCalleeSide = String(call.calleeId) === currentUserId;
+    const isCallerSide = Boolean(currentUserId) && Boolean(call.callerId) && String(call.callerId) === currentUserId;
+    const isCalleeSide = Boolean(currentUserId) && Boolean(call.calleeId) && String(call.calleeId) === currentUserId;
 
     if (isCallerSide) {
       if (activeEndpointCallId !== call.id || pendingCancelRequested) return;
@@ -930,6 +948,8 @@ export function createCallStudioController({
     }
 
     if (isCalleeSide && inFlightAcceptCallId !== call.id && activeEndpointCallId !== call.id) {
+      pendingColdStartCallIds.delete(String(call.id).toLowerCase());
+      notificationAdapter?.closeIncomingNotification?.(call.id);
       if (state.activeCall?.id === call.id) {
         resetToIdle({ notice: "Call answered on another device.", callError: "" });
       }
@@ -950,7 +970,19 @@ export function createCallStudioController({
   function handleCallTerminated(payload, terminalType) {
     const call = payload?.call;
     const callId = call?.id || payload?.callId;
-    if (destroyed || !callId || state.activeCall?.id !== callId) return;
+    if (destroyed || !callId) return;
+    const currentUserId = String(getCurrentUser?.()?.id || "");
+    if (
+      currentUserId &&
+      call?.calleeId &&
+      String(call.calleeId) !== currentUserId &&
+      String(call.callerId || "") !== currentUserId
+    ) {
+      return;
+    }
+    pendingColdStartCallIds.delete(String(callId).toLowerCase());
+    notificationAdapter?.closeIncomingNotification?.(callId);
+    if (state.activeCall?.id !== callId) return;
 
     const durationAtEnd = state.durationSeconds;
     const wasConnected = state.callState === CALL_STATES.CONNECTED;
@@ -1111,10 +1143,17 @@ export function createCallStudioController({
               if (state.callState === CALL_STATES.OUTGOING) {
                 updateState({ callState: CALL_STATES.CONNECTING, connectionStatus: "connecting" });
               }
-              if (!active.mediaRequired && !rtcClient.getState()?.activeCallId) {
-                await startWebRtcSession({ call: state.activeCall, isCaller: state.isCaller });
+              if (!active.mediaRequired) {
+                verifyingMedia = false;
+                clearDisconnectGraceTimer();
+                if (state.connectionStatus === "reconnecting") {
+                  updateState({ connectionStatus: "connecting" });
+                }
+                if (!rtcClient.getState()?.activeCallId) {
+                  await startWebRtcSession({ call: state.activeCall, isCaller: state.isCaller });
+                }
+                return;
               }
-              if (!current()) return;
               const flowing = await rtcClient.hasInboundAudio?.(callId);
               if (!current()) return;
               if (!flowing) return failRecovery();

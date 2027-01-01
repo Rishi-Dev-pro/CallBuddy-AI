@@ -631,6 +631,49 @@ test("Pending calls & notification action endpoints enforce auth, ownership, con
       });
       assert.equal(bobDev1Retry.status, 200);
       assert.equal(bobDev1Retry.data.idempotent, true);
+      assert.equal(bobDev1Retry.data.recoveryKey, bobDev1Accept.data.recoveryKey);
+
+      // Binding via call:reconcile rotates the key and prevents subsequent HTTP idempotent retries from leaking it
+      const bobSock = createFakeSocket({
+        id: "s_bob_reconcile_1",
+        token: bobToken,
+        deviceId: "web_bob_device1",
+      });
+      await new Promise((res, rej) => socketAuthMiddleware(bobSock, (e) => (e ? rej(e) : res())));
+      handleSocketConnection(bobSock);
+      const reconcileAck = await new Promise((r) =>
+        bobSock.trigger(
+          "call:reconcile",
+          { activeCallId, recoveryKey: bobDev1Retry.data.recoveryKey },
+          r
+        )
+      );
+      assert.equal(reconcileAck.ok, true);
+      assert.equal(reconcileAck.activeCallState.status, "accepted");
+      assert.equal(reconcileAck.activeCallState.mediaRequired, false);
+      assert.ok(reconcileAck.activeCallState.recoveryKey);
+      assert.notEqual(reconcileAck.activeCallState.recoveryKey, bobDev1Accept.data.recoveryKey);
+
+      const bobDev1PostBindRetry = await jsonReq(baseUrl, `/api/calls/${activeCallId}/accept`, {
+        method: "POST",
+        token: bobToken,
+        body: { deviceId: "web_bob_device1" },
+      });
+      assert.equal(bobDev1PostBindRetry.status, 200);
+      assert.equal(bobDev1PostBindRetry.data.idempotent, true);
+      assert.equal(bobDev1PostBindRetry.data.recoveryKey, undefined);
+
+      // Even after transient socket disconnect (endpoint.socket = null while socketId stays set), HTTP retry must NOT re-expose recoveryKey
+      bobSock.disconnected = true;
+      bobSock.trigger("disconnect", "transport close");
+      const bobDev1DisconnectRetry = await jsonReq(baseUrl, `/api/calls/${activeCallId}/accept`, {
+        method: "POST",
+        token: bobToken,
+        body: { deviceId: "web_bob_device1" },
+      });
+      assert.equal(bobDev1DisconnectRetry.status, 200);
+      assert.equal(bobDev1DisconnectRetry.data.idempotent, true);
+      assert.equal(bobDev1DisconnectRetry.data.recoveryKey, undefined);
 
       // Cannot reject an already accepted call
       const lateReject = await jsonReq(baseUrl, `/api/calls/${activeCallId}/reject`, {

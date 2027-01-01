@@ -183,6 +183,15 @@ async function handlePushEvent(event) {
     return;
   }
 
+  // Push delivery can outlive the invitation's ringing window; fail closed on present-but-malformed expiry.
+  if (payload.expiresAt != null) {
+    const expiresAt = typeof payload.expiresAt === "string" ? Date.parse(payload.expiresAt) : NaN;
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      await closeCallNotifications(callId);
+      return;
+    }
+  }
+
   // Deduplicate existing notification with matching tag AND suppress noisy OS popup if user is focused on app
   if (self.registration?.getNotifications) {
     const existing = await self.registration.getNotifications({ tag: buildCallTag(callId) });
@@ -194,7 +203,7 @@ async function handlePushEvent(event) {
   if (self.clients?.matchAll) {
     const allClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const hasFocusedVisibleClient = allClients.some(
-      (c) => c.focused && c.visibilityState === "visible"
+      (c) => isCallStudioWindowClient(c) && c.focused && c.visibilityState === "visible"
     );
     if (hasFocusedVisibleClient) {
       return;
