@@ -19,7 +19,7 @@ function extractTagsFromProfiles(profiles = []) {
     .filter(Boolean);
 }
 
-export function AiCallPreferencesPanel({ token }) {
+export function AiCallPreferencesPanel({ token, onPreferencesSynced = null }) {
   const detectedTimezone = useMemo(() => detectLocalTimezone(), []);
   const timezoneOptions = useMemo(() => getTimezoneOptions(), []);
 
@@ -30,8 +30,13 @@ export function AiCallPreferencesPanel({ token }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const activeTokenRef = useRef(token);
+  const onPreferencesSyncedRef = useRef(onPreferencesSynced);
+  useEffect(() => {
+    onPreferencesSyncedRef.current = onPreferencesSynced;
+  }, [onPreferencesSynced]);
 
   const [aiCallsEnabled, setAiCallsEnabled] = useState(false);
+  const [inAppNotificationsEnabled, setInAppNotificationsEnabled] = useState(true);
   const [permissionMode, setPermissionMode] = useState("anyone");
   const [timezone, setTimezone] = useState(detectedTimezone);
   const [maxCallsPerDay, setMaxCallsPerDay] = useState(3);
@@ -52,6 +57,7 @@ export function AiCallPreferencesPanel({ token }) {
   const applyServerPreferences = useCallback((prefs, sourceToken = token) => {
     if (!prefs) return;
     setAiCallsEnabled(Boolean(prefs.aiCallsEnabled));
+    setInAppNotificationsEnabled(prefs.inAppNotificationsEnabled !== false);
     setPermissionMode(prefs.permissionMode || "anyone");
     setTimezone(prefs.timezone || "UTC");
     setMaxCallsPerDay(Number.isFinite(prefs.maxCallsPerDay) ? prefs.maxCallsPerDay : 3);
@@ -74,6 +80,7 @@ export function AiCallPreferencesPanel({ token }) {
     setQuietHoursEndTime(minutesToTimeInput(prefs.quietHours?.endMinute ?? 420));
     setAllowedSenderTags(extractTagsFromProfiles(prefs.allowedSenders));
     setBlockedSenderTags(extractTagsFromProfiles(prefs.blockedSenders));
+    onPreferencesSyncedRef.current?.(prefs);
   }, [token]);
 
   const handleRetryLoad = async () => {
@@ -164,6 +171,7 @@ export function AiCallPreferencesPanel({ token }) {
     try {
       const updates = buildPreferencesPatchPayload({
         aiCallsEnabled,
+        inAppNotificationsEnabled,
         permissionMode,
         timezone,
         allowedCategories,
@@ -213,10 +221,8 @@ export function AiCallPreferencesPanel({ token }) {
       </div>
 
       <p className="ai-preferences-explain">
-        Scheduled AI calls start <b>disabled by default</b>. Enabling this lets approved accounts
-        schedule calls placed by <b>CallBuddy AI</b> on their behalf. You can block callers, set
-        server-enforced quiet hours, cap daily calls, or disable AI calls at any time (blocking
-        pending future calls immediately at execution time).
+        New accounts enable scheduled AI calls and in-app call alerts by default. You can disable
+        them, block callers, set server-enforced quiet hours, or cap daily calls at any time.
       </p>
 
       {error && (
@@ -261,6 +267,29 @@ export function AiCallPreferencesPanel({ token }) {
               checked={aiCallsEnabled}
               onChange={(e) => {
                 setAiCallsEnabled(e.target.checked);
+                setNotice("");
+              }}
+            />
+          </label>
+
+          <label className="ai-pref-toggle-row">
+            <div>
+              <span>INCOMING CALL ALERTS (IN-APP & SYNCED ACROSS DEVICES)</span>
+              {inAppNotificationsEnabled &&
+                typeof Notification !== "undefined" &&
+                Notification.permission !== "granted" && (
+                  <small className="ai-pref-subnote">
+                    {Notification.permission === "denied"
+                      ? "Browser notifications are blocked in site settings; enable them in Call Studio -> Background Alerts when ready."
+                      : "Enable browser notification permission in Call Studio -> Background Alerts to also receive lock-screen/background alerts."}
+                  </small>
+                )}
+            </div>
+            <input
+              type="checkbox"
+              checked={inAppNotificationsEnabled}
+              onChange={(e) => {
+                setInAppNotificationsEnabled(e.target.checked);
                 setNotice("");
               }}
             />

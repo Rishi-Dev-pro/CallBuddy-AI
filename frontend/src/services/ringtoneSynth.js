@@ -26,9 +26,14 @@ export function createRingtoneSynth({
   win = null,
   createAudioContextFn = null,
   initialVolume = 0.7,
+  resumeTimeoutMs = 150,
   setTimeoutFn = (...args) => globalThis.setTimeout(...args),
   clearTimeoutFn = (...args) => globalThis.clearTimeout(...args),
 } = {}) {
+  const safeResumeTimeoutMs =
+    Number.isFinite(Number(resumeTimeoutMs)) && Number(resumeTimeoutMs) > 0
+      ? Math.floor(Number(resumeTimeoutMs))
+      : 150;
   let audioCtx = null;
   let masterGain = null;
   let masterCompressor = null;
@@ -53,7 +58,23 @@ export function createRingtoneSynth({
 
   function ensureAudioContext() {
     if (destroyed) return null;
-    if (audioCtx) return audioCtx;
+    if (audioCtx) {
+      if (audioCtx.state !== "closed") {
+        return audioCtx;
+      }
+      // Browser tore down the old AudioContext across background suspension; recreate cleanly
+      stopAllNodes({ immediate: true });
+      try {
+        masterCompressor?.disconnect?.();
+        masterGain?.disconnect?.();
+      } catch {
+        // Ignore disconnect errors during closed-context teardown
+      }
+      audioCtx = null;
+      masterGain = null;
+      masterCompressor = null;
+      audioUnlocked = false;
+    }
     const factory = resolveAudioContextConstructor();
     if (!factory) return null;
     try {
@@ -290,22 +311,44 @@ export function createRingtoneSynth({
   }
 
   async function resumeIfNeeded(ctx) {
-    if (!ctx) return false;
-    if (ctx.state === "running") {
+    let targetCtx = ctx;
+    if (!targetCtx || targetCtx.state === "closed") {
+      targetCtx = ensureAudioContext();
+    }
+    if (!targetCtx || targetCtx.state === "closed") {
+      audioUnlocked = false;
+      return false;
+    }
+    if (targetCtx.state === "running") {
       audioUnlocked = true;
       return true;
     }
-    if (typeof ctx.resume === "function") {
+    if (typeof targetCtx.resume === "function") {
+      let timeoutId = null;
       try {
-        await ctx.resume();
+        const resumePromise = Promise.resolve(targetCtx.resume()).then(
+          () => "resolved",
+          () => "rejected"
+        );
+        const timeoutPromise = new Promise((resolve) => {
+          timeoutId = setTimeoutFn(() => resolve("timeout"), safeResumeTimeoutMs);
+        });
+        const outcome = await Promise.race([resumePromise, timeoutPromise]);
+        if (outcome !== "resolved") {
+          audioUnlocked = false;
+          return false;
+        }
       } catch {
+        audioUnlocked = false;
         return false;
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeoutFn(timeoutId);
+        }
       }
     }
-    const unlocked = ctx.state === "running";
-    if (unlocked) {
-      audioUnlocked = true;
-    }
+    const unlocked = targetCtx.state === "running";
+    audioUnlocked = unlocked;
     return unlocked;
   }
 
@@ -345,7 +388,7 @@ export function createRingtoneSynth({
     playCadenceCycle,
     stopAllNodes,
     resumeIfNeeded,
-    isAudioUnlocked: () => audioUnlocked,
+    isAudioUnlocked: () => Boolean(audioCtx ? audioCtx.state === "running" : audioUnlocked),
     destroy,
   };
 }

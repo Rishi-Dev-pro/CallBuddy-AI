@@ -997,3 +997,89 @@ test("Phase 4 premium ringtone synth wires DynamicsCompressor, falls back cleanl
   assert.equal(fallbackTargets.at(-1).id, "direct_speakers");
   fallbackSynth.destroy();
 });
+
+test("Phase 5 & 6: transient read failure preserves ringtone opt-out, hung ctx.resume() unblocks to BLOCKED, suspended/closed context recovers, and duplicate incoming rings safely", async () => {
+  // 1. Transient storage read failure must not overwrite persisted enabled: false on partial volume patch
+  let backingRaw = JSON.stringify({ enabled: false, aiDistinctCadence: false, volume: 0.8 });
+  let throwRead = false;
+  const writes = [];
+  const flakyStorage = {
+    getItem() {
+      if (throwRead) throw new Error("Transient storage read lock");
+      return backingRaw;
+    },
+    setItem(_k, v) {
+      writes.push(v);
+      backingRaw = v;
+    },
+  };
+  throwRead = true;
+  saveRingtonePreferences("u_prefs_safe", { volume: 0.45 }, flakyStorage);
+  assert.equal(writes.length, 0, "Transient read failure must fail closed without overwriting stored enabled:false");
+  throwRead = false;
+  assert.equal(loadRingtonePreferences("u_prefs_safe", flakyStorage).enabled, false);
+
+  // 2. Hung ctx.resume() resolves false after bounded 150ms timeout -> BLOCKED + autoplayBlocked = true
+  let ctxCount = 0;
+  let currentCtx = null;
+  const mgr = createRingtoneManager({
+    userId: "u_ring_p6",
+    storage: createMemoryStorage(),
+    win: {
+      addEventListener() {},
+      removeEventListener() {},
+      document: { title: "CallBuddy AI" },
+    },
+    createAudioContextFn: () => {
+      ctxCount += 1;
+      currentCtx = {
+        state: "suspended",
+        currentTime: 0,
+        destination: {},
+        resume() {
+          // Hang indefinitely when suspended outside gesture
+          return new Promise(() => {});
+        },
+        close() {
+          this.state = "closed";
+          return Promise.resolve();
+        },
+        createGain() {
+          return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {}, disconnect() {} };
+        },
+        createOscillator() {
+          return { frequency: { setValueAtTime() {} }, connect() {}, disconnect() {}, start() {}, stop() {} };
+        },
+      };
+      return currentCtx;
+    },
+  });
+
+  mgr.startIncoming({ callId: "call_hang_1", callerType: "human" });
+  await new Promise((r) => setTimeout(r, 190));
+  assert.equal(mgr.getState().playbackStatus, RINGTONE_STATUS.BLOCKED);
+  assert.equal(mgr.getState().autoplayBlocked, true);
+  assert.equal(mgr.getState().audioUnlocked, false);
+
+  // Duplicate callId while ringing stays in single session without resetting state
+  mgr.startIncoming({ callId: "call_hang_1", callerType: "human" });
+
+  // 3. Re-enabling via live resume recovers from BLOCKED -> PLAYING, and later OS suspend updates isAudioUnlocked() live
+  currentCtx.resume = async function () {
+    this.state = "running";
+  };
+  const primeRes = await mgr.primeFromUserGesture();
+  assert.equal(primeRes.ok, true);
+  assert.equal(mgr.getState().playbackStatus, RINGTONE_STATUS.PLAYING);
+  assert.equal(mgr.getState().audioUnlocked, true);
+
+  currentCtx.state = "suspended";
+  assert.equal(mgr.getState().audioUnlocked, false);
+
+  // 4. Closed context recreates cleanly on next primeFromUserGesture
+  currentCtx.state = "closed";
+  await mgr.primeFromUserGesture();
+  assert.equal(ctxCount, 2);
+
+  mgr.destroy();
+});

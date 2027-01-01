@@ -69,6 +69,8 @@ function createAiMediaExecutor({
   onExpiredCallSessions = null,
   onIncomingCallCreated = null,
   onIncomingCallTerminated = null,
+  onCallSessionEnded = null,
+  isRecipientPushReachable = null,
   createPeer = createAiMediaPeer,
   createSession = createAiConversationSession,
   logger = console,
@@ -288,7 +290,18 @@ function createAiMediaExecutor({
     let sessionDoc;
     try {
       const presence = presenceRegistry?.getUserPresence?.(recipientId);
-      if (!presence || presence.status !== "online") {
+      const isPresenceReachable =
+        presence &&
+        ["online", "away", "in_call", "reconnecting"].includes(presence.status);
+      let isPushReachable = false;
+      if (!isPresenceReachable && typeof isRecipientPushReachable === "function") {
+        try {
+          isPushReachable = Boolean(await isRecipientPushReachable(recipientId));
+        } catch {
+          isPushReachable = false;
+        }
+      }
+      if (!isPresenceReachable && !isPushReachable) {
         releaseReservation();
         return await handleRetryOrTerminal({
           scheduledDoc,
@@ -308,6 +321,8 @@ function createAiMediaExecutor({
         recipientUserId: scheduledDoc.recipientId,
         aiAgent: scheduledDoc.aiAgent,
         presenceRegistry,
+        // Avoid redundant preference + push subscription DB queries when we already evaluated offline push above
+        isCalleePushReachable: !isPresenceReachable ? () => isPushReachable : isRecipientPushReachable,
         timeoutMs: resolvedInviteTimeoutMs,
         now,
       });
@@ -460,11 +475,22 @@ function createAiMediaExecutor({
 
     function emitTerminatedCallSession(session) {
       if (!session) return;
-      io.to(`user:${recipientId}`).emit("call:ended", {
-        call: getSafeCallSession(session),
+      const safeCall = getSafeCallSession(session);
+      const payload = {
+        call: safeCall,
         status: session.status,
-        reason: session.endReason || session.status || "ended",
-      });
+        reason: safeCall.endReason || session.status || "ended",
+      };
+      io.to(`user:${recipientId}`).emit("call:ended", payload);
+      if (
+        session.status === "missed" ||
+        session.status === "cancelled" ||
+        session.status === "failed" ||
+        session.status === "expired"
+      ) {
+        onIncomingCallTerminated?.(payload);
+      }
+      onCallSessionEnded?.(payload);
     }
 
     async function completeTerminalCleanup({

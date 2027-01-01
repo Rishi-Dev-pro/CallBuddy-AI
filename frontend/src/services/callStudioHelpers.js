@@ -103,10 +103,18 @@ export function translateCallError(code, fallbackMessage = "") {
   return "Call action could not be completed. Please try again.";
 }
 
+export const VALID_PRESENCE_STATUSES = Object.freeze([
+  "online",
+  "away",
+  "in_call",
+  "reconnecting",
+  "offline",
+]);
+
 export function getAvailabilityStatus(presenceByUserId, userId) {
   if (!userId || !presenceByUserId) return "unknown";
   const entry = presenceByUserId[String(userId)];
-  if (entry === "online" || entry === "offline") {
+  if (typeof entry === "string" && VALID_PRESENCE_STATUSES.includes(entry)) {
     return entry;
   }
   return "unknown";

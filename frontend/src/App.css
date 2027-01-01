@@ -2650,6 +2650,19 @@ textarea:focus-visible {
   color: #ffa8a8;
 }
 
+.availability-badge.is-away,
+.availability-badge.is-reconnecting {
+  border-color: rgba(255, 200, 92, 0.38);
+  background: rgba(255, 200, 92, 0.1);
+  color: #ffd98a;
+}
+
+.availability-badge.is-in-call {
+  border-color: rgba(114, 194, 255, 0.4);
+  background: rgba(114, 194, 255, 0.1);
+  color: #9ed7ff;
+}
+
 .availability-badge.is-unknown {
   border-color: rgba(222, 229, 211, 0.16);
   background: rgba(255, 255, 255, 0.03);

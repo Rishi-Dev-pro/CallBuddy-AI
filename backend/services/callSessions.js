@@ -479,6 +479,27 @@ async function expireTimedOutCallSessions(now = new Date(), batchSize = 100) {
   return expiredSessions;
 }
 
+const REACHABLE_PRESENCE_STATUSES = new Set(["online", "away", "in_call", "reconnecting"]);
+
+async function isCalleeReachable({ presenceRegistry, targetUserId, isCalleePushReachable = null }) {
+  if (presenceRegistry) {
+    const presence = presenceRegistry.getUserPresence?.(String(targetUserId));
+    if (presence && REACHABLE_PRESENCE_STATUSES.has(presence.status)) {
+      return { reachable: true, pushReachable: false };
+    }
+  }
+  if (typeof isCalleePushReachable === "function") {
+    try {
+      if (await isCalleePushReachable(String(targetUserId))) {
+        return { reachable: true, pushReachable: true };
+      }
+    } catch {
+      // Fail safe to offline if push check throws
+    }
+  }
+  return { reachable: false, pushReachable: false };
+}
+
 async function createCallInvitation({
   callerId,
   callerDeviceId = "",
@@ -486,6 +507,7 @@ async function createCallInvitation({
   callType = "audio",
   clientRequestId,
   presenceRegistry,
+  isCalleePushReachable = null,
   now = new Date(),
   timeoutMs = getCallInviteTimeoutMs(),
 }) {
@@ -547,8 +569,12 @@ async function createCallInvitation({
       };
     }
 
-    const calleePresence = presenceRegistry?.getUserPresence(targetUserId);
-    if (!calleePresence || calleePresence.status !== "online") {
+    const reachability = await isCalleeReachable({
+      presenceRegistry,
+      targetUserId,
+      isCalleePushReachable,
+    });
+    if (!reachability.reachable) {
       return {
         ok: false,
         code: "USER_OFFLINE",
@@ -821,6 +847,7 @@ async function createAiCallInvitation({
   recipientUserId,
   aiAgent = {},
   presenceRegistry = null,
+  isCalleePushReachable = null,
   timeoutMs = getCallInviteTimeoutMs(),
   now = new Date(),
 }) {
@@ -884,8 +911,12 @@ async function createAiCallInvitation({
       };
     }
 
-    const recipientPresence = presenceRegistry?.getUserPresence?.(String(recipientUserId));
-    if (presenceRegistry && (!recipientPresence || recipientPresence.status !== "online")) {
+    const recipientReachability = await isCalleeReachable({
+      presenceRegistry,
+      targetUserId: recipientUserId,
+      isCalleePushReachable,
+    });
+    if (!recipientReachability.reachable) {
       return {
         ok: false,
         code: "USER_OFFLINE",

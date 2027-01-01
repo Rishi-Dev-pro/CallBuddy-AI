@@ -3,6 +3,42 @@ import {
   translateCallError,
   validateClientSearchQuery,
 } from "./callStudioHelpers.js";
+import { detectDevicePlatform } from "./pushSubscriptionManager.js";
+
+function getRegisteredDeviceMarkerKey(userId, deviceId) {
+  if (!userId || !deviceId) return null;
+  return `callbuddy_device_registered_${String(userId).trim()}_${String(deviceId).trim()}`;
+}
+
+export function hasRegisteredDeviceLocally(userId, deviceId, storage) {
+  const key = getRegisteredDeviceMarkerKey(userId, deviceId);
+  if (!key || typeof storage?.getItem !== "function") return false;
+  try {
+    return storage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function markDeviceRegisteredLocally(userId, deviceId, storage) {
+  const key = getRegisteredDeviceMarkerKey(userId, deviceId);
+  if (!key || typeof storage?.setItem !== "function") return;
+  try {
+    storage.setItem(key, "1");
+  } catch {
+    // Ignore storage quota errors safely
+  }
+}
+
+export function clearDeviceRegisteredLocally(userId, deviceId, storage) {
+  const key = getRegisteredDeviceMarkerKey(userId, deviceId);
+  if (!key || typeof storage?.removeItem !== "function") return;
+  try {
+    storage.removeItem(key);
+  } catch {
+    // Ignore storage removal errors safely
+  }
+}
 
 /**
  * Registers the browser installation as a persistent Device for the current account.
@@ -13,10 +49,21 @@ export async function registerWebBrowserDevice({
   token,
   userId,
   storage,
+  nav = typeof navigator !== "undefined" ? navigator : null,
 }) {
   if (!token || !userId || !storage) return null;
   const deviceId = getOrCreateWebDeviceId(userId, storage);
   if (!deviceId) return null;
+
+  const platform = detectDevicePlatform(nav);
+  const deviceNameByPlatform = {
+    android: "CallBuddy Android Browser",
+    ios: "CallBuddy iOS Browser",
+    windows: "CallBuddy Windows Browser",
+    macos: "CallBuddy macOS Browser",
+    linux: "CallBuddy Linux Browser",
+  };
+  const deviceName = deviceNameByPlatform[platform] || "CallBuddy Web Browser";
 
   try {
     const res = await fetchFn(`${apiBaseUrl}/api/devices/register`, {
@@ -27,11 +74,15 @@ export async function registerWebBrowserDevice({
       },
       body: JSON.stringify({
         deviceId,
-        platform: "web",
-        deviceName: "CallBuddy Web Browser",
+        platform,
+        deviceName,
       }),
     });
-    return res.ok ? deviceId : null;
+    if (res.ok) {
+      markDeviceRegisteredLocally(userId, deviceId, storage);
+      return deviceId;
+    }
+    return null;
   } catch {
     return null;
   }

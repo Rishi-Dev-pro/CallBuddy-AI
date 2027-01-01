@@ -13,9 +13,29 @@ export function urlBase64ToUint8Array(base64String) {
 }
 
 export function detectDevicePlatform(nav = typeof navigator !== "undefined" ? navigator : null) {
+  const hintPlatform = String(nav?.userAgentData?.platform || "").trim().toLowerCase();
+  if (hintPlatform) {
+    if (hintPlatform.includes("android")) return "android";
+    if (hintPlatform.includes("ios") || hintPlatform.includes("iphone") || hintPlatform.includes("ipad")) {
+      return "ios";
+    }
+    if (hintPlatform.includes("win")) return "windows";
+    if (hintPlatform.includes("mac")) return "macos";
+    if (hintPlatform.includes("linux") || hintPlatform.includes("chrome os") || hintPlatform.includes("chromeos")) {
+      return "linux";
+    }
+  }
+
   const ua = String(nav?.userAgent || "").toLowerCase();
   if (ua.includes("android")) return "android";
+  const maxTouchPoints = Number(nav?.maxTouchPoints || 0);
+  if (ua.includes("iphone") || ua.includes("ipad") || ua.includes("ipod") || (ua.includes("macintosh") && maxTouchPoints > 1)) {
+    return "ios";
+  }
   if (ua.includes("windows")) return "windows";
+  if (ua.includes("macintosh") || ua.includes("mac os x")) return "macos";
+  if (ua.includes("linux") || ua.includes("cros")) return "linux";
+  if (!ua && !hintPlatform) return "unknown";
   return "web";
 }
 
@@ -224,6 +244,7 @@ export function createPushSubscriptionManager({
   apiBaseUrl = "",
   getAuthToken,
   getCurrentUser,
+  ensureDeviceRegistered = null,
   storage = typeof window !== "undefined" ? window.localStorage : null,
   nav = typeof navigator !== "undefined" ? navigator : null,
   win = typeof window !== "undefined" ? window : null,
@@ -233,9 +254,10 @@ export function createPushSubscriptionManager({
   requireActivatedWorker = true,
   logger = typeof console !== "undefined" ? console : null,
 } = {}) {
+  const secureOk = win?.isSecureContext !== false;
   let state = {
     swRegistered: false,
-    pushSupported: Boolean(nav && "serviceWorker" in nav && win && "PushManager" in win),
+    pushSupported: Boolean(nav && "serviceWorker" in nav && win && "PushManager" in win && secureOk),
     vapidConfigured: null,
     vapidReason: null,
     backendOutdated: false,
@@ -244,6 +266,7 @@ export function createPushSubscriptionManager({
     activeSubscriptionCount: 0,
     deliveryOperational: false,
     lastFailureCode: null,
+    diagnosticStatus: "idle",
     diagnosticsLoaded: false,
     testStatus: "",
     busy: false,
@@ -252,7 +275,38 @@ export function createPushSubscriptionManager({
   const listeners = new Set();
   let registrationPromise = null;
   let enableInFlightPromise = null;
+  let syncInFlightPromise = null;
+  let lastSyncedAtMs = 0;
   let diagnosticsEpoch = 0;
+
+  function getPushOptOutKey(uid) {
+    if (!uid) return null;
+    return `callbuddy_push_optout_${String(uid).trim()}`;
+  }
+
+  function isUserOptedOut(uid) {
+    const key = getPushOptOutKey(uid);
+    if (!key || typeof storage?.getItem !== "function") return false;
+    try {
+      return storage.getItem(key) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function setUserOptedOut(uid, optedOut) {
+    const key = getPushOptOutKey(uid);
+    if (!key) return;
+    try {
+      if (optedOut) {
+        storage?.setItem?.(key, "1");
+      } else {
+        storage?.removeItem?.(key);
+      }
+    } catch {
+      // Ignore storage errors safely
+    }
+  }
 
   function emitState() {
     const snap = { ...state };
@@ -408,29 +462,17 @@ export function createPushSubscriptionManager({
     }
   }
 
-  async function syncExistingSubscription() {
-    const token = getAuthToken?.();
-    const userId = getCurrentUser?.()?.id;
-    if (!token || !userId || !state.pushSupported) return { ok: false, reason: "unsupported" };
-
-    const reg = await ensureServiceWorkerRegistration();
-    if (!reg?.pushManager) return { ok: false, reason: "no_sw" };
-
-    try {
-      const existing = await reg.pushManager.getSubscription();
-      if (!existing) {
-        updateState({
-          subscribed: false,
-          deviceSubscribed: false,
-          deliveryOperational: false,
-        });
-        return { ok: true, subscribed: false };
+  async function postPushSubscriptionWithDeviceOrder({ token, deviceId, subscription }) {
+    if (typeof ensureDeviceRegistered === "function") {
+      try {
+        await ensureDeviceRegistered();
+      } catch {
+        // Proceed cleanly; server validates device ownership and returns explicit code
       }
+    }
 
-      const deviceId = getOrCreateWebDeviceId(userId, storage);
-      if (!deviceId) return { ok: false, reason: "no_device_id" };
-
-      const res = await fetchFn(`${apiBaseUrl}/api/push/subscribe`, {
+    const doPost = () =>
+      fetchFn(`${apiBaseUrl}/api/push/subscribe`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -439,8 +481,106 @@ export function createPushSubscriptionManager({
         body: JSON.stringify({
           deviceId,
           platform: detectDevicePlatform(nav),
-          subscription: existing.toJSON(),
+          subscription: subscription.toJSON(),
         }),
+      });
+
+    let res = await doPost();
+    let body = await res.json().catch(() => ({}));
+    if (res.status === 403 && body?.code === "DEVICE_NOT_REGISTERED" && typeof ensureDeviceRegistered === "function") {
+      try {
+        const regResult = await ensureDeviceRegistered();
+        if (regResult) {
+          res = await doPost();
+          body = await res.json().catch(() => ({}));
+        }
+      } catch {
+        // Keep initial 403 response cleanly
+      }
+    }
+    return { res, body };
+  }
+
+  async function syncExistingSubscription() {
+    if (syncInFlightPromise) {
+      return syncInFlightPromise;
+    }
+    const run = (async () => {
+    const token = getAuthToken?.();
+    const userId = getCurrentUser?.()?.id;
+    if (!token || !userId || !state.pushSupported) {
+      updateState({ diagnosticStatus: state.pushSupported ? "idle" : "sw_unavailable" });
+      return { ok: false, reason: "unsupported" };
+    }
+    if (isUserOptedOut(userId)) {
+      updateState({
+        subscribed: false,
+        deviceSubscribed: false,
+        deliveryOperational: false,
+        diagnosticStatus: "idle",
+      });
+      return { ok: true, subscribed: false, optedOut: true };
+    }
+    if (enableInFlightPromise) {
+      await enableInFlightPromise.catch(() => {});
+    }
+
+    let reg;
+    try {
+      reg = await resolveReadyServiceWorkerRegistration();
+    } catch {
+      updateState({ diagnosticStatus: "sw_unavailable" });
+      return { ok: false, reason: "no_sw" };
+    }
+    if (!reg?.pushManager) {
+      updateState({ diagnosticStatus: "sw_unavailable" });
+      return { ok: false, reason: "no_sw" };
+    }
+
+    try {
+      let activeSub = await reg.pushManager.getSubscription();
+      if (!activeSub) {
+        updateState({
+          subscribed: false,
+          deviceSubscribed: false,
+          deliveryOperational: false,
+          diagnosticStatus: "subscription_unavailable",
+        });
+        return { ok: true, subscribed: false };
+      }
+
+      // Non-destructively check VAPID key parity when the browser exposes options.applicationServerKey;
+      // never unsubscribe on temporary backend/network errors.
+      if (activeSub.options?.applicationServerKey) {
+        try {
+          const keyRes = await fetchFn(`${apiBaseUrl}/api/push/vapid-public-key`, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (keyRes.ok) {
+            const keyData = await keyRes.json().catch(() => ({}));
+            if (keyData?.configured && keyData?.publicKey) {
+              const matches = compareApplicationServerKeys(
+                activeSub.options.applicationServerKey,
+                urlBase64ToUint8Array(keyData.publicKey)
+              );
+              if (matches === false) {
+                activeSub = await subscribeWithKeyVerification(reg, keyData.publicKey);
+              }
+            }
+          }
+        } catch {
+          // Temporary failure checking key: keep valid browser subscription intact
+        }
+      }
+
+      const deviceId = getOrCreateWebDeviceId(userId, storage);
+      if (!deviceId) return { ok: false, reason: "no_device_id" };
+
+      const { res, body: errBody } = await postPushSubscriptionWithDeviceOrder({
+        token,
+        deviceId,
+        subscription: activeSub,
       });
       if (res.status === 404) {
         diagnosticsEpoch += 1;
@@ -450,38 +590,81 @@ export function createPushSubscriptionManager({
           subscribed: false,
           deviceSubscribed: false,
           deliveryOperational: false,
+          diagnosticStatus: "backend_unavailable",
           error:
             "This backend server does not support background Web Push yet (missing /api/push routes).",
         });
         return { ok: false, backendOutdated: true, reason: "backend_outdated" };
       }
+      if (res.status === 429 || res.status >= 500) {
+        // Transient rate limit / outage must not flip a confirmed subscription into broken UI state
+        return { ok: false, reason: "transient_error", transient: true };
+      }
       if (!res.ok) {
         diagnosticsEpoch += 1;
-        const errBody = await res.json().catch(() => ({}));
         updateState({
           subscribed: false,
           deviceSubscribed: false,
           deliveryOperational: false,
+          diagnosticStatus: "backend_failed",
           error: errBody?.error || state.error || "",
         });
         return { ok: false, reason: "server_rejected" };
       }
+      lastSyncedAtMs = Date.now();
       updateState({
         backendOutdated: false,
         subscribed: true,
         deviceSubscribed: true,
+        diagnosticStatus: "active",
       });
       await fetchPushDiagnostics();
       return { ok: true, subscribed: true };
     } catch {
-      diagnosticsEpoch += 1;
+      return { ok: false, reason: "sync_failed", transient: true };
+    }
+    })();
+    syncInFlightPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (syncInFlightPromise === run) {
+        syncInFlightPromise = null;
+      }
+    }
+  }
+
+  async function syncAndEnsureSubscription({ force = false, syncCooldownMs = 60_000 } = {}) {
+    const userId = getCurrentUser?.()?.id;
+    const permission = win?.Notification?.permission;
+    if (permission === "denied") {
       updateState({
         subscribed: false,
         deviceSubscribed: false,
         deliveryOperational: false,
+        diagnosticStatus: "permission_denied",
       });
-      return { ok: false, reason: "sync_failed" };
+      return { ok: false, subscribed: false, reason: "permission_denied" };
     }
+    if (
+      !force &&
+      state.subscribed &&
+      state.deviceSubscribed &&
+      lastSyncedAtMs > 0 &&
+      Date.now() - lastSyncedAtMs < syncCooldownMs
+    ) {
+      return { ok: true, subscribed: true, cached: true };
+    }
+    const syncRes = await syncExistingSubscription();
+    if (syncRes.ok && !syncRes.subscribed) {
+      if (state.backendOutdated || state.vapidConfigured === false) {
+        return syncRes;
+      }
+      if (permission === "granted" && !isUserOptedOut(userId)) {
+        return enablePushNotifications();
+      }
+    }
+    return syncRes;
   }
 
   async function fetchPushDiagnostics() {
@@ -536,6 +719,11 @@ export function createPushSubscriptionManager({
         deviceSubscribed: Boolean(diag.deviceSubscribed),
         deliveryOperational: Boolean(diag.deliveryOperational),
         lastFailureCode: failureCode,
+        diagnosticStatus: failureCode
+          ? "delivery_failed"
+          : diag.deliveryOperational || diag.deviceSubscribed
+          ? "active"
+          : state.diagnosticStatus,
         diagnosticsLoaded: true,
         error: !vapidConfigured
           ? "Web Push requires VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT on the backend server."
@@ -675,19 +863,11 @@ export function createPushSubscriptionManager({
       const sub = await subscribeWithKeyVerification(reg, keyData.publicKey);
 
       const deviceId = getOrCreateWebDeviceId(userId, storage);
-      const saveRes = await fetchFn(`${apiBaseUrl}/api/push/subscribe`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          deviceId,
-          platform: detectDevicePlatform(nav),
-          subscription: sub.toJSON(),
-        }),
+      const { res: saveRes, body: saveBody } = await postPushSubscriptionWithDeviceOrder({
+        token,
+        deviceId,
+        subscription: sub,
       });
-      const saveBody = await saveRes.json().catch(() => ({}));
       if (!saveRes.ok) {
         diagnosticsEpoch += 1;
         const errMsg = saveBody?.error || "Could not save push subscription.";
@@ -696,17 +876,20 @@ export function createPushSubscriptionManager({
           subscribed: false,
           deviceSubscribed: false,
           deliveryOperational: false,
+          diagnosticStatus: "backend_failed",
           error: errMsg,
         });
         return { ok: false, error: errMsg };
       }
 
+      lastSyncedAtMs = Date.now();
       updateState({
         busy: false,
         backendOutdated: false,
         vapidConfigured: true,
         subscribed: true,
         deviceSubscribed: true,
+        diagnosticStatus: "active",
         error: "",
       });
       void fetchPushDiagnostics();
@@ -719,11 +902,18 @@ export function createPushSubscriptionManager({
       }
       logSanitizedFailure("enable_push", err);
       const errMsg = formatPushEnableError(err);
+      const nextDiagStatus =
+        err?.name === "NotAllowedError" || errMsgLower.includes("permission denied")
+          ? "permission_denied"
+          : String(err?.code || "").startsWith("SW_")
+          ? "sw_unavailable"
+          : "subscription_unavailable";
       updateState({
         busy: false,
         subscribed: false,
         deviceSubscribed: false,
         deliveryOperational: false,
+        diagnosticStatus: nextDiagStatus,
         error: errMsg,
       });
       return { ok: false, error: errMsg, code: err?.code || err?.name || "PUSH_ENABLE_FAILED" };
@@ -731,6 +921,10 @@ export function createPushSubscriptionManager({
   }
 
   async function enablePushNotifications() {
+    const uid = getCurrentUser?.()?.id;
+    if (uid) {
+      setUserOptedOut(uid, false);
+    }
     if (enableInFlightPromise) {
       return enableInFlightPromise;
     }
@@ -802,9 +996,13 @@ export function createPushSubscriptionManager({
     }
   }
 
-  async function disablePushNotifications({ unsubscribeBrowser = true } = {}) {
+  async function disablePushNotifications({ unsubscribeBrowser = true, persistOptOut = true } = {}) {
     const token = getAuthToken?.();
     const userId = getCurrentUser?.()?.id;
+    if (userId && persistOptOut) {
+      setUserOptedOut(userId, true);
+    }
+    lastSyncedAtMs = 0;
     updateState({ busy: true, error: "" });
 
     let endpoint = "";
@@ -860,6 +1058,7 @@ export function createPushSubscriptionManager({
     ensureServiceWorkerRegistration,
     fetchPushDiagnostics,
     syncExistingSubscription,
+    syncAndEnsureSubscription,
     enablePushNotifications,
     disablePushNotifications,
     sendTestPush,

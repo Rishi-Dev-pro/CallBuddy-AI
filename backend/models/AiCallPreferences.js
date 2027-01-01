@@ -19,6 +19,11 @@ const aiCallPreferencesSchema = new mongoose.Schema(
       default: false,
     },
 
+    inAppNotificationsEnabled: {
+      type: Boolean,
+      default: true,
+    },
+
     policyVersion: {
       type: Number,
       min: 1,

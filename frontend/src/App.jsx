@@ -38,9 +38,15 @@ import {
 } from "./services/ringtonePreferences.js";
 import { createIncomingCallTitleManager } from "./services/titleAlertManager.js";
 import {
+  claimColdStartNotificationAction,
   createNotificationAdapter,
   detectNotificationCapabilities,
 } from "./services/notificationAdapter.js";
+import { getOrCreateWebDeviceId } from "./services/callStudioHelpers.js";
+import {
+  hasRegisteredDeviceLocally,
+  registerWebBrowserDevice,
+} from "./services/callDiscoveryService.js";
 import { createPushSubscriptionManager } from "./services/pushSubscriptionManager.js";
 import { CallStudioCallingPanel, GlobalCallBanner } from "./components/CallStudioCallingPanel.jsx";
 import { CallHistoryDrawer } from "./components/CallHistoryDrawer.jsx";
@@ -49,7 +55,7 @@ import { AiCallPreferencesPanel } from "./components/AiCallPreferencesPanel.jsx"
 import { MemoryPreferencesSection } from "./components/MemoryPreferencesSection.jsx";
 import { RingtonePreferencesSection } from "./components/RingtonePreferencesSection.jsx";
 import ActionConfirmationCard from "./components/ActionConfirmationCard.jsx";
-import { detectLocalTimezone } from "./services/aiCallsApi.js";
+import { detectLocalTimezone, getAiCallPreferencesRequest } from "./services/aiCallsApi.js";
 import {
   cancelActionRequest,
   confirmActionRequest,
@@ -329,10 +335,22 @@ function App({ token, currentUser, initialSession, onLogout }) {
         setNotificationCapabilities(caps);
       },
     });
+    const initialDeviceId = getOrCreateWebDeviceId(currentUser.id, window.localStorage);
+    const hasConfirmedDevice =
+      initialDeviceId &&
+      hasRegisteredDeviceLocally(currentUser.id, initialDeviceId, window.localStorage);
     const pushManager = createPushSubscriptionManager({
       apiBaseUrl: API_URL,
       getAuthToken: () => tokenRef.current,
       getCurrentUser: () => currentUserRef.current,
+      ensureDeviceRegistered: () =>
+        registerWebBrowserDevice({
+          apiBaseUrl: API_URL,
+          fetchFn: (...args) => window.fetch(...args),
+          token: tokenRef.current,
+          userId: currentUserRef.current?.id,
+          storage: window.localStorage,
+        }),
       storage: window.localStorage,
     });
 
@@ -346,7 +364,14 @@ function App({ token, currentUser, initialSession, onLogout }) {
     });
 
     const socket = io(API_URL, {
-      auth: { token },
+      auth: {
+        token,
+        ...(hasConfirmedDevice ? { deviceId: initialDeviceId } : {}),
+        activity:
+          typeof document !== "undefined" && document.visibilityState === "hidden"
+            ? "away"
+            : "active",
+      },
       transports: ["websocket", "polling"],
     });
 
@@ -367,17 +392,21 @@ function App({ token, currentUser, initialSession, onLogout }) {
     callControllerRef.current = controller;
     setCallStateData(controller.getState());
 
-    void controller.reconcilePendingCalls();
-    void pushManager.fetchPushDiagnostics();
-    void pushManager.ensureServiceWorkerRegistration().then(() => {
-      const caps = notificationAdapter.getCapabilities();
-      setNotificationCapabilities(caps);
-      if (caps.permission === "granted") {
-        void pushManager.syncExistingSubscription();
-      }
-    });
+    void getAiCallPreferencesRequest({ token })
+      .then((res) => {
+        if (callControllerRef.current === controller && res?.preferences) {
+          controller.setInAppAlertsEnabled?.(res.preferences.inAppNotificationsEnabled !== false);
+        }
+      })
+      .catch(() => {});
 
-    // URL query deep-links are focus-only (never auto-accept/reject from untrusted URL parameters)
+    // URL query deep-links are focus-only (never auto-accept/reject from untrusted URL parameters);
+    // genuine cold-start accept/reject button taps are safely claimed once from the Service Worker.
+    let pendingColdStartCallId = "";
+    let activeColdStartClaimCallId = "";
+    const coldStartAbortController =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    let coldStartAborted = false;
     try {
       const params = new URLSearchParams(window.location.search);
       const deepView = params.get("view");
@@ -386,10 +415,8 @@ function App({ token, currentUser, initialSession, onLogout }) {
         setActiveView("calls");
       }
       if (incomingCallId && /^[a-f0-9]{24}$/i.test(incomingCallId.trim())) {
-        void controller.handleNotificationAction({
-          callId: incomingCallId.trim(),
-          action: "focus",
-        });
+        pendingColdStartCallId = incomingCallId.trim().toLowerCase();
+        activeColdStartClaimCallId = pendingColdStartCallId;
       }
       if (params.has("incomingCallId") || params.has("callAction")) {
         params.delete("incomingCallId");
@@ -402,16 +429,38 @@ function App({ token, currentUser, initialSession, onLogout }) {
       // Ignore query parse failures cleanly
     }
 
+    if (pendingColdStartCallId) {
+      controller.beginColdStartResolution?.(pendingColdStartCallId);
+    } else {
+      void controller.reconcilePendingCalls();
+    }
+    void pushManager.fetchPushDiagnostics();
+    void pushManager.ensureServiceWorkerRegistration().then((reg) => {
+      if (reg) {
+        notificationAdapter.setRegistration?.(reg);
+      }
+      const caps = notificationAdapter.getCapabilities();
+      setNotificationCapabilities(caps);
+      if (caps.permission === "granted") {
+        void pushManager.syncAndEnsureSubscription();
+      }
+    });
+
+    const swContainer = typeof navigator !== "undefined" ? navigator.serviceWorker : null;
+
     const handleServiceWorkerMessage = (event) => {
-      if (event?.origin && event.origin !== window.location.origin) {
+      if (!event?.origin || event.origin !== window.location.origin) {
         return;
       }
       const msg = event?.data;
       if (!msg || typeof msg !== "object" || msg.type !== "callbuddy:notification-action") {
         return;
       }
-      const rawCallId = typeof msg.callId === "string" ? msg.callId.trim() : "";
+      const rawCallId = typeof msg.callId === "string" ? msg.callId.trim().toLowerCase() : "";
       if (!/^[a-f0-9]{24}$/i.test(rawCallId)) return;
+      if (msg.requestId || (activeColdStartClaimCallId && rawCallId === activeColdStartClaimCallId)) {
+        return;
+      }
       const safeAction =
         msg.action === "accept" || msg.action === "reject" || msg.action === "focus"
           ? msg.action
@@ -425,12 +474,39 @@ function App({ token, currentUser, initialSession, onLogout }) {
       });
     };
 
-    const swContainer = typeof navigator !== "undefined" ? navigator.serviceWorker : null;
     swContainer?.addEventListener?.("message", handleServiceWorkerMessage);
+    if (pendingColdStartCallId) {
+      void claimColdStartNotificationAction({
+        swContainer,
+        win: window,
+        callId: pendingColdStartCallId,
+        signal: coldStartAbortController?.signal || null,
+      }).then((claimResult) => {
+        if (activeColdStartClaimCallId === pendingColdStartCallId) {
+          activeColdStartClaimCallId = "";
+        }
+        if (coldStartAborted || claimResult?.cancelled || callControllerRef.current !== controller) {
+          return;
+        }
+        const safeAction = claimResult?.action || "focus";
+        if (safeAction !== "reject") {
+          setActiveView("calls");
+        }
+        void controller.resolveColdStartAction({
+          callId: pendingColdStartCallId,
+          action: safeAction,
+        });
+      });
+    }
 
+    let lastGestureUnlockAt = 0;
     const handleGestureUnlock = () => {
       const rm = ringtoneManagerRef.current;
       if (!rm || rm !== ringtoneManager) return;
+      const now = Date.now();
+      if (now - lastGestureUnlockAt < 250) {
+        return;
+      }
       const snapshot = rm.getState();
       if (
         (snapshot.audioUnlocked && !snapshot.autoplayBlocked) ||
@@ -439,10 +515,16 @@ function App({ token, currentUser, initialSession, onLogout }) {
       ) {
         return;
       }
+      lastGestureUnlockAt = now;
       void rm.primeFromUserGesture();
     };
 
-    const handlePageHide = () => {
+    const handlePageHide = (event) => {
+      if (event?.persisted) {
+        // Mobile browser background/bfcache suspension must not cancel active ringing invitations
+        controller.reportVisibilityActivity?.(false);
+        return;
+      }
       const currentState = controller.getState();
       if (
         currentState.callState === CALL_STATES.OUTGOING &&
@@ -467,6 +549,14 @@ function App({ token, currentUser, initialSession, onLogout }) {
       titleManager.stop();
     };
 
+    const handleVisibilityChange = () => {
+      const visible = typeof document !== "undefined" ? document.visibilityState === "visible" : true;
+      controller.reportVisibilityActivity?.(visible);
+      if (visible) {
+        void pushManager.syncAndEnsureSubscription?.();
+      }
+    };
+
     document.addEventListener("pointerdown", handleGestureUnlock, {
       capture: true,
       passive: true,
@@ -475,12 +565,17 @@ function App({ token, currentUser, initialSession, onLogout }) {
       capture: true,
       passive: true,
     });
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("pagehide", handlePageHide);
 
     return () => {
+      coldStartAborted = true;
+      activeColdStartClaimCallId = "";
+      coldStartAbortController?.abort?.();
       swContainer?.removeEventListener?.("message", handleServiceWorkerMessage);
       unsubscribePush();
       window.removeEventListener("pagehide", handlePageHide);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       document.removeEventListener("pointerdown", handleGestureUnlock, { capture: true });
       document.removeEventListener("keydown", handleGestureUnlock, { capture: true });
       controller.destroy({ reason: "peer_disconnected" });
@@ -563,6 +658,12 @@ function App({ token, currentUser, initialSession, onLogout }) {
     if (pushMgr) {
       await pushMgr.sendTestPush();
     }
+  }, []);
+
+  const handlePreferencesSynced = useCallback((prefs) => {
+    callControllerRef.current?.setInAppAlertsEnabled?.(
+      prefs?.inAppNotificationsEnabled !== false
+    );
   }, []);
 
   const handleSelectAudioOutput = useCallback(async (sinkId) => {
@@ -2432,7 +2533,11 @@ window.location.assign(roomLink);
               </div>
             </div>
 
-            <AiCallPreferencesPanel key={currentUser?.id || token || "anon"} token={token} />
+            <AiCallPreferencesPanel
+              key={currentUser?.id || token || "anon"}
+              token={token}
+              onPreferencesSynced={handlePreferencesSynced}
+            />
 
             <MemoryPreferencesSection
               key={`memory-${currentUser?.id || token || "anon"}`}
@@ -2466,7 +2571,10 @@ window.location.assign(roomLink);
                 );
 
                 if (confirmed) {
-                  void pushManagerRef.current?.disablePushNotifications({ unsubscribeBrowser: true });
+                  void pushManagerRef.current?.disablePushNotifications({
+                    unsubscribeBrowser: true,
+                    persistOptOut: false,
+                  });
                   notificationAdapterRef.current?.destroy();
                   ringtoneManagerRef.current?.stop({ reason: "resolved", immediate: true });
                   titleManagerRef.current?.stop();

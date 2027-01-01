@@ -1,6 +1,15 @@
 const mongoose = require("mongoose");
 
-const DEVICE_PLATFORMS = ["web", "windows", "android", "test"];
+const DEVICE_PLATFORMS = [
+  "web",
+  "windows",
+  "android",
+  "ios",
+  "macos",
+  "linux",
+  "unknown",
+  "test",
+];
 const DEVICE_ID_REGEX = /^[a-zA-Z0-9._:-]{6,128}$/;
 
 const deviceSchema = new mongoose.Schema(

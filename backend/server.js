@@ -28,6 +28,7 @@ const Device = require("./models/Device");
 const CallSession = require("./models/CallSession");
 const ScheduledAiCall = require("./models/ScheduledAiCall");
 const AiCallPreferences = require("./models/AiCallPreferences");
+const { seedNewUserDefaultPreferences } = require("./services/aiCallPreferences");
 const AiCallTranscript = require("./models/AiCallTranscript");
 const UserMemory = require("./models/UserMemory");
 const UserMemoryPreferences = require("./models/UserMemoryPreferences");
@@ -366,7 +367,46 @@ const callInviteRateLimits = new Map();
 const callSignalRateLimits = new Map();
 const SERVER_INSTANCE_ID = `cb_srv_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
 const ownedAcceptedCallSessions = new Map();
-const presenceRegistry = createPresenceRegistry();
+function emitPresenceUpdated(userId, status) {
+  if (!userId || !status) return;
+  io?.to?.("presence:authenticated")?.emit?.("presence:updated", {
+    userId: String(userId),
+    status,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function syncCallPresenceForSession(sessionLike, inCall) {
+  if (!sessionLike) return;
+  const callId = sessionLike.id || sessionLike._id;
+  if (!callId) return;
+  const participantIds = [];
+  if (sessionLike.callerType !== "ai" && sessionLike.callerId) {
+    participantIds.push(String(sessionLike.callerId));
+  }
+  if (sessionLike.calleeId) {
+    participantIds.push(String(sessionLike.calleeId));
+  }
+  for (const uid of new Set(participantIds)) {
+    const res = presenceRegistry.setUserInCall(uid, String(callId), Boolean(inCall));
+    if (res?.transitioned) {
+      emitPresenceUpdated(res.userId, res.status);
+    }
+  }
+}
+
+const rawPresenceGrace = process.env.PRESENCE_DISCONNECT_GRACE_MS;
+const presenceDisconnectGraceMs =
+  typeof rawPresenceGrace === "string" && rawPresenceGrace.trim() !== "" && Number.isFinite(Number(rawPresenceGrace))
+    ? Math.max(0, Math.min(Number(rawPresenceGrace), 120_000))
+    : 20_000;
+
+const presenceRegistry = createPresenceRegistry({
+  disconnectGraceMs: presenceDisconnectGraceMs,
+  onOfflineGraceExpired: (evt) => {
+    emitPresenceUpdated(evt.userId, evt.status);
+  },
+});
 const aiMediaBridge = createAiMediaBridge();
 const webPushService = createWebPushService({
   verifyDeviceOwnedByUser: async ({ userId, deviceId }) => {
@@ -385,6 +425,7 @@ const callNotificationHooks = {
   },
   onTerminalCall: ({ call, status, reason }) => {
     if (call?.id && status !== "accepted") {
+      untrackAcceptedCallSession(call.id, call);
       callLifecycleRuntime?.clearCallRuntime?.(call.id);
     }
     void webPushService.sendTerminalCallPush({ call, status, reason }).catch((err) => {
@@ -399,7 +440,7 @@ const callNotificationHooks = {
 function emitTerminalCallLifecycleEvent(eventName, evtPayload) {
   const safeCall = evtPayload?.call;
   if (!safeCall?.id) return;
-  untrackAcceptedCallSession(safeCall.id);
+  untrackAcceptedCallSession(safeCall.id, safeCall);
   if (safeCall.callerType === "ai") {
     if (eventName === "call:cancelled") {
       aiMediaBridge.notifyCancelled(evtPayload);
@@ -425,21 +466,29 @@ const callLifecycleRuntime = createCallLifecycleRuntime({
   getSafeCallSession,
   emitTerminalCallEvent: emitTerminalCallLifecycleEvent,
   isSocketConnected: (socketId) => Boolean(io?.sockets?.sockets?.has?.(socketId)),
+  isCalleePushReachable: (uid) => webPushService.isUserPushReachable(uid),
 });
 
 function trackAcceptedCallSession(session) {
   if (!session?._id || session.status !== "accepted") return;
   ownedAcceptedCallSessions.set(String(session._id), {
+    id: String(session._id),
     callerType: session.callerType === "ai" ? "ai" : "human",
     callerId: session.callerId ? String(session.callerId) : null,
     calleeId: session.calleeId ? String(session.calleeId) : null,
     offlineTicks: 0,
   });
+  syncCallPresenceForSession(session, true);
 }
 
-function untrackAcceptedCallSession(callId) {
-  if (!callId) return;
-  ownedAcceptedCallSessions.delete(String(callId));
+function untrackAcceptedCallSession(callId, fallbackCall = null) {
+  if (!callId && !fallbackCall) return;
+  const normalizedId = callId ? String(callId) : String(fallbackCall?.id || fallbackCall?._id || "");
+  const existing = normalizedId ? ownedAcceptedCallSessions.get(normalizedId) : null;
+  if (normalizedId) {
+    ownedAcceptedCallSessions.delete(normalizedId);
+  }
+  syncCallPresenceForSession(existing || fallbackCall, false);
 }
 
 function emitExpiredCallSessions(expiredSessions = []) {
@@ -450,7 +499,7 @@ function emitExpiredCallSessions(expiredSessions = []) {
       status: "missed",
       reason: safeCall.endReason || "timeout",
     };
-    untrackAcceptedCallSession(safeCall.id);
+    untrackAcceptedCallSession(safeCall.id, safeCall);
     callLifecycleRuntime.clearCallRuntime(safeCall.id);
     if (safeCall.callerType === "ai") {
       aiMediaBridge.notifyEnded(payload);
@@ -473,7 +522,7 @@ function emitRecoveredAcceptedCallSessions(recoveredSessions = []) {
       status: "ended",
       reason: safeCall.endReason || "server_interrupted",
     };
-    untrackAcceptedCallSession(safeCall.id);
+    untrackAcceptedCallSession(safeCall.id, safeCall);
     callLifecycleRuntime.clearCallRuntime(safeCall.id);
     if (safeCall.callerType === "ai") {
       aiMediaBridge.notifyEnded(payload);
@@ -535,8 +584,8 @@ async function renewOwnedAcceptedCallLeases({ force = false, now = new Date() } 
     const isLive =
       meta.callerType === "ai"
         ? aiMediaBridge.hasSession(callId)
-        : (meta.callerId && presenceRegistry.getUserPresence(meta.callerId).status === "online") ||
-          (meta.calleeId && presenceRegistry.getUserPresence(meta.calleeId).status === "online");
+        : (meta.callerId && presenceRegistry.isUserConnectedOrReconnecting(meta.callerId)) ||
+          (meta.calleeId && presenceRegistry.isUserConnectedOrReconnecting(meta.calleeId));
     if (isLive) {
       meta.offlineTicks = 0;
       liveIds.push(callId);
@@ -624,11 +673,7 @@ function sweepStalePresenceSockets() {
     io.sockets.sockets.has(socketId)
   );
   for (const entry of transitions) {
-    io.to("presence:authenticated").emit("presence:updated", {
-      userId: entry.userId,
-      status: "offline",
-      updatedAt: new Date().toISOString(),
-    });
+    emitPresenceUpdated(entry.userId, entry.status || "offline");
   }
   return transitions;
 }
@@ -758,7 +803,21 @@ app.use(apiRateLimit);
 function handleSocketConnection(socket) {
   const signalingRateLimits = [];
 
-  function bindAuthenticatedSocketPresence(targetSocket, resolvedDeviceId, resolvedPlatform) {
+  function normalizePresenceActivity(rawActivity) {
+    if (typeof rawActivity !== "string") return null;
+    const cleaned = rawActivity.trim().toLowerCase();
+    if (cleaned === "active" || cleaned === "away") {
+      return cleaned;
+    }
+    return null;
+  }
+
+  function bindAuthenticatedSocketPresence(
+    targetSocket,
+    resolvedDeviceId,
+    resolvedPlatform,
+    resolvedActivity = null
+  ) {
     if (!targetSocket.data?.userId || targetSocket.data?.isGuest || targetSocket.disconnected) {
       return null;
     }
@@ -769,6 +828,7 @@ function handleSocketConnection(socket) {
       deviceId: resolvedDeviceId,
       platform: resolvedPlatform || "web",
       socketId: targetSocket.id,
+      activity: resolvedActivity,
     });
 
     if (!registration) return null;
@@ -776,6 +836,7 @@ function handleSocketConnection(socket) {
     targetSocket.data.presenceSeq = registration.connectionSeq;
     targetSocket.data.deviceId = registration.deviceId;
     targetSocket.data.devicePlatform = registration.platform;
+    targetSocket.data.presenceActivity = registration.activity || "active";
 
     targetSocket.join(`user:${userIdStr}`);
     targetSocket.join("presence:authenticated");
@@ -789,11 +850,7 @@ function handleSocketConnection(socket) {
     });
 
     if (registration.transitioned) {
-      io.to("presence:authenticated").emit("presence:updated", {
-        userId: userIdStr,
-        status: "online",
-        updatedAt: new Date().toISOString(),
-      });
+      emitPresenceUpdated(userIdStr, presenceSnapshot.status);
     }
 
     if (resolvedDeviceId && !resolvedDeviceId.startsWith("web_default:")) {
@@ -807,10 +864,12 @@ function handleSocketConnection(socket) {
   }
 
   if (socket.data?.userId && !socket.data?.isGuest) {
+    const initialActivity = normalizePresenceActivity(socket.handshake?.auth?.activity) || "active";
     bindAuthenticatedSocketPresence(
       socket,
       socket.data.deviceId || null,
-      socket.data.devicePlatform || "web"
+      socket.data.devicePlatform || "web",
+      initialActivity
     );
   }
 
@@ -880,10 +939,12 @@ function handleSocketConnection(socket) {
         });
       }
 
+      const explicitActivity = normalizePresenceActivity(payload?.activity);
       const reg = bindAuthenticatedSocketPresence(
         socket,
         device.deviceId,
-        device.platform
+        device.platform,
+        explicitActivity || socket.data.presenceActivity || null
       );
       callLifecycleRuntime.markCalleeConnected(socket.data.userId);
       const snapshot = presenceRegistry.getUserPresence(socket.data.userId);
@@ -902,6 +963,62 @@ function handleSocketConnection(socket) {
         error: "Could not associate device with session.",
       });
     }
+  });
+
+  let activityTimestamps = [];
+  function checkActivityRate() {
+    const now = Date.now();
+    activityTimestamps = activityTimestamps.filter((ts) => now - ts < 10_000);
+    if (activityTimestamps.length >= 20) {
+      return false;
+    }
+    activityTimestamps.push(now);
+    return true;
+  }
+
+  socket.on("presence:activity", (payload = {}, callback) => {
+    const respond = typeof callback === "function" ? callback : () => {};
+    if (!socket.data?.userId || socket.data?.isGuest || socket.disconnected) {
+      return respond({ ok: false, error: "Authentication required." });
+    }
+    const rawState = normalizePresenceActivity(payload?.state);
+    if (!rawState) {
+      return respond({ ok: false, code: "INVALID_STATE", error: "State must be 'active' or 'away'." });
+    }
+    if (socket.data.presenceActivity === rawState) {
+      const snap = presenceRegistry.getUserPresence(socket.data.userId);
+      return respond({ ok: true, status: snap.status, deduplicated: true });
+    }
+    if (!checkActivityRate()) {
+      return respond({ ok: false, code: "RATE_LIMITED", error: "Too many activity updates." });
+    }
+    const res = presenceRegistry.setSocketActivity(socket.id, rawState);
+    if (!res) {
+      return respond({ ok: false, error: "Socket presence not registered." });
+    }
+    socket.data.presenceActivity = rawState;
+    if (res.transitioned) {
+      emitPresenceUpdated(res.userId, res.status);
+    }
+    return respond({ ok: true, status: res.status });
+  });
+
+  socket.on("presence:query", (payload = {}, callback) => {
+    const respond = typeof callback === "function" ? callback : () => {};
+    if (!socket.data?.userId || socket.data?.isGuest || socket.disconnected) {
+      return respond({ ok: false, error: "Authentication required." });
+    }
+    if (!checkActivityRate()) {
+      return respond({ ok: false, code: "RATE_LIMITED", error: "Too many realtime requests." });
+    }
+    const rawIds = Array.isArray(payload?.userIds) ? payload.userIds.slice(0, 50) : [];
+    const validIds = rawIds
+      .filter((id) => typeof id === "string" && /^[a-f0-9]{24}$/i.test(id.trim()))
+      .map((id) => id.trim().toLowerCase());
+    return respond({
+      ok: true,
+      presenceByUserId: presenceRegistry.getUsersPresence(validIds),
+    });
   });
 
   function isValidSignalingTarget(targetPeerId) {
@@ -1162,11 +1279,7 @@ function handleSocketConnection(socket) {
       socket.data?.presenceSeq ?? null
     );
     if (unregistered?.transitioned) {
-      io.to("presence:authenticated").emit("presence:updated", {
-        userId: unregistered.userId,
-        status: "offline",
-        updatedAt: new Date().toISOString(),
-      });
+      emitPresenceUpdated(unregistered.userId, unregistered.status);
     }
     if (
       unregistered?.deviceId &&
@@ -1251,6 +1364,11 @@ function handleSocketConnection(socket) {
     const tabId =
       typeof payload?.tabId === "string" ? payload.tabId.trim().slice(0, 64) : "";
 
+    const activeCallId =
+      typeof payload?.activeCallId === "string" && /^[a-f0-9]{24}$/i.test(payload.activeCallId.trim())
+        ? payload.activeCallId.trim().toLowerCase()
+        : null;
+
     callLifecycleRuntime.markCalleeConnected(socket.data.userId);
     callLifecycleRuntime.markCallerReconciled({
       socketId: socket.id,
@@ -1265,9 +1383,28 @@ function handleSocketConnection(socket) {
       if (pending.expiredTransitions?.length) {
         emitExpiredCallSessions(pending.expiredTransitions);
       }
-      respond({ ok: true, pendingCalls: pending.calls || [] });
+      let activeCallState = null;
+      if (activeCallId) {
+        const activeSession = await CallSession.findOne({
+          _id: activeCallId,
+          $or: [{ callerId: socket.data.userId }, { calleeId: socket.data.userId }],
+        })
+          .select("status endReason connectedAt")
+          .lean();
+        if (activeSession) {
+          activeCallState = {
+            id: activeCallId,
+            status: activeSession.status,
+            endReason: activeSession.endReason || "",
+            connectedAt: activeSession.connectedAt ? new Date(activeSession.connectedAt).toISOString() : null,
+          };
+        } else {
+          activeCallState = { id: activeCallId, status: "ended", endReason: "not_found", connectedAt: null };
+        }
+      }
+      respond({ ok: true, pendingCalls: pending.calls || [], activeCallState });
     } catch {
-      respond({ ok: true, pendingCalls: [] });
+      respond({ ok: true, pendingCalls: [], activeCallState: null });
     }
   });
 
@@ -1297,6 +1434,7 @@ function handleSocketConnection(socket) {
         callType: validation.value.callType,
         clientRequestId: validation.value.clientRequestId,
         presenceRegistry,
+        isCalleePushReachable: (uid) => webPushService.isUserPushReachable(uid),
       });
 
       if (result.expiredTransitions?.length) {
@@ -1764,7 +1902,7 @@ function handleSocketConnection(socket) {
       }
 
       const safeCall = getSafeCallSession(result.session);
-      untrackAcceptedCallSession(safeCall.id);
+      untrackAcceptedCallSession(safeCall.id, safeCall);
       callLifecycleRuntime.clearCallRuntime(safeCall.id);
       if (!result.idempotent) {
         const evtPayload = {
@@ -1952,7 +2090,25 @@ app.get("/", (req, res) => {
    AUTH
 ========================= */
 
+async function rollbackPartialRegistration(userId) {
+  if (!userId) return;
+  const results = await Promise.allSettled([
+    Session.deleteMany({ owner: userId }),
+    AiCallPreferences.deleteMany({ userId, optInConfirmedAt: null }),
+    User.deleteOne({ _id: userId }),
+  ]);
+  for (const res of results) {
+    if (res.status === "rejected") {
+      logSafeError("Rollback partial registration cleanup error", res.reason, {
+        component: "server",
+        operation: "rollbackPartialRegistration",
+      });
+    }
+  }
+}
+
 app.post("/api/auth/register", async (req, res) => {
+  let createdUserId = null;
   try {
     const { name, email, password, tag: rawTag } = req.body;
 
@@ -2039,6 +2195,13 @@ app.post("/api/auth/register", async (req, res) => {
       }
     }
 
+    createdUserId = user._id;
+
+    const seedResult = await seedNewUserDefaultPreferences(user._id);
+    if (!seedResult?.ok) {
+      throw new Error("Could not initialize default AI call preferences for new account.");
+    }
+
     const greetingSession = await createGreetingSession(user);
     const token = createToken(user._id.toString());
 
@@ -2051,6 +2214,9 @@ app.post("/api/auth/register", async (req, res) => {
       },
     });
   } catch (error) {
+    if (createdUserId) {
+      await rollbackPartialRegistration(createdUserId);
+    }
     if (isDuplicateKeyError(error, "email")) {
       return res.status(409).json({
         error: "An account with this email already exists. Please log in.",
@@ -4087,8 +4253,14 @@ if (require.main === module) {
     groqClient: groq,
     intelligenceEngine: centralIntelligence,
     speechProvider,
+    isRecipientPushReachable: (uid) => webPushService.isUserPushReachable(uid),
     onIncomingCallCreated: ({ call }) => callNotificationHooks.onIncomingCall({ call }),
     onIncomingCallTerminated: (evtPayload) => callNotificationHooks.onTerminalCall(evtPayload),
+    onCallSessionEnded: (evtPayload) => {
+      if (evtPayload?.call?.id) {
+        untrackAcceptedCallSession(evtPayload.call.id, evtPayload.call);
+      }
+    },
   });
   const aiCallWorker = createAiCallWorker({
     aiMediaExecutor,

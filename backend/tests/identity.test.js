@@ -8,6 +8,7 @@ const bcrypt = require("bcryptjs");
 
 const User = require("../models/User");
 const Session = require("../models/Session");
+const AiCallPreferences = require("../models/AiCallPreferences");
 const { app, createToken, getSafeUser } = require("../server");
 const {
   TAG_MIN_LENGTH,
@@ -208,6 +209,15 @@ test("Auth identity routes: register, tag claim authorization, concurrency confl
     const restoreSession = stubMethods(Session, {
       create: async (doc) => ({ _id: "507f1f77bcf86cd799439050", ...doc }),
     });
+    const restorePrefs = stubMethods(AiCallPreferences, {
+      findOneAndUpdate: (filter, update) => ({
+        lean: async () => ({
+          _id: "507f1f77bcf86cd799439060",
+          userId: filter.userId,
+          ...(update?.$setOnInsert || {}),
+        }),
+      }),
+    });
 
     try {
       await withServer(async (baseUrl) => {
@@ -230,6 +240,7 @@ test("Auth identity routes: register, tag claim authorization, concurrency confl
         assert.equal(typeof data.token, "string");
       });
     } finally {
+      restorePrefs();
       restoreSession();
       restoreUser();
     }
@@ -341,6 +352,15 @@ test("Auth identity routes: register, tag claim authorization, concurrency confl
     const restoreSession = stubMethods(Session, {
       create: async (doc) => ({ _id: "507f1f77bcf86cd799439051", ...doc }),
     });
+    const restorePrefs = stubMethods(AiCallPreferences, {
+      findOneAndUpdate: (filter, update) => ({
+        lean: async () => ({
+          _id: "507f1f77bcf86cd799439061",
+          userId: filter.userId,
+          ...(update?.$setOnInsert || {}),
+        }),
+      }),
+    });
 
     try {
       await withServer(async (baseUrl) => {
@@ -360,6 +380,7 @@ test("Auth identity routes: register, tag claim authorization, concurrency confl
         assert.equal(data.user.displayTag, `@${data.user.tag}`);
       });
     } finally {
+      restorePrefs();
       restoreSession();
       restore();
     }

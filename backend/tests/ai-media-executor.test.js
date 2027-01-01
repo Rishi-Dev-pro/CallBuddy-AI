@@ -1273,3 +1273,189 @@ test(
     }
   }
 );
+
+test(
+  "aiMediaExecutor invokes onIncomingCallTerminated when scheduled AI ringTimer expires unanswered",
+  { timeout: 10000 },
+  async () => {
+    const senderId = new mongoose.Types.ObjectId();
+    const recipientId = new mongoose.Types.ObjectId();
+    const schedId = new mongoose.Types.ObjectId();
+    const now = new Date();
+    const store = createInMemoryStore({
+      usersMap: new Map([
+        [String(senderId), { _id: senderId, tag: "rishi", name: "Rishi" }],
+        [String(recipientId), { _id: recipientId, tag: "alex", name: "Alex" }],
+      ]),
+      prefsMap: new Map([
+        [
+          String(recipientId),
+          {
+            userId: recipientId,
+            aiCallsEnabled: true,
+            permissionMode: "anyone",
+            allowedCategories: ["reminder", "check_in", "custom"],
+            maxCallsPerDay: 5,
+          },
+        ],
+      ]),
+    });
+    const emittedEvents = [];
+    const terminatedNotifications = [];
+    const restoreIo = stubMethods(io, {
+      to(room) {
+        return {
+          emit(event, payload) {
+            emittedEvents.push({ room, event, payload });
+          },
+        };
+      },
+    });
+    presenceRegistry.registerConnection({
+      userId: String(recipientId),
+      deviceId: "device-alex-ring-exp",
+      socketId: "sock-alex-ring-exp",
+    });
+
+    store.scheduledDocs.set(String(schedId), {
+      _id: schedId,
+      senderId,
+      recipientId,
+      senderTagSnapshot: "rishi",
+      recipientTagSnapshot: "alex",
+      status: "queued",
+      leaseOwner: "worker_ring_exp",
+      leaseExpiresAt: new Date(now.getTime() + 60_000),
+      attemptCount: 1,
+      maxAttempts: 3,
+      category: "reminder",
+      timezone: "UTC",
+      instructions: "Test unanswered AI ring termination push dispatch.",
+      aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+    });
+
+    const executor = createAiMediaExecutor({
+      io,
+      presenceRegistry,
+      aiMediaBridge,
+      speechProvider: { async transcribe() { return ""; } },
+      groqClient: { chat: { completions: { create: async () => ({ choices: [{ message: { content: "{}" } }] }) } } },
+      textToSpeech: createAiTextToSpeech({ provider: "mock" }),
+      createPeer: (opts) => createAiMediaPeer({ iceServers: [], ...opts }),
+      inviteTimeoutMs: 120,
+      onIncomingCallTerminated: async (payload) => {
+        terminatedNotifications.push(payload);
+      },
+    });
+
+    try {
+      const ringRes = await processScheduledAiCall(String(schedId), {
+        workerId: "worker_ring_exp",
+        aiMediaExecutor: executor,
+      });
+      assert.equal(ringRes.ok, true);
+      assert.equal(ringRes.outcome, "ringing");
+
+      const deadline = Date.now() + 2000;
+      while (terminatedNotifications.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(terminatedNotifications.length, 1);
+      assert.equal(terminatedNotifications[0].status, "missed");
+      assert.equal(terminatedNotifications[0].reason, "timeout");
+      assert.equal(terminatedNotifications[0].call.id, ringRes.callSession.id);
+    } finally {
+      await executor.shutdown();
+      aiMediaBridge.clear();
+      presenceRegistry.unregisterConnection("sock-alex-ring-exp");
+      restoreIo();
+      store.restore();
+    }
+  }
+);
+
+test(
+  "aiMediaExecutor initiates scheduled AI call to offline push-reachable recipient cleanly",
+  { timeout: 10000 },
+  async () => {
+    const senderId = new mongoose.Types.ObjectId();
+    const recipientId = new mongoose.Types.ObjectId();
+    const schedId = new mongoose.Types.ObjectId();
+    const now = new Date();
+    const store = createInMemoryStore({
+      usersMap: new Map([
+        [String(senderId), { _id: senderId, tag: "rishi", name: "Rishi" }],
+        [String(recipientId), { _id: recipientId, tag: "alex", name: "Alex" }],
+      ]),
+      prefsMap: new Map([
+        [
+          String(recipientId),
+          {
+            userId: recipientId,
+            aiCallsEnabled: true,
+            permissionMode: "anyone",
+            allowedCategories: ["reminder", "check_in", "custom"],
+            maxCallsPerDay: 5,
+          },
+        ],
+      ]),
+    });
+    const createdCalls = [];
+    const restoreIo = stubMethods(io, {
+      to() {
+        return { emit() {} };
+      },
+    });
+    store.scheduledDocs.set(String(schedId), {
+      _id: schedId,
+      senderId,
+      recipientId,
+      senderTagSnapshot: "rishi",
+      recipientTagSnapshot: "alex",
+      status: "queued",
+      leaseOwner: "worker_push_reach",
+      leaseExpiresAt: new Date(now.getTime() + 60_000),
+      attemptCount: 1,
+      maxAttempts: 3,
+      category: "reminder",
+      timezone: "UTC",
+      instructions: "Test scheduled AI call reaching offline push-enabled user.",
+      aiAgent: { mode: "scripted_reminder", voiceId: "default" },
+    });
+
+    // Notice recipientId is NOT registered in presenceRegistry (offline)
+    let pushReachChecks = 0;
+    const executor = createAiMediaExecutor({
+      io,
+      presenceRegistry,
+      aiMediaBridge,
+      speechProvider: { async transcribe() { return ""; } },
+      groqClient: { chat: { completions: { create: async () => ({ choices: [{ message: { content: "{}" } }] }) } } },
+      textToSpeech: createAiTextToSpeech({ provider: "mock" }),
+      createPeer: (opts) => createAiMediaPeer({ iceServers: [], ...opts }),
+      inviteTimeoutMs: 250,
+      isRecipientPushReachable: async (uid) => {
+        pushReachChecks += 1;
+        return String(uid) === String(recipientId);
+      },
+      onIncomingCallCreated: ({ call }) => createdCalls.push(call),
+    });
+
+    try {
+      const res = await processScheduledAiCall(String(schedId), {
+        workerId: "worker_push_reach",
+        aiMediaExecutor: executor,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.outcome, "ringing");
+      assert.equal(createdCalls.length, 1);
+      assert.equal(createdCalls[0].calleeId, String(recipientId));
+      assert.equal(pushReachChecks, 1, "aiMediaExecutor must not duplicate offline push reachability check");
+    } finally {
+      await executor.shutdown();
+      aiMediaBridge.clear();
+      restoreIo();
+      store.restore();
+    }
+  }
+);

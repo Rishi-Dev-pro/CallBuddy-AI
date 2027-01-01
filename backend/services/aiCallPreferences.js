@@ -17,6 +17,7 @@ const DEFAULT_MAX_CALLS_PER_DAY = 3;
 const MAX_PREFERENCE_LIST_LENGTH = 100;
 const ALLOWED_PREFERENCE_PATCH_KEYS = new Set([
   "aiCallsEnabled",
+  "inAppNotificationsEnabled",
   "permissionMode",
   "timezone",
   "allowedSenderIds",
@@ -57,8 +58,10 @@ function getSafeAiCallPreferences(prefDoc, fallbackUserId = null, hydratedUsersB
 
   return {
     userId,
-    // Explicit opt-in required: unconfigured users and legacy docs default to false
+    // Explicit opt-in / seeded policy v3 required: legacy unconfigured docs preserve false; new accounts seed true
     aiCallsEnabled: Boolean(prefDoc && prefDoc.aiCallsEnabled === true),
+    inAppNotificationsEnabled:
+      prefDoc && prefDoc.inAppNotificationsEnabled === false ? false : true,
     policyVersion: Number.isInteger(prefDoc?.policyVersion) ? prefDoc.policyVersion : 2,
     optInConfirmedAt: prefDoc?.optInConfirmedAt
       ? new Date(prefDoc.optInConfirmedAt).toISOString()
@@ -106,6 +109,28 @@ async function migrateLegacyDefaultAiPreferences() {
       },
     }
   );
+}
+
+async function seedNewUserDefaultPreferences(userId) {
+  const cleanUserId = validateObjectId(userId);
+  if (!cleanUserId) {
+    return { ok: false, error: "Valid userId required." };
+  }
+  const seeded = await AiCallPreferences.findOneAndUpdate(
+    { userId: cleanUserId },
+    {
+      $setOnInsert: {
+        userId: cleanUserId,
+        aiCallsEnabled: true,
+        inAppNotificationsEnabled: true,
+        policyVersion: 3,
+        optInConfirmedAt: null,
+        permissionMode: "anyone",
+      },
+    },
+    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
+  ).lean();
+  return { ok: true, preferences: getSafeAiCallPreferences(seeded, cleanUserId) };
 }
 
 async function hydratePreferenceProfiles(prefDoc) {
@@ -341,7 +366,12 @@ async function updateRecipientAiCallPreferences(userId, rawBody) {
   return withScheduleLocks([`prefs:${cleanUserId}`], async () => {
     const existing = await AiCallPreferences.findOne({ userId: cleanUserId }).lean();
     const currentSafe = getSafeAiCallPreferences(existing, cleanUserId);
-    const updateSet = { policyVersion: 2 };
+    const updateSet = {
+      policyVersion:
+        Number.isInteger(existing?.policyVersion) && existing.policyVersion >= 3
+          ? existing.policyVersion
+          : 2,
+    };
 
     if (rawBody.aiCallsEnabled !== undefined) {
       if (typeof rawBody.aiCallsEnabled !== "boolean") {
@@ -354,6 +384,18 @@ async function updateRecipientAiCallPreferences(userId, rawBody) {
       }
       updateSet.aiCallsEnabled = rawBody.aiCallsEnabled;
       updateSet.optInConfirmedAt = rawBody.aiCallsEnabled ? new Date() : null;
+    }
+
+    if (rawBody.inAppNotificationsEnabled !== undefined) {
+      if (typeof rawBody.inAppNotificationsEnabled !== "boolean") {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: "INVALID_PREFERENCES",
+          error: "inAppNotificationsEnabled must be boolean.",
+        };
+      }
+      updateSet.inAppNotificationsEnabled = rawBody.inAppNotificationsEnabled;
     }
 
     if (rawBody.permissionMode !== undefined) {
@@ -539,6 +581,7 @@ module.exports = {
   MAX_PREFERENCE_LIST_LENGTH,
   getSafeAiCallPreferences,
   migrateLegacyDefaultAiPreferences,
+  seedNewUserDefaultPreferences,
   getRecipientAiCallPreferences,
   updateRecipientAiCallPreferences,
 };

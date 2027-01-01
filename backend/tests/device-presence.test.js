@@ -103,7 +103,7 @@ test("Device schema, validation helpers, and safe serialization", async (t) => {
   });
 
   await t.test("validateDeviceRegistration accepts valid platforms & sanitizes metadata", () => {
-    for (const platform of ["web", "WINDOWS", "Android", "test"]) {
+    for (const platform of ["web", "WINDOWS", "Android", "ios", "macOS", "LINUX", "unknown", "test"]) {
       const res = validateDeviceRegistration(
         {
           deviceId: `dev-${platform.toLowerCase()}-001`,
@@ -132,7 +132,7 @@ test("Device schema, validation helpers, and safe serialization", async (t) => {
       { deviceId: "a".repeat(129), platform: "web" },
       { deviceId: "bad$device!id", platform: "web" },
       { deviceId: "web_default:victim", platform: "web" },
-      { deviceId: "valid_device_1", platform: "ios" },
+      { deviceId: "valid_device_1", platform: "watchos" },
       { deviceId: "valid_device_1", platform: "smartfridge" },
       { deviceId: "valid_device_1", platform: "web", deviceName: "bad\u0007name" },
       { deviceId: "valid_device_1", platform: "web", deviceName: "x".repeat(65) },
@@ -769,9 +769,9 @@ test("Socket.IO middleware & presence handlers enforce device ownership and gues
 
       aliceSock2.disconnected = true;
       aliceSock2.trigger("disconnect");
-      assert.equal(presenceRegistry.getUserPresence(aliceId).status, "offline");
+      assert.equal(presenceRegistry.getUserPresence(aliceId).status, "reconnecting");
       assert.equal(
-        roomEmissions.some((e) => e.payload.userId === aliceId && e.payload.status === "offline"),
+        roomEmissions.some((e) => e.payload.userId === aliceId && e.payload.status === "reconnecting"),
         true
       );
 
@@ -787,19 +787,37 @@ test("Socket.IO middleware & presence handlers enforce device ownership and gues
       // Disconnect mid-DB lookup
       raceSock.disconnected = true;
       raceSock.trigger("disconnect");
-      assert.equal(presenceRegistry.getUserPresence(aliceId).status, "offline");
+      assert.equal(presenceRegistry.getUserPresence(aliceId).status, "reconnecting");
 
       pendingLookupResolve();
       const raceAck = await racePromise;
       assert.equal(raceAck.ok, false);
       assert.match(raceAck.error, /disconnected/i);
-      assert.equal(
+      assert.notEqual(
         presenceRegistry.getUserPresence(aliceId).status,
-        "offline",
+        "online",
         "Socket disconnected mid-register must NEVER appear falsely online"
       );
 
-      // 5. sweepStalePresenceSockets clears orphaned sockets (Bob) and broadcasts offline
+      // 5. presence:activity & presence:query behave accurately and reject malformed inputs
+      const querySock = createFakeSocket({ id: "handler_query_1", token: aliceToken });
+      await runIoMiddlewares(querySock);
+      handleSocketConnection(querySock);
+      const actAwayAck = await new Promise((resolve) =>
+        querySock.trigger("presence:activity", { state: "away" }, resolve)
+      );
+      assert.equal(actAwayAck.ok, true);
+      assert.equal(actAwayAck.status, "away");
+      const bobQueryAck = await new Promise((resolve) =>
+        querySock.trigger("presence:query", { userIds: [bobId, "invalid_id"] }, resolve)
+      );
+      assert.equal(bobQueryAck.ok, true);
+      assert.equal(bobQueryAck.presenceByUserId[bobId], "online");
+      assert.equal(bobQueryAck.presenceByUserId.invalid_id, undefined);
+      querySock.disconnected = true;
+      querySock.trigger("disconnect");
+
+      // 6. sweepStalePresenceSockets clears orphaned sockets (Bob) and bypasses grace to broadcast offline
       const swept = sweepStalePresenceSockets();
       assert.equal(swept.length, 1);
       assert.equal(swept[0].userId, bobId);
@@ -808,6 +826,140 @@ test("Socket.IO middleware & presence handlers enforce device ownership and gues
         roomEmissions.some((e) => e.payload.userId === bobId && e.payload.status === "offline"),
         true
       );
+    } finally {
+      presenceRegistry.clear();
+      restoreIo();
+      restoreDevice();
+    }
+  });
+
+  await t.test("5-state presence transitions: away, in_call, disconnect grace expiry, and reconnect cancellation", async () => {
+    const expiredEvents = [];
+    const reg = createPresenceRegistry({
+      disconnectGraceMs: 45,
+      onOfflineGraceExpired: (evt) => expiredEvents.push(evt),
+    });
+
+    const u1 = "507f1f77bcf86cd799439801";
+    const u2 = "507f1f77bcf86cd799439802";
+    reg.registerConnection({ userId: u1, deviceId: "d1", socketId: "s1" });
+    reg.registerConnection({ userId: u1, deviceId: "d2", socketId: "s2" });
+    reg.registerConnection({ userId: u2, deviceId: "d3", socketId: "s3" });
+
+    // Only when all user devices report away does user transition to away
+    const a1 = reg.setSocketActivity("s1", "away");
+    assert.equal(a1.status, "online");
+    assert.equal(a1.transitioned, false);
+
+    const a2 = reg.setSocketActivity("s2", "away");
+    assert.equal(a2.status, "away");
+    assert.equal(a2.transitioned, true);
+
+    // in_call overrides away/online and restores cleanly on call end
+    const inCall = reg.setUserInCall(u1, "call_p3_1", true);
+    assert.equal(inCall.status, "in_call");
+    assert.equal(inCall.transitioned, true);
+
+    const outCall = reg.setUserInCall(u1, "call_p3_1", false);
+    assert.equal(outCall.status, "away");
+    assert.equal(outCall.transitioned, true);
+
+    // Reconnecting during grace cancels expiration cleanly
+    reg.unregisterConnection("s3");
+    assert.equal(reg.getUserPresence(u2).status, "reconnecting");
+    assert.equal(reg.isUserConnectedOrReconnecting(u2), true);
+    reg.registerConnection({ userId: u2, deviceId: "d3", socketId: "s3_new" });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(expiredEvents.some((e) => e.userId === u2), false);
+    assert.equal(reg.getUserPresence(u2).status, "online");
+
+    // Genuine disconnect without reconnect expires to offline after grace
+    reg.unregisterConnection("s3_new");
+    assert.equal(reg.getUserPresence(u2).status, "reconnecting");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(reg.getUserPresence(u2).status, "offline");
+    assert.equal(expiredEvents.some((e) => e.userId === u2 && e.status === "offline"), true);
+
+    reg.destroy();
+  });
+
+  await t.test("Issue 3 Remediation: hidden reconnect preserves away immediately without online flash and ignores stale socket activity", async () => {
+    const uHidden = "507f1f77bcf86cd799439811";
+    const devId = "hidden_dev_1";
+    const tokHidden = createToken(uHidden);
+
+    const restoreDevice = stubMethods(Device, {
+      findOne: async ({ deviceId }) =>
+        deviceId === devId ? { deviceId: devId, userId: uHidden, platform: "android", isActive: true } : null,
+      updateOne: async () => ({ modifiedCount: 1 }),
+    });
+    const roomEvents = [];
+    const restoreIo = stubMethods(io, {
+      to: (room) => ({
+        emit: (event, payload) => roomEvents.push({ room, event, payload }),
+      }),
+    });
+
+    try {
+      presenceRegistry.clear();
+
+      // Reconnect with handshake auth.activity = "away" registers directly as away (never flashes online)
+      const hiddenSock = createFakeSocket({
+        id: "sock_hidden_reconn_1",
+        token: tokHidden,
+        deviceId: devId,
+      });
+      hiddenSock.handshake.auth.activity = "away";
+      await runIoMiddlewares(hiddenSock);
+      handleSocketConnection(hiddenSock);
+
+      assert.equal(presenceRegistry.getUserPresence(uHidden).status, "away");
+      assert.equal(
+        roomEvents.some((e) => e.payload.userId === uHidden && e.payload.status === "online"),
+        false
+      );
+
+      // presence:register carrying activity: "away" preserves away cleanly
+      const regAck = await new Promise((resolve) =>
+        hiddenSock.trigger("presence:register", { deviceId: devId, activity: "away" }, resolve)
+      );
+      assert.equal(regAck.ok, true);
+      assert.equal(regAck.status, "away");
+      assert.equal(presenceRegistry.getUserPresence(uHidden).status, "away");
+
+      // Unregistered socket presence:activity via Socket.IO handler does NOT poison presence state
+      const ghostSock = createFakeSocket({ id: "sock_unreg_ghost", token: tokHidden });
+      ghostSock.handshake.auth.activity = "away";
+      await runIoMiddlewares(ghostSock);
+      handleSocketConnection(ghostSock);
+      presenceRegistry.unregisterConnection(ghostSock.id, null, { bypassGrace: true });
+      delete ghostSock.data.presenceActivity;
+      const actFailAck = await new Promise((resolve) =>
+        ghostSock.trigger("presence:activity", { state: "active" }, resolve)
+      );
+      assert.equal(actFailAck.ok, false);
+      assert.equal(ghostSock.data.presenceActivity, undefined);
+      assert.equal(presenceRegistry.getUserPresence(uHidden).status, "away");
+
+      // Disconnecting older socket cannot overwrite newer socket's visible/active presence
+      const newerSock = createFakeSocket({
+        id: "sock_hidden_reconn_2",
+        token: tokHidden,
+        deviceId: devId,
+      });
+      newerSock.handshake.auth.activity = "active";
+      await runIoMiddlewares(newerSock);
+      handleSocketConnection(newerSock);
+      assert.equal(presenceRegistry.getUserPresence(uHidden).status, "online");
+
+      // Older hidden socket becomes away / disconnects: active call or newer socket keeps authoritative status
+      presenceRegistry.setUserInCall(uHidden, "call_issue3_1", true);
+      assert.equal(presenceRegistry.getUserPresence(uHidden).status, "in_call");
+      hiddenSock.disconnected = true;
+      hiddenSock.trigger("disconnect");
+      assert.equal(presenceRegistry.getUserPresence(uHidden).status, "in_call");
+      presenceRegistry.setUserInCall(uHidden, "call_issue3_1", false);
+      assert.equal(presenceRegistry.getUserPresence(uHidden).status, "online");
     } finally {
       presenceRegistry.clear();
       restoreIo();

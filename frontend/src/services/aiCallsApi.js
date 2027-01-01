@@ -147,6 +147,9 @@ export function buildPreferencesPatchPayload(draft = {}) {
 
   return {
     aiCallsEnabled: Boolean(draft.aiCallsEnabled),
+    ...(draft.inAppNotificationsEnabled !== undefined
+      ? { inAppNotificationsEnabled: Boolean(draft.inAppNotificationsEnabled) }
+      : {}),
     permissionMode: AI_PERMISSION_MODES.some((m) => m.value === draft.permissionMode)
       ? draft.permissionMode
       : "anyone",

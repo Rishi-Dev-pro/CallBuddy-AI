@@ -45,6 +45,7 @@ function createSwHarness({ focusedVisibleClient = false } = {}) {
       return focusedVisibleClient
         ? [
             {
+              url: "https://call-buddy-ai.vercel.app/",
               focused: true,
               visibilityState: "visible",
               async focus() {
@@ -57,6 +58,7 @@ function createSwHarness({ focusedVisibleClient = false } = {}) {
           ]
         : [
             {
+              url: "https://call-buddy-ai.vercel.app/",
               focused: false,
               visibilityState: "hidden",
               async focus() {
@@ -75,6 +77,7 @@ function createSwHarness({ focusedVisibleClient = false } = {}) {
   };
 
   const selfObj = {
+    location: { origin: "https://call-buddy-ai.vercel.app" },
     clients: mockClients,
     skipWaiting() {},
     registration: {
@@ -1714,4 +1717,629 @@ test("Chrome Push Remediation 10: handles stale/redundant SW re-registration, SW
   assert.equal(mgr.getState().subscribed, false);
   assert.equal(mgr.getState().deviceSubscribed, false);
   assert.equal(mgr.getState().deliveryOperational, false);
+});
+
+test("Phase 1 & 2: Android showNotification fallback, SW cold-start claim & tab routing, DEVICE_NOT_REGISTERED retry, and syncAndEnsureSubscription", async () => {
+  // 1. Android Chrome TypeError on new Notification(...) falls back safely to ServiceWorkerRegistration.showNotification
+  const swShown = [];
+  const swClosed = [];
+  const swReg = {
+    async showNotification(title, options) {
+      swShown.push({ title, options });
+    },
+    async getNotifications({ tag } = {}) {
+      return tag ? [{ tag, close: () => swClosed.push(tag) }] : [];
+    },
+  };
+  function AndroidThrowingNotification() {
+    throw new TypeError("Illegal constructor. Use ServiceWorkerRegistration.showNotification() instead.");
+  }
+  AndroidThrowingNotification.permission = "granted";
+  AndroidThrowingNotification.requestPermission = async () => "granted";
+
+  const androidAdapter = createNotificationAdapter({
+    win: { Notification: AndroidThrowingNotification, PushManager: function PushManager() {}, isSecureContext: true },
+    doc: { hidden: true, visibilityState: "hidden", hasFocus: () => false },
+    nav: { serviceWorker: { async getRegistration() { return swReg; } } },
+  });
+
+  const shownRes = androidAdapter.notifyIncomingCall({
+    id: "507f1f77bcf86cd799439701",
+    callerType: "human",
+    caller: { name: "Bob", displayTag: "@bob" },
+  });
+  assert.equal(shownRes.reason, "service_worker_fallback");
+  // Wait microtask for getRegistration fallback
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(swShown.length, 1);
+  assert.equal(swShown[0].options.icon, "/icon-192.png");
+  assert.equal(swShown[0].options.badge, "/badge-96.png");
+  assert.deepEqual(swShown[0].options.vibrate, [240, 120, 240, 120, 320]);
+
+  // Pre-bound SW registration takes service_worker path directly without touching new Notification
+  androidAdapter.setRegistration(swReg);
+  const directSwRes = androidAdapter.notifyIncomingCall({
+    id: "507f1f77bcf86cd799439709",
+    callerType: "human",
+    caller: { name: "Carol", displayTag: "@carol" },
+  });
+  assert.equal(directSwRes.shown, true);
+  assert.equal(directSwRes.via, "service_worker");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(swShown.length, 2);
+
+  androidAdapter.closeIncomingNotification("507f1f77bcf86cd799439701");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(swClosed[0], "callbuddy-call-507f1f77bcf86cd799439701");
+  androidAdapter.destroy();
+
+  // 2. Service Worker prioritizes Call Studio client over Voice Room tab and supports single-claim cold-start action
+  const code = fs.readFileSync(SW_PATH, "utf8");
+  const swListeners = new Map();
+  const openedUrls = [];
+  const postedToStudio = [];
+  const postedToVoice = [];
+  const clientsList = [
+    {
+      url: "https://call-buddy-ai.vercel.app/voice-room/room1",
+      focused: true,
+      visibilityState: "visible",
+      async focus() { return this; },
+      postMessage(m) { postedToVoice.push(m); },
+    },
+    {
+      url: "https://call-buddy-ai.vercel.app/",
+      focused: false,
+      visibilityState: "hidden",
+      async focus() { return this; },
+      postMessage(m) { postedToStudio.push(m); },
+    },
+  ];
+  let customClients = clientsList;
+  const selfCustom = {
+    location: { origin: "https://call-buddy-ai.vercel.app" },
+    clients: {
+      async claim() {},
+      async matchAll() { return customClients; },
+      async openWindow(url) { openedUrls.push(url); return null; },
+    },
+    skipWaiting() {},
+    registration: {
+      async getNotifications() { return []; },
+      async showNotification() {},
+    },
+    addEventListener(t, fn) { swListeners.set(t, fn); },
+  };
+  vm.runInNewContext(code, { self: selfCustom, encodeURIComponent, URL, String, Object, Map, Date, Promise });
+
+  // Clicking when Call Studio client exists routes action to Call Studio client (not /voice-room/ tab)
+  const clickWait = [];
+  swListeners.get("notificationclick")({
+    action: "accept",
+    notification: { data: { callId: "507f1f77bcf86cd799439702", url: "/?view=calls" }, close() {} },
+    waitUntil(p) { clickWait.push(Promise.resolve(p)); },
+  });
+  await Promise.all(clickWait);
+  assert.equal(postedToStudio.length, 1);
+  assert.equal(postedToVoice.length, 0);
+
+  // Cold-start openWindow queues action for secure postMessage claim (without leaking action= in URL)
+  customClients = [];
+  const coldWait = [];
+  swListeners.get("notificationclick")({
+    action: "decline",
+    notification: { data: { callId: "507f1f77bcf86cd799439703", url: "/?view=calls" }, close() {} },
+    waitUntil(p) { coldWait.push(Promise.resolve(p)); },
+  });
+  await Promise.all(coldWait);
+  assert.equal(openedUrls.length, 1);
+  assert.equal(openedUrls[0].includes("incomingAction="), false);
+
+  const replies = [];
+  // Foreign origin or /voice-room/ claim must be rejected fail-closed
+  swListeners.get("message")({
+    origin: "https://evil.example.com",
+    data: { type: "callbuddy:claim-notification-action", callId: "507f1f77bcf86cd799439703" },
+    source: { url: "https://call-buddy-ai.vercel.app/", postMessage: (msg) => replies.push(msg) },
+  });
+  swListeners.get("message")({
+    origin: "https://call-buddy-ai.vercel.app",
+    data: { type: "callbuddy:claim-notification-action", callId: "507f1f77bcf86cd799439703" },
+    source: { url: "https://call-buddy-ai.vercel.app/voice-room/r1", postMessage: (msg) => replies.push(msg) },
+  });
+  assert.equal(replies.length, 0);
+
+  swListeners.get("message")({
+    origin: "https://call-buddy-ai.vercel.app",
+    data: { type: "callbuddy:claim-notification-action", callId: "507f1f77bcf86cd799439703" },
+    source: { url: "https://call-buddy-ai.vercel.app/", postMessage: (msg) => replies.push(msg) },
+  });
+  swListeners.get("message")({
+    origin: "https://call-buddy-ai.vercel.app",
+    data: { type: "callbuddy:claim-notification-action", callId: "507f1f77bcf86cd799439703" },
+    source: { url: "https://call-buddy-ai.vercel.app/", postMessage: (msg) => replies.push(msg) },
+  });
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].action, "reject");
+
+  // 3. detectDevicePlatform Client Hints + DEVICE_NOT_REGISTERED retry + syncAndEnsureSubscription on granted
+  assert.equal(
+    detectDevicePlatform({ userAgentData: { platform: "Android" }, userAgent: "Mozilla/5.0" }),
+    "android"
+  );
+  assert.equal(
+    detectDevicePlatform({ userAgentData: { platform: "macOS" }, userAgent: "Mozilla/5.0" }),
+    "macos"
+  );
+
+  let deviceRegAttempts = 0;
+  let subscribePostAttempts = 0;
+  let deviceRegistered = false;
+  let currentSub = null;
+  const pubKeyBytes = new Uint8Array(65).fill(3);
+  const subKeyB64 = globalThis
+    .btoa(String.fromCharCode(...pubKeyBytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+  const retryStorage = createMemoryStorage();
+  const retryWorker = {
+    state: "activated",
+    scriptURL: "https://call-buddy-ai.vercel.app/sw.js",
+  };
+  const retryReg = {
+    active: retryWorker,
+    scope: "https://call-buddy-ai.vercel.app/",
+    pushManager: {
+      async getSubscription() { return currentSub; },
+      async subscribe({ applicationServerKey }) {
+        currentSub = {
+          endpoint: "https://fcm.googleapis.com/fcm/send/retry_ok_1",
+          options: { applicationServerKey },
+          toJSON: () => ({
+            endpoint: "https://fcm.googleapis.com/fcm/send/retry_ok_1",
+            keys: { p256dh: "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM", auth: "tBHItJI5svbpez7KI4CCXg" },
+          }),
+          async unsubscribe() { currentSub = null; },
+        };
+        return currentSub;
+      },
+    },
+  };
+
+  const retryMgr = createPushSubscriptionManager({
+    apiBaseUrl: "https://callbuddy-ai.duckdns.org",
+    getAuthToken: () => "tok_retry",
+    getCurrentUser: () => ({ id: "507f1f77bcf86cd799439710" }),
+    storage: retryStorage,
+    win: {
+      isSecureContext: true,
+      location: { origin: "https://call-buddy-ai.vercel.app" },
+      PushManager: function PushManager() {},
+      Notification: { permission: "granted" },
+    },
+    nav: {
+      userAgentData: { platform: "Android" },
+      userAgent: "Mozilla/5.0 (Linux; Android 14)",
+      serviceWorker: {
+        async register() { return retryReg; },
+        get ready() { return Promise.resolve(retryReg); },
+      },
+    },
+    ensureDeviceRegistered: async () => {
+      deviceRegAttempts += 1;
+      deviceRegistered = true;
+      return { deviceId: "web_retry_dev_1" };
+    },
+    fetchFn: async (url, opts) => {
+      if (url.endsWith("/api/push/vapid-public-key")) {
+        return { ok: true, status: 200, json: async () => ({ configured: true, publicKey: subKeyB64 }) };
+      }
+      if (url.endsWith("/api/push/subscribe") && opts?.method === "POST") {
+        subscribePostAttempts += 1;
+        if (subscribePostAttempts === 1) {
+          // Simulate backend race reporting DEVICE_NOT_REGISTERED once even after pre-check
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ code: "DEVICE_NOT_REGISTERED", error: "Device must be registered first." }),
+          };
+        }
+        assert.equal(deviceRegistered, true);
+        return { ok: true, status: 201, json: async () => ({ ok: true, subscription: { deviceId: "web_retry_dev_1" } }) };
+      }
+      if (url.includes("/api/push/status")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            vapidConfigured: true,
+            activeSubscriptionCount: 1,
+            deviceSubscribed: true,
+            deliveryOperational: true,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  // Granted permission triggers auto-subscribe and recovers cleanly from 403 DEVICE_NOT_REGISTERED retry
+  const autoRes = await retryMgr.syncAndEnsureSubscription();
+  assert.equal(autoRes.ok, true);
+  assert.equal(subscribePostAttempts, 2);
+  assert.equal(deviceRegAttempts >= 2, true);
+  assert.equal(retryMgr.getState().subscribed, true);
+  assert.equal(retryMgr.getState().diagnosticStatus, "active");
+
+  // Cooldown prevents redundant syncs on rapid tab switching
+  const cachedRes = await retryMgr.syncAndEnsureSubscription();
+  assert.equal(cachedRes.cached, true);
+  assert.equal(subscribePostAttempts, 2);
+
+  // Explicit Disable Push persists opt-out so syncAndEnsureSubscription AND syncExistingSubscription
+  // do NOT re-enable even if a stale browser subscription remains in PushManager
+  await retryMgr.disablePushNotifications({ unsubscribeBrowser: false });
+  const optOutSync = await retryMgr.syncAndEnsureSubscription({ force: true });
+  assert.equal(optOutSync.subscribed, false);
+  assert.equal(optOutSync.optedOut, true);
+  assert.equal(subscribePostAttempts, 2);
+});
+
+test("Gravitas fixes: inAppAlertsEnabled enforces suppression, stale call:reconcile cleans ended call, and device marker recovers on connect_error", async () => {
+  const { hasRegisteredDeviceLocally, markDeviceRegisteredLocally } = await import(
+    "../src/services/callDiscoveryService.js"
+  );
+  const storage = createMemoryStorage();
+  markDeviceRegisteredLocally("u_ctrl_1", "web_stale_dev_1", storage);
+  assert.equal(hasRegisteredDeviceLocally("u_ctrl_1", "web_stale_dev_1", storage), true);
+
+  let notifyCount = 0;
+  let ringCount = 0;
+  const listeners = new Map();
+  const socket = {
+    connected: false,
+    auth: { token: "tok", deviceId: "web_stale_dev_1" },
+    on(e, fn) {
+      if (!listeners.has(e)) listeners.set(e, new Set());
+      listeners.get(e).add(fn);
+    },
+    off(e, fn) {
+      listeners.get(e)?.delete(fn);
+    },
+    emit(e, p, cb) {
+      if (e === "presence:register" && typeof cb === "function") {
+        cb({ ok: true, deviceId: p?.deviceId || "web_stale_dev_1" });
+      }
+      if (e === "call:reconcile" && typeof cb === "function") {
+        cb({
+          ok: true,
+          pendingCalls: [],
+          activeCallState: { id: "507f1f77bcf86cd799439801", status: "cancelled" },
+        });
+      }
+    },
+    trigger(e, p) {
+      for (const fn of listeners.get(e) || []) fn(p);
+    },
+  };
+
+  const ctrl = createCallStudioController({
+    apiBaseUrl: "https://callbuddy-ai.duckdns.org",
+    getAuthToken: () => "tok",
+    getCurrentUser: () => ({ id: "u_ctrl_1", displayTag: "@alice" }),
+    socket,
+    storage,
+    initialInAppAlertsEnabled: false,
+    notificationAdapter: {
+      notifyIncomingCall() { notifyCount += 1; },
+      closeIncomingNotification() {},
+      clearAll() {},
+    },
+    ringtoneManager: {
+      getState: () => ({ playbackStatus: "idle" }),
+      subscribe: () => () => {},
+      startIncoming() { ringCount += 1; },
+      stop() {},
+      destroy() {},
+    },
+    fetchFn: async () => ({ ok: true, json: async () => ({ ok: true, device: { deviceId: "web_stale_dev_1" } }) }),
+  });
+
+  // Unregistered handshake connect_error strips stale socket.auth.deviceId & marker automatically
+  socket.trigger("connect_error", new Error("Device is not registered for this account"));
+  assert.equal("deviceId" in socket.auth, false);
+  assert.equal(hasRegisteredDeviceLocally("u_ctrl_1", "web_stale_dev_1", storage), false);
+
+  // Incoming call when inAppAlertsEnabled=false suppresses notification & ringtone while keeping banner state
+  socket.connected = true;
+  socket.trigger("call:incoming", {
+    call: {
+      id: "507f1f77bcf86cd799439801",
+      callerType: "human",
+      callerId: "507f1f77bcf86cd799439802",
+      calleeId: "u_ctrl_1",
+      status: "ringing",
+    },
+  });
+  assert.equal(ctrl.getState().callState, CALL_STATES.INCOMING);
+  assert.equal(notifyCount, 0);
+  assert.equal(ringCount, 0);
+
+  // Reconnect call:reconcile sees call was cancelled during drop and resets to IDLE
+  socket.trigger("connect");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ctrl.getState().callState, CALL_STATES.IDLE);
+  ctrl.destroy();
+});
+
+test("Issue 4 Remediation: explicit MessageChannel/requestId cold-start coordination prevents slow-worker ringtone flash across immediate, delayed (>120ms), timeout, multi-call, and call-ended races", async () => {
+  const vm = await import("node:vm");
+  const { readFileSync } = await import("node:fs");
+  const { claimColdStartNotificationAction } = await import("../src/services/notificationAdapter.js");
+
+  // A. Verify sw.js MessageChannel reply returns both stored accept/reject AND explicit focus when unset
+  const swCode = readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+  const swListeners = new Map();
+  const selfSw = {
+    location: { origin: "https://call-buddy-ai.vercel.app" },
+    clients: { async matchAll() { return []; }, async openWindow() {} },
+    skipWaiting() {},
+    registration: { async getNotifications() { return []; }, async showNotification() {} },
+    addEventListener(t, fn) { swListeners.set(t, fn); },
+  };
+  vm.runInNewContext(swCode, { self: selfSw, encodeURIComponent, URL, String, Object, Map, Date, Promise });
+
+  const callA = "507f1f77bcf86cd799439a01";
+  const callB = "507f1f77bcf86cd799439a02";
+  const waitPromises = [];
+  swListeners.get("notificationclick")({
+    action: "decline",
+    notification: { data: { callId: callA, url: "/?view=calls" }, close() {} },
+    waitUntil(p) { waitPromises.push(Promise.resolve(p)); },
+  });
+  await Promise.all(waitPromises);
+
+  const portRepliesNullSource = [];
+  // Missing event.source or non-window source without .url must fail closed without consuming callA
+  swListeners.get("message")({
+    origin: "https://call-buddy-ai.vercel.app",
+    ports: [{ postMessage: (msg) => portRepliesNullSource.push(msg), close() {} }],
+    data: { type: "callbuddy:claim-notification-action", requestId: "req_bad_1", callId: callA },
+    source: null,
+  });
+  swListeners.get("message")({
+    origin: "https://call-buddy-ai.vercel.app",
+    ports: [{ postMessage: (msg) => portRepliesNullSource.push(msg), close() {} }],
+    data: { type: "callbuddy:claim-notification-action", requestId: "req_bad_2", callId: callA },
+    source: {},
+  });
+  assert.equal(portRepliesNullSource.length, 0);
+
+  const portRepliesA = [];
+  let portAClosed = false;
+  swListeners.get("message")({
+    origin: "https://call-buddy-ai.vercel.app",
+    ports: [{ postMessage: (msg) => portRepliesA.push(msg), close() { portAClosed = true; } }],
+    data: { type: "callbuddy:claim-notification-action", requestId: "req_1", callId: callA },
+    source: { url: "https://call-buddy-ai.vercel.app/" },
+  });
+  assert.equal(portRepliesA.length, 1);
+  assert.equal(portAClosed, true);
+  assert.equal(portRepliesA[0].action, "reject");
+  assert.equal(portRepliesA[0].claimed, true);
+  assert.equal(portRepliesA[0].requestId, "req_1");
+
+  // Unclaimed call returns explicit action: "focus", claimed: false and closes replyPort in finally
+  const portRepliesB = [];
+  let portBClosed = false;
+  swListeners.get("message")({
+    origin: "https://call-buddy-ai.vercel.app",
+    ports: [{ postMessage: (msg) => portRepliesB.push(msg), close() { portBClosed = true; } }],
+    data: { type: "callbuddy:claim-notification-action", requestId: "req_2", callId: callB },
+    source: { url: "https://call-buddy-ai.vercel.app/" },
+  });
+  assert.equal(portRepliesB.length, 1);
+  assert.equal(portBClosed, true);
+  assert.equal(portRepliesB[0].action, "focus");
+  assert.equal(portRepliesB[0].claimed, false);
+
+  // Thrown postMessage and thrown close() errors are contained and finally still closes replyPort
+  let thrownPortClosed = false;
+  swListeners.get("message")({
+    origin: "https://call-buddy-ai.vercel.app",
+    ports: [
+      {
+        postMessage() {
+          throw new Error("Simulated detached port");
+        },
+        close() {
+          thrownPortClosed = true;
+          throw new Error("Simulated close failure");
+        },
+      },
+    ],
+    data: { type: "callbuddy:claim-notification-action", requestId: "req_throw", callId: callB },
+    source: { url: "https://call-buddy-ai.vercel.app/" },
+  });
+  assert.equal(thrownPortClosed, true);
+
+  function buildCoordController({ pendingServerCalls = [], acceptActionCalls = [] } = {}) {
+    const ringEvents = [];
+    const notifyEvents = [];
+    const listeners = new Map();
+    const socket = {
+      connected: true,
+      on(e, fn) { if (!listeners.has(e)) listeners.set(e, new Set()); listeners.get(e).add(fn); },
+      off(e, fn) { listeners.get(e)?.delete(fn); },
+      emit(e, p, cb) {
+        if (e === "call:reject" && typeof cb === "function") cb({ ok: true });
+        if (e === "call:accept" && typeof cb === "function") {
+          acceptActionCalls.push(p.callId);
+          cb({ ok: true, call: { id: p.callId, status: "accepted", calleeId: "u_cs_1", callerId: "u_cs_2" } });
+        }
+      },
+      trigger(e, p) { for (const fn of listeners.get(e) || []) fn(p); },
+    };
+    const ctrl = createCallStudioController({
+      apiBaseUrl: "https://callbuddy-ai.duckdns.org",
+      getAuthToken: () => "tok_cs",
+      getCurrentUser: () => ({ id: "u_cs_1", displayTag: "@bob" }),
+      socket,
+      storage: createMemoryStorage(),
+      ringtoneManager: {
+        getState: () => ({ playbackStatus: "idle" }),
+        subscribe: () => () => {},
+        startIncoming({ callId }) { ringEvents.push({ type: "start", callId }); },
+        stop({ reason }) { ringEvents.push({ type: "stop", reason }); },
+        destroy() {},
+      },
+      notificationAdapter: {
+        notifyIncomingCall(call) { notifyEvents.push(call.id); },
+        closeIncomingNotification() {},
+        clearAll() {},
+      },
+      fetchFn: async (url) => {
+        if (url.includes("/api/calls/pending")) {
+          return { ok: true, status: 200, json: async () => ({ calls: pendingServerCalls }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+    return { ctrl, socket, ringEvents, notifyEvents };
+  }
+
+  // B. Worker responds AFTER 120ms (150ms) with "reject" even after call:incoming arrived early -> ZERO ringtone start!
+  {
+    const { ctrl, socket, ringEvents, notifyEvents } = buildCoordController();
+    const delayCallId = "507f1f77bcf86cd799439a11";
+    ctrl.beginColdStartResolution(delayCallId);
+    socket.trigger("call:incoming", {
+      call: { id: delayCallId, callerType: "human", callerId: "u_cs_2", calleeId: "u_cs_1", status: "ringing" },
+    });
+    assert.equal(ringEvents.filter((e) => e.type === "start").length, 0);
+
+    const claimPromise = claimColdStartNotificationAction({
+      callId: delayCallId,
+      timeoutMs: 300,
+      swContainer: {
+        addEventListener() {},
+        removeEventListener() {},
+        controller: {
+          postMessage(msg, ports) {
+            setTimeout(() => {
+              ports?.[0]?.postMessage({
+                type: "callbuddy:notification-action",
+                requestId: msg.requestId,
+                callId: delayCallId,
+                action: "reject",
+                claimed: true,
+              });
+            }, 140);
+          },
+        },
+      },
+    });
+    const claimRes = await claimPromise;
+    assert.equal(claimRes.action, "reject");
+    assert.equal(claimRes.source, "worker");
+    await ctrl.resolveColdStartAction({ callId: delayCallId, action: claimRes.action });
+    assert.equal(ringEvents.filter((e) => e.type === "start").length, 0, "Zero ringtone flash on delayed reject");
+    assert.equal(notifyEvents.length, 0);
+    assert.equal(ctrl.getState().callState, CALL_STATES.IDLE);
+    ctrl.destroy();
+  }
+
+  // C. Delayed cold-start "accept" executes without flashing ringtone
+  {
+    const accepted = [];
+    const { ctrl, socket, ringEvents } = buildCoordController({ acceptActionCalls: accepted });
+    const acceptCallId = "507f1f77bcf86cd799439a12";
+    ctrl.beginColdStartResolution(acceptCallId);
+    socket.trigger("call:incoming", {
+      call: { id: acceptCallId, callerType: "human", callerId: "u_cs_2", calleeId: "u_cs_1", status: "ringing" },
+    });
+    const claimRes = await claimColdStartNotificationAction({
+      callId: acceptCallId,
+      timeoutMs: 250,
+      swContainer: {
+        addEventListener() {},
+        removeEventListener() {},
+        controller: {
+          postMessage(msg, ports) {
+            setTimeout(() => {
+              ports?.[0]?.postMessage({
+                type: "callbuddy:notification-action",
+                requestId: msg.requestId,
+                callId: acceptCallId,
+                action: "accept",
+                claimed: true,
+              });
+            }, 30);
+          },
+        },
+      },
+    });
+    await ctrl.resolveColdStartAction({ callId: acceptCallId, action: claimRes.action });
+    assert.equal(ringEvents.filter((e) => e.type === "start").length, 0);
+    assert.deepEqual(accepted, [acceptCallId]);
+    ctrl.destroy();
+  }
+
+  // D. Worker never responds -> bounded timeout expires cleanly -> legitimate incoming call rings ONCE
+  {
+    const { ctrl, socket, ringEvents, notifyEvents } = buildCoordController();
+    const timeoutCallId = "507f1f77bcf86cd799439a13";
+    ctrl.beginColdStartResolution(timeoutCallId);
+    socket.trigger("call:incoming", {
+      call: { id: timeoutCallId, callerType: "human", callerId: "u_cs_2", calleeId: "u_cs_1", status: "ringing" },
+    });
+    assert.equal(ringEvents.filter((e) => e.type === "start").length, 0);
+
+    const claimRes = await claimColdStartNotificationAction({
+      callId: timeoutCallId,
+      timeoutMs: 40,
+      swContainer: {
+        addEventListener() {},
+        removeEventListener() {},
+        controller: { postMessage() {} },
+      },
+    });
+    assert.equal(claimRes.action, "focus");
+    assert.equal(claimRes.timedOut, true);
+    await ctrl.resolveColdStartAction({ callId: timeoutCallId, action: claimRes.action });
+    assert.equal(ringEvents.filter((e) => e.type === "start" && e.callId === timeoutCallId).length, 1);
+    assert.equal(notifyEvents.length, 1);
+    ctrl.destroy();
+  }
+
+  // E. Worker unavailable resolves immediately without hanging; sequential/second call unaffected; ended call never rings on late response
+  {
+    const unavailRes = await claimColdStartNotificationAction({
+      callId: "507f1f77bcf86cd799439a14",
+      swContainer: null,
+    });
+    assert.equal(unavailRes.action, "focus");
+    assert.equal(unavailRes.source, "unavailable");
+
+    const { ctrl, socket, ringEvents } = buildCoordController();
+    const endedPendingId = "507f1f77bcf86cd799439a15";
+    const nextCallId = "507f1f77bcf86cd799439a16";
+    ctrl.beginColdStartResolution(endedPendingId);
+    socket.trigger("call:incoming", {
+      call: { id: endedPendingId, callerType: "human", callerId: "u_cs_2", calleeId: "u_cs_1", status: "ringing" },
+    });
+    socket.trigger("call:cancelled", { call: { id: endedPendingId, status: "cancelled" } });
+    // Late timeout/focus resolution for ended call must NOT start ringtone
+    await ctrl.resolveColdStartAction({ callId: endedPendingId, action: "focus" });
+    assert.equal(ringEvents.filter((e) => e.type === "start" && e.callId === endedPendingId).length, 0);
+
+    // Subsequent distinct call rings normally
+    socket.trigger("call:incoming", {
+      call: { id: nextCallId, callerType: "human", callerId: "u_cs_2", calleeId: "u_cs_1", status: "ringing" },
+    });
+    assert.equal(ringEvents.filter((e) => e.type === "start" && e.callId === nextCallId).length, 1);
+    ctrl.destroy();
+  }
 });

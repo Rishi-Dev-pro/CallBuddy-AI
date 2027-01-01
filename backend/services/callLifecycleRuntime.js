@@ -24,6 +24,7 @@ function createCallLifecycleRuntime({
   emitTerminalCallEvent,
   getSafeCallSession,
   isSocketConnected = null,
+  isCalleePushReachable = null,
   disconnectGraceMs = null,
   setTimeoutFn = (...args) => globalThis.setTimeout(...args),
   clearTimeoutFn = (...args) => globalThis.clearTimeout(...args),
@@ -156,8 +157,25 @@ function createCallLifecycleRuntime({
   async function executeCalleeAbandon(callId, calleeId, reason = "callee_disconnected") {
     clearGraceTimer(callId, "callee");
     const presence = presenceRegistry?.getUserPresence?.(String(calleeId));
-    if (presence && presence.status === "online") {
+    if (presence && ["online", "away", "in_call"].includes(presence.status)) {
       return;
+    }
+    if (destroyed) return;
+    if (typeof isCalleePushReachable === "function") {
+      try {
+        const pushReachable = await isCalleePushReachable(String(calleeId));
+        if (destroyed) return;
+        const latestPresence = presenceRegistry?.getUserPresence?.(String(calleeId));
+        if (
+          pushReachable ||
+          (latestPresence && ["online", "away", "in_call"].includes(latestPresence.status))
+        ) {
+          // Keep push-delivered ringing session alive until callee accepts or expiresAt sweep triggers
+          return;
+        }
+      } catch {
+        if (destroyed) return;
+      }
     }
     const res = await abandonRingingSessionByDisconnect({
       callId,
@@ -229,8 +247,22 @@ function createCallLifecycleRuntime({
 
       if (session.calleeId && String(session.calleeId) === userStr) {
         const calleePresence = presenceRegistry?.getUserPresence?.(userStr);
-        if (calleePresence?.status === "online") {
+        if (
+          calleePresence &&
+          ["online", "away", "in_call"].includes(calleePresence.status)
+        ) {
           continue;
+        }
+        if (typeof isCalleePushReachable === "function") {
+          try {
+            const pushOk = await isCalleePushReachable(userStr);
+            if (destroyed) return;
+            if (pushOk) {
+              continue;
+            }
+          } catch {
+            if (destroyed) return;
+          }
         }
         clearGraceTimer(callId, "callee");
         const timer = setTimeoutFn(() => {

@@ -229,9 +229,11 @@ test("API adapters handle discovery search, schedule create/list/cancel, AI_CALL
   const shareOnlyPatch = buildPreferencesPatchPayload({
     recordTranscript: false,
     shareTranscriptWithSender: true,
+    inAppNotificationsEnabled: false,
   });
   assert.equal(shareOnlyPatch.recordTranscript, false);
   assert.equal(shareOnlyPatch.shareTranscriptWithSender, true);
+  assert.equal(shareOnlyPatch.inAppNotificationsEnabled, false);
 
   // Failed preference PATCH surfaces error cleanly without returning fake updated preferences
   mockResponse = {

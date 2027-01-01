@@ -49,35 +49,49 @@ function resolveStorage(storage) {
   }
 }
 
-export function loadRingtonePreferences(userId, storage) {
+function readStoredRingtonePreferences(userId, storage) {
   const key = getRingtonePreferencesStorageKey(userId);
   const store = resolveStorage(storage);
   if (!key || !store || typeof store.getItem !== "function") {
-    return { ...DEFAULT_RINGTONE_PREFERENCES };
+    return { readable: false, found: false, prefs: { ...DEFAULT_RINGTONE_PREFERENCES } };
   }
 
   try {
     const raw = store.getItem(key);
     if (!raw) {
-      return { ...DEFAULT_RINGTONE_PREFERENCES };
+      return { readable: true, found: false, prefs: { ...DEFAULT_RINGTONE_PREFERENCES } };
     }
     const parsed = JSON.parse(raw);
-    return sanitizeRingtonePreferences(parsed);
+    return { readable: true, found: true, prefs: sanitizeRingtonePreferences(parsed) };
   } catch {
-    return { ...DEFAULT_RINGTONE_PREFERENCES };
+    return { readable: false, found: false, prefs: { ...DEFAULT_RINGTONE_PREFERENCES } };
   }
 }
 
+export function loadRingtonePreferences(userId, storage) {
+  return readStoredRingtonePreferences(userId, storage).prefs;
+}
+
 export function saveRingtonePreferences(userId, nextOrPatch, storage) {
-  const current = loadRingtonePreferences(userId, storage);
+  const read = readStoredRingtonePreferences(userId, storage);
   const patch =
     nextOrPatch && typeof nextOrPatch === "object" && !Array.isArray(nextOrPatch)
       ? nextOrPatch
       : {};
   const merged = sanitizeRingtonePreferences({
-    ...current,
+    ...read.prefs,
     ...patch,
   });
+
+  const isFullReplacement =
+    typeof patch.enabled === "boolean" &&
+    typeof patch.aiDistinctCadence === "boolean" &&
+    patch.volume !== undefined;
+
+  if (!read.readable && !isFullReplacement) {
+    // Fail-closed: transient storage read/parse error must not overwrite existing saved toggles with defaults
+    return merged;
+  }
 
   const key = getRingtonePreferencesStorageKey(userId);
   const store = resolveStorage(storage);

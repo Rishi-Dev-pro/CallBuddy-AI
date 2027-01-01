@@ -808,3 +808,174 @@ test("Hardening races: PEER_DISCONNECTED cleanup, deferred presence:register, in
     );
   }
 });
+
+test("Phase 3 presence & transient reconnect grace: away/in_call/reconnecting, presence:query on search, and call survival across brief transport drop", async () => {
+  const socket = createMockSocket();
+  socket.active = true;
+
+  const bob = { id: "507f1f77bcf86cd799439881", name: "Bob", displayTag: "@bob" };
+  const controller = createCallStudioController({
+    apiBaseUrl: "http://localhost:5000",
+    getAuthToken: () => "jwt_alice",
+    getCurrentUser: () => makeTestUser(),
+    socket,
+    socketDisconnectGraceMs: 45,
+    fetchFn: async (url) => {
+      if (url.includes("/api/users/search")) {
+        return { ok: true, json: async () => ({ users: [bob] }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  // Search triggers presence:query immediately so peer status is not stuck on UNKNOWN
+  await controller.executeSearch("bob");
+  const queryEmit = socket.emitted.find((e) => e.event === "presence:query");
+  assert.ok(queryEmit);
+  assert.deepEqual(queryEmit.payload.userIds, [bob.id]);
+  queryEmit.callback({ ok: true, presenceByUserId: { [bob.id]: "away" } });
+  assert.equal(getAvailabilityStatus(controller.getState().presenceByUserId, bob.id), "away");
+
+  // Supports 5-state presence updates (in_call, reconnecting, away, online, offline)
+  socket.trigger("presence:updated", { userId: bob.id, status: "in_call" });
+  assert.equal(getAvailabilityStatus(controller.getState().presenceByUserId, bob.id), "in_call");
+  socket.trigger("presence:updated", { userId: bob.id, status: "reconnecting" });
+  assert.equal(getAvailabilityStatus(controller.getState().presenceByUserId, bob.id), "reconnecting");
+
+  // Visibility activity emits presence:activity away/active
+  controller.reportVisibilityActivity(false);
+  controller.reportVisibilityActivity(true);
+  const activityEmits = socket.emitted.filter((e) => e.event === "presence:activity");
+  assert.equal(activityEmits.length, 2);
+  assert.equal(activityEmits[0].payload.state, "away");
+  assert.equal(activityEmits[1].payload.state, "active");
+
+  // Transient disconnect (socket.active === true) preserves incoming call and presence during grace
+  socket.trigger("call:incoming", {
+    call: makeCallSession({ id: "call_transient_1", callerId: bob.id, calleeId: "user_alice" }),
+  });
+  assert.equal(controller.getState().callState, CALL_STATES.INCOMING);
+
+  socket.connected = false;
+  socket.trigger("disconnect", "transport close");
+  assert.equal(controller.getState().socketConnected, false);
+  assert.equal(controller.getState().callState, CALL_STATES.INCOMING);
+  assert.equal(getAvailabilityStatus(controller.getState().presenceByUserId, bob.id), "reconnecting");
+
+  // Reconnect before grace expires restores socketConnected without dropping call
+  socket.connected = true;
+  socket.trigger("connect");
+  await new Promise((r) => setTimeout(r, 65));
+  assert.equal(controller.getState().socketConnected, true);
+  assert.equal(controller.getState().callState, CALL_STATES.INCOMING);
+
+  // If still disconnected beyond grace, transitions cleanly to ERROR and resets presence
+  socket.connected = false;
+  socket.trigger("disconnect", "transport close");
+  assert.equal(controller.getState().callState, CALL_STATES.INCOMING);
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(controller.getState().callState, CALL_STATES.ERROR);
+  assert.equal(getAvailabilityStatus(controller.getState().presenceByUserId, bob.id), "unknown");
+
+  controller.destroy();
+});
+
+test("Issue 3 Remediation: reconnect honors hidden/visible visibility state, rapid visibility toggles during registration, stale disconnect immunity, and active calls", async () => {
+  const socket = createMockSocket();
+  socket.active = true;
+  socket.auth = { token: "jwt_alice" };
+
+  let currentDocVisible = false;
+  const mockDoc = {
+    get visibilityState() {
+      return currentDocVisible ? "visible" : "hidden";
+    },
+  };
+  let registerAckResolver = null;
+  const origEmit = socket.emit.bind(socket);
+  socket.emit = (event, payload, callback) => {
+    socket.emitted.push({ event, payload, callback });
+    if (event === "presence:register") {
+      registerAckResolver = (ack) => callback?.(ack);
+      return;
+    }
+    if (event === "presence:activity" || event === "call:reconcile") {
+      callback?.({ ok: true, pendingCalls: [] });
+    }
+  };
+
+  const memoryStorage = {
+    _map: new Map(),
+    getItem(k) { return this._map.get(k) ?? null; },
+    setItem(k, v) { this._map.set(k, String(v)); },
+    removeItem(k) { this._map.delete(k); },
+  };
+
+  const ctrl = createCallStudioController({
+    apiBaseUrl: "http://localhost:5000",
+    getAuthToken: () => "jwt_alice",
+    getCurrentUser: () => makeTestUser({ id: "user_alice_vis" }),
+    socket,
+    storage: memoryStorage,
+    doc: mockDoc,
+    fetchFn: async (url) => {
+      if (url.includes("/api/devices/register")) {
+        return { ok: true, json: async () => ({ ok: true, device: { deviceId: "web_vis_dev_1" } }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  // 1. Reconnect while document is hidden syncs 'away' immediately + carries activity: "away"
+  socket.connected = false;
+  socket.trigger("disconnect", "transport close");
+  socket.connected = true;
+  socket.trigger("connect");
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(socket.auth.activity, "away");
+  const awaySyncEmits = socket.emitted.filter(
+    (e) => e.event === "presence:activity" && e.payload.state === "away"
+  );
+  assert.equal(awaySyncEmits.length >= 1, true);
+  const regEmitWhileHidden = socket.emitted.find((e) => e.event === "presence:register");
+  assert.equal(regEmitWhileHidden?.payload?.activity, "away");
+
+  // 2. Rapid hidden -> visible transition while presence:register is still in flight emits corrective 'active' on ack
+  currentDocVisible = true;
+  ctrl.reportVisibilityActivity(true);
+  assert.equal(socket.auth.activity, "active");
+  registerAckResolver?.({ ok: true, deviceId: "web_vis_dev_1" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const lastActivity = socket.emitted.filter((e) => e.event === "presence:activity").pop();
+  assert.equal(lastActivity?.payload?.state, "active");
+
+  // 3. Visible -> hidden transition updates auth hint & emits away
+  currentDocVisible = false;
+  ctrl.reportVisibilityActivity(false);
+  assert.equal(socket.auth.activity, "away");
+  assert.equal(socket.emitted.filter((e) => e.event === "presence:activity").pop()?.payload?.state, "away");
+
+  // 4. Reconnect while visible emits active and preserves active call state cleanly
+  socket.trigger("call:outgoing", { call: makeCallSession({ id: "call_vis_active", status: "ringing" }) });
+  socket.connected = false;
+  socket.trigger("disconnect", "transport close");
+  currentDocVisible = true;
+  socket.connected = true;
+  socket.trigger("connect");
+  await new Promise((r) => setTimeout(r, 15));
+  registerAckResolver?.({ ok: true, deviceId: "web_vis_dev_1" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(socket.auth.activity, "active");
+  assert.equal(socket.emitted.filter((e) => e.event === "presence:activity").pop()?.payload?.state, "active");
+  assert.equal(ctrl.getState().socketConnected, true);
+
+  // 5. Destroyed controller ignores late visibility calls without emitting
+  const countBeforeDestroy = socket.emitted.length;
+  ctrl.destroy();
+  ctrl.reportVisibilityActivity(false);
+  assert.equal(socket.emitted.length, countBeforeDestroy);
+  assert.equal(typeof origEmit, "function");
+});

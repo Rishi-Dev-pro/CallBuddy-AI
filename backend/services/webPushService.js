@@ -1,7 +1,9 @@
 const dns = require("node:dns");
 const net = require("node:net");
+const mongoose = require("mongoose");
 const webPush = require("web-push");
 const PushSubscription = require("../models/PushSubscription");
+const AiCallPreferences = require("../models/AiCallPreferences");
 const { DEVICE_PLATFORMS } = require("../models/Device");
 const {
   hasDangerousKeys,
@@ -17,6 +19,16 @@ const UNPADDED_BASE64URL_REGEX = /^[A-Za-z0-9_-]+$/;
 const MAX_PUSH_SUBSCRIPTIONS_PER_USER = 20;
 const PUSH_DEDUPE_CACHE_LIMIT = 500;
 const DEFAULT_PUSH_SEND_TIMEOUT_MS = 10_000;
+
+function getEffectiveAuthFailureCount(sub) {
+  if (sub?.authFailureCount !== undefined && sub?.authFailureCount !== null) {
+    return Number(sub.authFailureCount || 0);
+  }
+  if (sub?.lastFailureCode === 401 || sub?.lastFailureCode === 403) {
+    return Number(sub?.failureCount || 0);
+  }
+  return 0;
+}
 
 const ALLOWED_PUSH_EXACT_HOSTS = new Set([
   "fcm.googleapis.com",
@@ -304,6 +316,7 @@ function createWebPushService({
   env = process.env,
   webPushLib = webPush,
   PushSubscriptionModel = PushSubscription,
+  AiCallPreferencesModel = AiCallPreferences,
   verifyDeviceOwnedByUser = null,
   dnsLookupFn = (hostname, opts) => dns.promises.lookup(hostname, opts),
   nowFn = () => Date.now(),
@@ -390,6 +403,10 @@ function createWebPushService({
             active: true,
             lastFailureCode: null,
             failureCount: 0,
+            authFailureCount: 0,
+          },
+          $setOnInsert: {
+            authFailureVersion: 0,
           },
         },
         { upsert: !existing, returnDocument: "after", runValidators: true }
@@ -538,6 +555,14 @@ function createWebPushService({
               return;
             }
           }
+          const topicId =
+            typeof payloadObj?.callId === "string" && /^[a-f0-9]{24}$/i.test(payloadObj.callId.trim())
+              ? `cb_${payloadObj.callId.trim()}`
+              : undefined;
+          const capturedAuthFailureVersion =
+            sub?.authFailureVersion !== undefined && sub?.authFailureVersion !== null
+              ? Number(sub.authFailureVersion || 0)
+              : 0;
           await webPushLib.sendNotification(
             {
               endpoint: validEndpoint,
@@ -548,32 +573,106 @@ function createWebPushService({
               vapidDetails,
               TTL: Math.max(5, Math.min(120, Math.round(ttlSeconds))),
               urgency: "high",
+              ...(topicId ? { topic: topicId } : {}),
               timeout: DEFAULT_PUSH_SEND_TIMEOUT_MS,
             }
           );
           sent += 1;
-    if (sub.lastFailureCode || Number(sub.failureCount || 0) > 0) {
-      await PushSubscriptionModel.updateOne(
-        { _id: sub._id },
-        { $set: { lastFailureCode: null, failureCount: 0, lastSuccessAt: new Date(nowFn()) } }
-      ).catch(() => {});
-    } else {
-      await PushSubscriptionModel.updateOne(
-        { _id: sub._id },
-        { $set: { lastSuccessAt: new Date(nowFn()) } }
-      ).catch(() => {});
-    }
+          // Guard against ABA and stale in-flight successes: only reset counters when
+          // active is true and monotonic authFailureVersion still matches dispatch snapshot.
+          // authFailureVersion itself is intentionally NEVER reset on success.
+          const successResetFilter =
+            capturedAuthFailureVersion === 0
+              ? {
+                  _id: sub._id,
+                  userId: cleanUserId,
+                  active: true,
+                  $or: [{ authFailureVersion: null }, { authFailureVersion: 0 }],
+                }
+              : {
+                  _id: sub._id,
+                  userId: cleanUserId,
+                  active: true,
+                  authFailureVersion: capturedAuthFailureVersion,
+                };
+          await PushSubscriptionModel.updateOne(
+            successResetFilter,
+            {
+              $set: {
+                lastFailureCode: null,
+                failureCount: 0,
+                authFailureCount: 0,
+                lastSuccessAt: new Date(nowFn()),
+              },
+            }
+          ).catch(() => {});
         } catch (err) {
           const statusCode = Number(err?.statusCode || err?.status || 0);
           if (statusCode === 404 || statusCode === 410) {
             removed += 1;
-            await PushSubscriptionModel.deleteOne({ _id: sub._id }).catch(() => {});
+            await PushSubscriptionModel.deleteOne({
+              _id: sub._id,
+              userId: cleanUserId,
+            }).catch(() => {});
           } else {
             failed += 1;
-            await PushSubscriptionModel.updateOne(
-              { _id: sub._id },
-              { $set: { lastFailureCode: statusCode || 500 }, $inc: { failureCount: 1 } }
-            ).catch(() => {});
+            const effectiveStatusCode =
+              Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599
+                ? statusCode
+                : 500;
+            const isAuthError = effectiveStatusCode === 401 || effectiveStatusCode === 403;
+            // Preserve legacy auth-failure count when authFailureCount is missing on a doc
+            // whose lastFailureCode was already 401/403 so blocked/near-blocked legacy docs
+            // never restart their auth-failure streak from 1 or lose blocked state on 429/5xx.
+            const effectiveAuthBaseExpr = {
+              $ifNull: [
+                "$authFailureCount",
+                {
+                  $cond: [
+                    { $in: ["$lastFailureCode", [401, 403]] },
+                    { $ifNull: ["$failureCount", 0] },
+                    0,
+                  ],
+                },
+              ],
+            };
+            const incrementedAuthExpr = { $add: [effectiveAuthBaseExpr, 1] };
+            await PushSubscriptionModel.findOneAndUpdate(
+              { _id: sub._id, userId: cleanUserId, active: true },
+              [
+                {
+                  $set: {
+                    lastFailureCode: effectiveStatusCode,
+                    failureCount: { $add: [{ $ifNull: ["$failureCount", 0] }, 1] },
+                    ...(isAuthError
+                      ? {
+                          authFailureCount: incrementedAuthExpr,
+                          authFailureVersion: {
+                            $add: [{ $ifNull: ["$authFailureVersion", 0] }, 1],
+                          },
+                          active: {
+                            $cond: [
+                              { $gte: [incrementedAuthExpr, 3] },
+                              false,
+                              "$active",
+                            ],
+                          },
+                        }
+                      : {
+                          authFailureCount: effectiveAuthBaseExpr,
+                          active: {
+                            $cond: [
+                              { $gte: [effectiveAuthBaseExpr, 3] },
+                              false,
+                              "$active",
+                            ],
+                          },
+                        }),
+                  },
+                },
+              ],
+              { returnDocument: "after", updatePipeline: true }
+            ).catch(() => null);
             logger?.warn?.(
               `Web Push delivery error (${statusCode || "network"}) for ${payloadObj.callId || payloadObj.type || "notification"}`
             );
@@ -607,7 +706,7 @@ function createWebPushService({
     })
       .sort({ updatedAt: -1 })
       .limit(MAX_PUSH_SUBSCRIPTIONS_PER_USER)
-      .select("_id deviceId lastFailureCode failureCount updatedAt")
+      .select("_id deviceId lastFailureCode failureCount authFailureCount authFailureVersion updatedAt")
       .lean();
     const list = Array.isArray(subs) ? subs : [];
     const scopedList = cleanDeviceId
@@ -619,6 +718,14 @@ function createWebPushService({
     );
     const maxFailureCount = scopedList.reduce(
       (maxVal, s) => Math.max(maxVal, Number(s.failureCount || 0)),
+      0
+    );
+    const maxAuthFailureCount = scopedList.reduce(
+      (maxVal, s) => Math.max(maxVal, getEffectiveAuthFailureCount(s)),
+      0
+    );
+    const maxAuthFailureVersion = scopedList.reduce(
+      (maxVal, s) => Math.max(maxVal, Number(s.authFailureVersion || 0)),
       0
     );
     const deliveryOperational = Boolean(
@@ -639,6 +746,8 @@ function createWebPushService({
         deviceSubscribed,
         lastFailureCode: latestFailureSub ? latestFailureSub.lastFailureCode : null,
         failureCount: maxFailureCount,
+        authFailureCount: maxAuthFailureCount,
+        authFailureVersion: maxAuthFailureVersion,
         deliveryOperational,
       },
     };
@@ -673,9 +782,80 @@ function createWebPushService({
     };
   }
 
+  async function isIncomingPushEnabledForUser(userId) {
+    const cleanUserId = validateObjectId(userId);
+    if (!cleanUserId) {
+      return false;
+    }
+    if (!AiCallPreferencesModel) {
+      return false;
+    }
+    if (AiCallPreferencesModel === AiCallPreferences && mongoose.connection.readyState !== 1) {
+      return false;
+    }
+    try {
+      const pref = await AiCallPreferencesModel.findOne({ userId: cleanUserId })
+        .select("inAppNotificationsEnabled")
+        .lean();
+      return !(pref && pref.inAppNotificationsEnabled === false);
+    } catch {
+      // Fail closed on transient preference lookup errors so opted-out users do not receive push
+      return false;
+    }
+  }
+
+  async function hasActivePushSubscription(userId) {
+    if (!getVapidDetailsOrNull() || !PushSubscriptionModel) {
+      return false;
+    }
+    const cleanUserId = validateObjectId(userId);
+    if (!cleanUserId) {
+      return false;
+    }
+    try {
+      const nowDate = new Date(nowFn());
+      const subs = await PushSubscriptionModel.find({
+        userId: cleanUserId,
+        active: true,
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: nowDate } }],
+      })
+        .limit(MAX_PUSH_SUBSCRIPTIONS_PER_USER)
+        .lean();
+      if (!Array.isArray(subs) || subs.length === 0) {
+        return false;
+      }
+      return subs.some((sub) => {
+        const isPermanentAuthBlocked = getEffectiveAuthFailureCount(sub) >= 3;
+        return !isPermanentAuthBlocked && Boolean(validatePushEndpointUrl(sub?.endpoint, { env }));
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  async function isUserPushReachable(userId) {
+    const cleanUserId = validateObjectId(userId);
+    if (!cleanUserId) {
+      return false;
+    }
+    const [hasSub, pushAllowed] = await Promise.all([
+      hasActivePushSubscription(cleanUserId),
+      isIncomingPushEnabledForUser(cleanUserId),
+    ]);
+    return Boolean(hasSub && pushAllowed);
+  }
+
   async function sendIncomingCallPush({ call }) {
     if (!call?.id || !call?.calleeId) {
       return { configured: Boolean(getVapidDetailsOrNull()), attempted: 0, sent: 0, deduplicated: false };
+    }
+    if (!(await isIncomingPushEnabledForUser(call.calleeId))) {
+      return {
+        configured: Boolean(getVapidDetailsOrNull()),
+        attempted: 0,
+        sent: 0,
+        suppressedByPreferences: true,
+      };
     }
     const callKey = String(call.id);
     if (sentIncomingCallIds.has(callKey)) {
@@ -715,6 +895,9 @@ function createWebPushService({
   return {
     getVapidStatus,
     getUserPushDiagnostics,
+    isIncomingPushEnabledForUser,
+    hasActivePushSubscription,
+    isUserPushReachable,
     upsertSubscription,
     removeSubscription,
     sendIncomingCallPush,

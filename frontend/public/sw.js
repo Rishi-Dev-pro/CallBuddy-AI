@@ -4,9 +4,39 @@
  */
 
 const CALL_NOTIFICATION_TAG_PREFIX = "callbuddy-call-";
+const COLD_START_ACTION_TTL_MS = 90_000;
+const MAX_PENDING_COLD_START_ACTIONS = 50;
+const pendingColdStartActions = new Map(); // callId -> { action, createdAt }
 
 function isValidCallId(callId) {
   return typeof callId === "string" && /^[a-f0-9]{24}$/i.test(callId.trim());
+}
+
+function recordColdStartAction(callId, action) {
+  const keyId = typeof callId === "string" ? callId.trim().toLowerCase() : "";
+  if (!keyId || (action !== "accept" && action !== "reject")) return;
+  const now = Date.now();
+  for (const [key, entry] of pendingColdStartActions.entries()) {
+    if (!entry || now - entry.createdAt > COLD_START_ACTION_TTL_MS) {
+      pendingColdStartActions.delete(key);
+    }
+  }
+  if (pendingColdStartActions.size >= MAX_PENDING_COLD_START_ACTIONS) {
+    pendingColdStartActions.delete(pendingColdStartActions.keys().next().value);
+  }
+  pendingColdStartActions.set(keyId, { action, createdAt: now });
+}
+
+function claimColdStartAction(callId) {
+  const keyId = typeof callId === "string" ? callId.trim().toLowerCase() : "";
+  if (!keyId) return null;
+  const entry = pendingColdStartActions.get(keyId);
+  if (!entry) return null;
+  pendingColdStartActions.delete(keyId);
+  if (Date.now() - entry.createdAt > COLD_START_ACTION_TTL_MS) {
+    return null;
+  }
+  return entry.action;
 }
 
 function buildCallTag(callId) {
@@ -93,8 +123,9 @@ function buildIncomingNotificationOptions(payload) {
       tag: buildCallTag(payload.callId),
       renotify: false,
       requireInteraction: true,
-      icon: "/favicon.svg",
-      badge: "/favicon.svg",
+      icon: "/icon-192.png",
+      badge: "/badge-96.png",
+      vibrate: [240, 120, 240, 120, 320],
       actions: [
         { action: "accept", title: "Accept" },
         { action: "decline", title: "Decline" },
@@ -109,7 +140,9 @@ function buildIncomingNotificationOptions(payload) {
 }
 
 async function closeCallNotifications(callId) {
-  if (!callId || !self.registration?.getNotifications) return;
+  if (!callId) return;
+  pendingColdStartActions.delete(String(callId).trim().toLowerCase());
+  if (!self.registration?.getNotifications) return;
   try {
     const existing = await self.registration.getNotifications({ tag: buildCallTag(callId) });
     for (const notif of existing) {
@@ -130,8 +163,8 @@ async function handlePushEvent(event) {
       tag: "callbuddy-push-test",
       renotify: true,
       requireInteraction: false,
-      icon: "/favicon.svg",
-      badge: "/favicon.svg",
+      icon: "/icon-192.png",
+      badge: "/badge-96.png",
       data: {
         type: "test_notification",
         url: sanitizeSafeTargetUrl(payload.url, ""),
@@ -172,6 +205,30 @@ async function handlePushEvent(event) {
   await self.registration.showNotification(title, options);
 }
 
+function isCallStudioWindowClient(client) {
+  if (!client || typeof client.url !== "string" || !client.url) {
+    return false;
+  }
+  const base = self?.location?.origin;
+  if (!base) {
+    return false;
+  }
+  try {
+    const parsed = new URL(client.url, base);
+    return parsed.origin === base && parsed.pathname === "/";
+  } catch {
+    return false;
+  }
+}
+
+function selectPreferredCallClients(clientsList = []) {
+  const candidates = (Array.isArray(clientsList) ? clientsList : []).filter(isCallStudioWindowClient);
+  return candidates.sort((a, b) => {
+    const score = (c) => (c?.focused ? 4 : 0) + (c?.visibilityState === "visible" ? 2 : 0) + (typeof c?.focus === "function" ? 1 : 0);
+    return score(b) - score(a);
+  });
+}
+
 async function handleNotificationClickEvent(event) {
   const notif = event.notification;
   const data = notif?.data && typeof notif.data === "object" ? notif.data : {};
@@ -181,8 +238,9 @@ async function handleNotificationClickEvent(event) {
   if (data.type === "test_notification") {
     if (!self.clients?.matchAll) return;
     const windowClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    if (windowClients.length > 0) {
-      const target = windowClients.find((c) => c.focused) || windowClients[0];
+    const preferred = selectPreferredCallClients(windowClients);
+    if (preferred.length > 0) {
+      const target = preferred[0];
       if (typeof target.focus === "function") {
         try {
           await target.focus();
@@ -207,14 +265,16 @@ async function handleNotificationClickEvent(event) {
       ? "reject"
       : "focus";
 
-  // When launching a new tab/window, open focus-only URL so URL parameters never auto-accept/reject a call
+  // When launching a new tab/window, open focus-only URL so URL parameters never auto-accept/reject a call;
+  // genuine accept/reject taps are persisted safely in SW memory for single-claim handoff once authenticated.
   const targetPath = `/?view=calls&incomingCallId=${encodeURIComponent(callId)}`;
 
   if (!self.clients?.matchAll) return;
   const windowClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const preferredClients = selectPreferredCallClients(windowClients);
 
-  // Prefer messaging and focusing an existing authenticated client window cleanly
-  for (const client of windowClients) {
+  // Prefer messaging and focusing an existing Call Studio client window cleanly (avoiding /voice-room tabs)
+  for (const client of preferredClients) {
     if (action !== "reject" && typeof client.focus === "function") {
       try {
         await client.focus();
@@ -236,8 +296,13 @@ async function handleNotificationClickEvent(event) {
     }
   }
 
+  recordColdStartAction(callId, action);
   if (typeof self.clients.openWindow === "function") {
-    await self.clients.openWindow(targetPath);
+    try {
+      await self.clients.openWindow(targetPath);
+    } catch {
+      pendingColdStartActions.delete(callId.toLowerCase());
+    }
   }
 }
 
@@ -251,6 +316,57 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("push", (event) => {
   event.waitUntil(handlePushEvent(event));
+});
+
+self.addEventListener("message", (event) => {
+  if (!self?.location?.origin || !event?.origin || event.origin !== self.location.origin) {
+    return;
+  }
+  if (!event.source || !isCallStudioWindowClient(event.source)) {
+    return;
+  }
+  const msg = event?.data;
+  if (!msg || typeof msg !== "object" || msg.type !== "callbuddy:claim-notification-action") {
+    return;
+  }
+  const cleanCallId = isValidCallId(msg.callId) ? msg.callId.trim().toLowerCase() : "";
+  if (!cleanCallId) return;
+  let safeRequestId = "";
+  if (msg.requestId !== undefined) {
+    if (typeof msg.requestId !== "string" || !/^[a-zA-Z0-9_:-]{1,64}$/.test(msg.requestId.trim())) {
+      return;
+    }
+    safeRequestId = msg.requestId.trim();
+  }
+  const replyPort =
+    event.ports && event.ports[0] && typeof event.ports[0].postMessage === "function"
+      ? event.ports[0]
+      : null;
+  try {
+    const claimedAction = claimColdStartAction(cleanCallId);
+    if (!claimedAction && !replyPort && !safeRequestId) return;
+
+    const responsePayload = {
+      type: "callbuddy:notification-action",
+      ...(safeRequestId ? { requestId: safeRequestId } : {}),
+      callId: cleanCallId,
+      action: claimedAction || "focus",
+      claimed: Boolean(claimedAction),
+    };
+    if (replyPort) {
+      replyPort.postMessage(responsePayload);
+    } else {
+      event.source?.postMessage?.(responsePayload);
+    }
+  } catch {
+    // Ignore client message delivery failure cleanly
+  } finally {
+    try {
+      replyPort?.close?.();
+    } catch {
+      // Ignore port close error cleanly
+    }
+  }
 });
 
 self.addEventListener("notificationclick", (event) => {

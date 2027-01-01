@@ -45,6 +45,15 @@ function getAvailabilityMeta(status) {
   if (status === "online") {
     return { label: "ONLINE", className: "is-online" };
   }
+  if (status === "away") {
+    return { label: "AWAY", className: "is-away" };
+  }
+  if (status === "in_call") {
+    return { label: "IN CALL", className: "is-in-call" };
+  }
+  if (status === "reconnecting") {
+    return { label: "RECONNECTING", className: "is-reconnecting" };
+  }
   if (status === "offline") {
     return { label: "OFFLINE", className: "is-offline" };
   }
@@ -568,7 +577,7 @@ export function CallStudioCallingPanel({
           const identity = getDisplayIdentity(user);
           const availability = getAvailabilityStatus(presenceByUserId, user.id);
           const availabilityMeta = getAvailabilityMeta(availability);
-          const callDisabled = isBusy || !socketConnected || availability === "offline";
+          const callDisabled = isBusy || !socketConnected;
 
           return (
             <div className="tag-result-row" key={user.id}>
@@ -589,6 +598,8 @@ export function CallStudioCallingPanel({
                   title={
                     availability === "unknown"
                       ? "Live presence has not changed since you connected"
+                      : availability === "offline"
+                      ? "Currently offline (calls still wake push-enabled devices)"
                       : `Live status: ${availabilityMeta.label}`
                   }
                 >

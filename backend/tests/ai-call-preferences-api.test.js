@@ -8,6 +8,7 @@ dotenv.config({ quiet: true });
 
 const { app, createToken, createRoomToken } = require("../server");
 const User = require("../models/User");
+const Session = require("../models/Session");
 const AiCallPreferences = require("../models/AiCallPreferences");
 
 function listenServer(expressApp) {
@@ -277,9 +278,183 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
     assert.equal(rishiGet.data.preferences.recordSummary, false);
     assert.equal(rishiGet.data.preferences.recordTranscript, false);
     assert.equal(rishiGet.data.preferences.shareTranscriptWithSender, false);
+
+    // Phase 5: seedNewUserDefaultPreferences sets aiCallsEnabled + inAppNotificationsEnabled = true
+    // for new accounts without disturbing existing opted-out users or overwriting subsequent choices
+    const { seedNewUserDefaultPreferences } = require("../services/aiCallPreferences");
+    const newAccount = await User.create({
+      name: "New User Default",
+      email: `newdef_${runId}@example.com`,
+      password: "Password123!",
+      tag: `nd_${runId}`,
+    });
+    createdUserIds.push(newAccount._id);
+
+    const seededRes = await seedNewUserDefaultPreferences(String(newAccount._id));
+    assert.equal(seededRes.ok, true);
+    assert.equal(seededRes.preferences.aiCallsEnabled, true);
+    assert.equal(seededRes.preferences.inAppNotificationsEnabled, true);
+    assert.equal(seededRes.preferences.policyVersion, 3);
+    assert.equal(seededRes.preferences.optInConfirmedAt, null);
+
+    // Real POST /api/auth/register seeds new-account defaults cleanly end-to-end
+    const regRes = await jsonRequest(baseUrl, "/api/auth/register", {
+      method: "POST",
+      body: {
+        name: "FreshSignup User",
+        email: `freshsignup_${runId}@example.com`,
+        password: "Password123!",
+        tag: `fs_${runId}`,
+      },
+    });
+    assert.equal(regRes.status, 201);
+    assert.ok(regRes.data?.user?.id);
+    createdUserIds.push(new mongoose.Types.ObjectId(regRes.data.user.id));
+    const regPrefsRes = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      token: regRes.data.token,
+    });
+    assert.equal(regPrefsRes.status, 200);
+    assert.equal(regPrefsRes.data.preferences.aiCallsEnabled, true);
+    assert.equal(regPrefsRes.data.preferences.inAppNotificationsEnabled, true);
+    assert.equal(regPrefsRes.data.preferences.policyVersion, 3);
+    assert.equal(regPrefsRes.data.preferences.optInConfirmedAt, null);
+
+    // Legacy user Alex had opted in & Rishi had no seeded record -> seeding Rishi does not overwrite
+    // if Rishi already saved an opt-out
+    const rishiDisableNotifications = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      method: "PATCH",
+      token: createToken(rishi._id),
+      body: { aiCallsEnabled: false, inAppNotificationsEnabled: false },
+    });
+    assert.equal(rishiDisableNotifications.status, 200);
+    assert.equal(rishiDisableNotifications.data.preferences.inAppNotificationsEnabled, false);
+
+    const idempotentSeed = await seedNewUserDefaultPreferences(String(rishi._id));
+    assert.equal(idempotentSeed.ok, true);
+    assert.equal(idempotentSeed.preferences.aiCallsEnabled, false);
+    assert.equal(idempotentSeed.preferences.inAppNotificationsEnabled, false);
+
+    // Invalid non-boolean inAppNotificationsEnabled rejected 400
+    assert.equal(
+      (
+        await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+          method: "PATCH",
+          token: createToken(newAccount._id),
+          body: { inAppNotificationsEnabled: "yes" },
+        })
+      ).status,
+      400
+    );
+
+    // Issue 2 Remediation: failed preference seeding triggers compensating rollback with NO JWT issued and clean retry
+    const retryEmail = `rollback_retry_${runId}@example.com`;
+    const retryTag = `rr_${runId}`;
+    const origFindOneAndUpdate = AiCallPreferences.findOneAndUpdate;
+    let shouldFailSeed = true;
+    AiCallPreferences.findOneAndUpdate = function (...args) {
+      if (shouldFailSeed) {
+        return {
+          lean: async () => {
+            throw new Error("Simulated transient preferences seed outage");
+          },
+          then(_resolve, reject) {
+            return Promise.reject(new Error("Simulated transient preferences seed outage")).then(_resolve, reject);
+          },
+        };
+      }
+      return origFindOneAndUpdate.apply(this, args);
+    };
+    try {
+      const failedReg = await jsonRequest(baseUrl, "/api/auth/register", {
+        method: "POST",
+        body: {
+          name: "Rollback User",
+          email: retryEmail,
+          password: "Password123!",
+          tag: retryTag,
+        },
+      });
+      assert.equal(failedReg.status, 500);
+      assert.equal(failedReg.data?.token, undefined);
+
+      // Compensating rollback removed partial User and Session cleanly
+      const orphanUser = await User.findOne({ email: retryEmail }).lean();
+      assert.equal(orphanUser, null);
+    } finally {
+      shouldFailSeed = false;
+      AiCallPreferences.findOneAndUpdate = origFindOneAndUpdate;
+    }
+
+    // Retry with same email and @tag succeeds cleanly and seeds policyVersion 3
+    const recoveredReg = await jsonRequest(baseUrl, "/api/auth/register", {
+      method: "POST",
+      body: {
+        name: "Rollback User",
+        email: retryEmail,
+        password: "Password123!",
+        tag: retryTag,
+      },
+    });
+    assert.equal(recoveredReg.status, 201);
+    assert.ok(recoveredReg.data?.token);
+    createdUserIds.push(new mongoose.Types.ObjectId(recoveredReg.data.user.id));
+
+    const recoveredPrefs = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      token: recoveredReg.data.token,
+    });
+    assert.equal(recoveredPrefs.status, 200);
+    assert.equal(recoveredPrefs.data.preferences.policyVersion, 3);
+    assert.equal(recoveredPrefs.data.preferences.aiCallsEnabled, true);
+    assert.equal(recoveredPrefs.data.preferences.inAppNotificationsEnabled, true);
+
+    // Duplicate registration returns 409 without overwriting existing user's opted-out preferences
+    await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      method: "PATCH",
+      token: recoveredReg.data.token,
+      body: { aiCallsEnabled: false, inAppNotificationsEnabled: false },
+    });
+    const dupReg = await jsonRequest(baseUrl, "/api/auth/register", {
+      method: "POST",
+      body: {
+        name: "Rollback User",
+        email: retryEmail,
+        password: "Password123!",
+        tag: retryTag,
+      },
+    });
+    assert.equal(dupReg.status, 409);
+    const intactPrefs = await jsonRequest(baseUrl, "/api/ai-calls/preferences", {
+      token: recoveredReg.data.token,
+    });
+    assert.equal(intactPrefs.data.preferences.aiCallsEnabled, false);
+    assert.equal(intactPrefs.data.preferences.inAppNotificationsEnabled, false);
+
+    // User.create failure leaves zero orphan preference or session docs
+    const origUserCreate = User.create;
+    User.create = async () => {
+      throw new Error("Simulated user create failure");
+    };
+    try {
+      const userFailEmail = `userfail_${runId}@example.com`;
+      const userFailRes = await jsonRequest(baseUrl, "/api/auth/register", {
+        method: "POST",
+        body: {
+          name: "User Fail",
+          email: userFailEmail,
+          password: "Password123!",
+          tag: `uf_${runId}`,
+        },
+      });
+      assert.equal(userFailRes.status, 500);
+      assert.equal(userFailRes.data?.token, undefined);
+      assert.equal(await User.findOne({ email: userFailEmail }).lean(), null);
+    } finally {
+      User.create = origUserCreate;
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve));
     if (createdUserIds.length) {
+      await Session.deleteMany({ owner: { $in: createdUserIds } });
       await AiCallPreferences.deleteMany({ userId: { $in: createdUserIds } });
       await User.deleteMany({ _id: { $in: createdUserIds } });
     }
