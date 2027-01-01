@@ -1134,7 +1134,7 @@ test("webPushService emits cb_<callId> topic, preserves sub on 429 transient err
   assert.equal(storedAfter403.failureCount >= 3, true);
 });
 
-test("Phase 4 push-reachable calls: away/reconnecting/push-reachable invites succeed, genuinely offline rejects, and 4s callee abandon does not kill push-delivered call", async () => {
+test("Phase 4 push-reachable calls: away and push routes succeed, reconnect alone fails, genuinely offline rejects, and 4s callee abandon does not kill push-delivered call", async () => {
   const { createCallInvitation, createAiCallInvitation } = require("../services/callSessions");
   const { createPresenceRegistry } = require("../services/presenceRegistry");
 
@@ -1215,6 +1215,20 @@ test("Phase 4 push-reachable calls: away/reconnecting/push-reachable invites suc
     });
     assert.equal(carolRes.ok, false);
     assert.equal(carolRes.code, "USER_OFFLINE");
+
+    presReg.registerConnection({ userId: carolOfflineId, socketId: "carol" });
+    presReg.unregisterConnection("carol");
+    assert.equal(presReg.getUserPresence(carolOfflineId).status, "reconnecting");
+    for (const invite of [
+      (opts) => createCallInvitation({ ...opts, callerId: aliceId, targetUserId: carolOfflineId, callType: "audio" }),
+      (opts) => createAiCallInvitation({ ...opts, onBehalfOfUserId: aliceId, recipientUserId: carolOfflineId }),
+    ]) {
+      const opts = { presenceRegistry: presReg, isCalleePushReachable: async () => false };
+      assert.equal((await invite(opts)).code, "USER_OFFLINE");
+      opts.isCalleePushReachable = async () => { throw new Error("lookup unavailable"); };
+      assert.equal((await invite(opts)).code, "REACHABILITY_UNKNOWN");
+    }
+    assert.equal(callSessionDocs.size, 0);
 
     // Offline Bob WITH active push subscription allows human invite AND AI invite cleanly
     const bobHumanRes = await createCallInvitation({
@@ -1462,6 +1476,7 @@ test("Issue 1 Remediation: push reachability respects inAppNotificationsEnabled 
     });
     assert.equal(await failClosedPushSvc.isIncomingPushEnabledForUser(bobId), false);
     assert.equal(await failClosedPushSvc.isUserPushReachable(bobId), false);
+    await assert.rejects(failClosedPushSvc.isUserPushReachable(bobId, { strict: true }), /unavailable/);
     const suppressedByUnavailablePrefs = await failClosedPushSvc.sendIncomingCallPush({
       call: { id: "507f1f77bcf86cd7994398d4", callerType: "human", calleeId: bobId, caller: { name: "Alice" } },
     });

@@ -415,6 +415,8 @@ function createPresenceRegistry({
         deviceId,
         platform: firstEntry?.platform || "web",
         connectionCount: socketsMap.size,
+        visibility: Array.from(socketsMap.values()).some((entry) => entry.activity !== PRESENCE_STATES.AWAY)
+          ? "foreground" : "background",
       });
     }
 

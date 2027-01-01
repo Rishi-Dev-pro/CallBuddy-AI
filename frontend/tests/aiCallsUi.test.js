@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   AI_SCHEDULE_STATUS_META,
   buildPreferencesPatchPayload,
+  savedAiConsent,
   canCancelScheduledCall,
   cancelScheduledAiCallRequest,
   createScheduledAiCallRequest,
@@ -209,6 +210,12 @@ test("API adapters handle discovery search, schedule create/list/cancel, AI_CALL
     quietHoursEndTime: "07:15",
   });
   assert.equal(disabledPatch.aiCallsEnabled, false);
+  const staleDraft = { aiCallsEnabled: false, inAppNotificationsEnabled: true, recordTranscript: true, shareTranscriptWithSender: true };
+  const saved = buildPreferencesPatchPayload(staleDraft);
+  assert.deepEqual(buildPreferencesPatchPayload({ ...staleDraft, aiCallsEnabled: true }, saved), { aiCallsEnabled: true });
+  assert.equal("aiCallsEnabled" in buildPreferencesPatchPayload({ recordSummary: true }), false);
+  assert.equal("aiCallsEnabled" in buildPreferencesPatchPayload({ aiCallsEnabled: "false" }), false);
+  assert.equal(buildPreferencesPatchPayload({ aiCallsEnabled: true }).aiCallsEnabled, true);
   assert.equal(disabledPatch.permissionMode, "disabled");
   assert.equal(disabledPatch.maxCallsPerDay, 20);
   assert.equal(disabledPatch.recordTranscript, false);
@@ -250,4 +257,17 @@ test("API adapters handle discovery search, schedule create/list/cancel, AI_CALL
     }),
     (err) => err.status === 500 && /Could not update/i.test(err.message)
   );
+});
+
+test("AI consent requires a saved confirmation and never implies alerts or a stale re-opt-in", () => {
+  assert.throws(() => savedAiConsent(null), /unavailable/);
+  assert.equal(savedAiConsent({ aiCallsEnabled: false }).aiCallsEnabled, false);
+  assert.equal(savedAiConsent({ aiCallsEnabled: true }).aiCallsEnabled, false);
+  const saved = { aiCallsEnabled: true, optInConfirmedAt: "2025-01-01T00:00:00Z", inAppNotificationsEnabled: false };
+  assert.deepEqual(savedAiConsent(saved), { aiCallsEnabled: true, inAppNotificationsEnabled: false });
+  assert.equal(savedAiConsent({ ...saved, aiCallsEnabled: false }).aiCallsEnabled, false);
+  const patch = buildPreferencesPatchPayload({ ...saved, maxCallsPerDay: 5 }, saved);
+  const remote = { ...saved, aiCallsEnabled: false, optInConfirmedAt: null };
+  assert.equal(savedAiConsent({ ...remote, ...patch }).aiCallsEnabled, false);
+  assert.equal("optInConfirmedAt" in patch, false);
 });

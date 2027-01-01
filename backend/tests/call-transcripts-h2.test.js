@@ -1602,6 +1602,7 @@ test("aiMediaExecutor runState.cleanup flushes pending transcript before peer cl
             return {
               userId: recipientId,
               aiCallsEnabled: true,
+              optInConfirmedAt: new Date(),
               permissionMode: "anyone",
               recordSummary: false,
               recordTranscript: true,

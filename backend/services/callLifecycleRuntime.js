@@ -75,10 +75,11 @@ function createCallLifecycleRuntime({
     }
   }
 
-  function registerOutgoingCallerSocket({ callId, socketId, callerId, callerDeviceId = "", tabId = "" }) {
+  function registerOutgoingCallerSocket({ callId, socketId, callerId, callerDeviceId = "", tabId = "", recoveryKey = "", socket = null }) {
     if (destroyed || !callId || !socketId || !callerId) return;
     const key = String(callId);
     callerSocketByCallId.set(key, {
+      recoveryKey, socket,
       socketId: String(socketId),
       callerId: String(callerId),
       callerDeviceId: String(callerDeviceId || ""),
@@ -93,6 +94,8 @@ function createCallLifecycleRuntime({
     callerDeviceId = "",
     activeOutgoingCallId = null,
     tabId = "",
+    recoveryKey = "",
+    socket = null,
   }) {
     if (destroyed) return;
     const userStr = callerId ? String(callerId) : "";
@@ -102,6 +105,9 @@ function createCallLifecycleRuntime({
     for (const [callId, meta] of Array.from(callerSocketByCallId.entries())) {
       if (meta.callerId !== userStr) continue;
       if (activeOutgoingCallId && String(activeOutgoingCallId) === callId) {
+        if (meta.recoveryKey && (recoveryKey !== meta.recoveryKey || devStr !== meta.callerDeviceId ||
+            (meta.socketId !== socketId && isSocketConnected?.(meta.socketId)))) continue;
+        meta.socket = socket;
         meta.socketId = String(socketId);
         if (devStr && !devStr.startsWith("web_default:")) {
           meta.callerDeviceId = devStr;
@@ -174,7 +180,8 @@ function createCallLifecycleRuntime({
           return;
         }
       } catch {
-        if (destroyed) return;
+        // An unknown route cannot invalidate a previously delivered invitation.
+        return;
       }
     }
     const res = await abandonRingingSessionByDisconnect({
@@ -262,6 +269,7 @@ function createCallLifecycleRuntime({
             }
           } catch {
             if (destroyed) return;
+            continue;
           }
         }
         clearGraceTimer(callId, "callee");
@@ -290,6 +298,7 @@ function createCallLifecycleRuntime({
     hasVerifiedSignaling,
     clearCallRuntime,
     clearGraceTimer,
+    getOutgoingEndpoint: id => callerSocketByCallId.get(String(id)),
     registerOutgoingCallerSocket,
     markCallerReconciled,
     markCalleeConnected,

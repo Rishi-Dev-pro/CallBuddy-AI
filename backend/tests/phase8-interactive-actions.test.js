@@ -118,6 +118,7 @@ test("Phase 8 Full E2E Action Lifecycle, Confirmation Security, Concurrency & To
       {
         userId: bob._id,
         aiCallsEnabled: true,
+        optInConfirmedAt: new Date(),
         permissionMode: "anyone",
         allowedCategories: ["reminder", "check_in", "custom"],
         timezone: "UTC",
@@ -269,6 +270,29 @@ test("Phase 8 Full E2E Action Lifecycle, Confirmation Security, Concurrency & To
         };
       };
 
+      const stalePreview = await fetch(`${baseUrl}/api/chat`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: String(aliceSession._id), message: `Schedule a call with @${bob.tag}`, timezone: "UTC" }),
+      });
+      const stale = (await stalePreview.json()).pendingActions[0];
+      createdActionIds.push(stale.actionId);
+      const original = await AiAction.findOne({ actionId: stale.actionId }).lean();
+      assert.equal(original.executionPayload.confirmedRecipientId, String(bob._id));
+      assert.equal(original.executionPayload.confirmedRecipientName, bob.name);
+      await User.updateOne({ _id: bob._id }, { $set: { tag: bob.tag + "_old" } });
+      await User.updateOne({ _id: charlie._id }, { $set: { tag: bob.tag } });
+      const rejected = await fetch(`${baseUrl}/api/actions/${stale.actionId}/confirm`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(rejected.status, 404);
+      assert.equal((await rejected.json()).code, "INVALID_TARGET");
+      assert.equal(await ScheduledAiCall.countDocuments({ senderId: alice._id }), 0);
+      await User.updateOne({ _id: charlie._id }, { $set: { tag: charlie.tag } });
+      await User.updateOne({ _id: bob._id }, { $set: { tag: bob.tag } });
+      turnRound = 0;
       const chatProposalRes = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
         headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
@@ -290,6 +314,8 @@ test("Phase 8 Full E2E Action Lifecycle, Confirmation Security, Concurrency & To
       assert.equal(schedAction.state, "awaiting_confirmation");
       assert.equal("signatureHmac" in schedAction, false);
       assert.equal("executionPayload" in schedAction, false);
+      const proposal = await AiAction.findOne({ actionId: schedAction.actionId }).lean();
+      assert.equal(proposal.executionPayload.confirmedRecipientId, String(bob._id));
       assert.ok(chatProposalBody.assistantMessage.actionIds.includes(schedAction.actionId));
 
       // Before confirmation, NO ScheduledAiCall may exist in DB!

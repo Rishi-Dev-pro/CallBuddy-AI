@@ -121,6 +121,9 @@ export function createCallStudioController({
   };
 
   let activeEndpointCallId = null;
+  let recoveryKey = null;
+  let verifyingMedia = false;
+  let reconcileEpoch = 0;
   let pendingInviteClientRequestId = null;
   let inFlightInviteCallTargetId = null;
   let inFlightAcceptCallId = null;
@@ -280,6 +283,7 @@ export function createCallStudioController({
     ) {
       return;
     }
+    if (verifyingMedia) return;
     const isoConnectedAt = connectedAt || call?.connectedAt || null;
     if (!isoConnectedAt) return;
     mediaConnectConfirmInFlightCallId = null;
@@ -391,6 +395,9 @@ export function createCallStudioController({
       mediaConnectRetryTimer = null;
     }
     activeEndpointCallId = null;
+    recoveryKey = null;
+    verifyingMedia = false;
+    clearDisconnectGraceTimer();
     pendingInviteClientRequestId = null;
     inFlightInviteCallTargetId = null;
     inFlightAcceptCallId = null;
@@ -399,6 +406,9 @@ export function createCallStudioController({
   }
 
   function resetToIdle(extraPatch = {}) {
+    presenceRequest++;
+    presenceRevisions.clear();
+    if (!destroyed) updateState({ presenceByUserId: {} });
     if (state.activeCall?.id) {
       pendingColdStartCallIds.delete(String(state.activeCall.id).toLowerCase());
     }
@@ -448,6 +458,7 @@ export function createCallStudioController({
     onConnectionStateChange({ callId, state: pcState, transient }) {
       if (destroyed || !state.activeCall || state.activeCall.id !== callId) return;
       if (pcState === "connected") {
+        if (verifyingMedia) return;
         const knownConnectedAt = state.connectedAt || state.activeCall?.connectedAt;
         if (knownConnectedAt) {
           confirmConnectedSession({ callId, connectedAt: knownConnectedAt });
@@ -617,6 +628,8 @@ export function createCallStudioController({
     }
   }
 
+  const presenceRevisions = new Map();
+  let presenceRequest = 0;
   function queryUserPresence(userIds = []) {
     if (destroyed || !socket?.connected) return;
     const uniqueIds = Array.from(
@@ -624,23 +637,42 @@ export function createCallStudioController({
     ).slice(0, 50);
     if (uniqueIds.length === 0) return;
 
+    const request = ++presenceRequest;
     socket.emit("presence:query", { userIds: uniqueIds }, (ack) => {
       if (destroyed || !ack?.ok || !ack.presenceByUserId || typeof ack.presenceByUserId !== "object") {
         return;
       }
+      if (request !== presenceRequest) return;
       const nextPresence = { ...state.presenceByUserId };
-      for (const [uid, status] of Object.entries(ack.presenceByUserId)) {
-        if (typeof status === "string" && VALID_PRESENCE_STATUSES.includes(status)) {
-          nextPresence[String(uid)] = status;
+      let changed = false;
+      for (const uid of uniqueIds) {
+        const revision = presenceRevisions.get(uid);
+        if (revision !== undefined && (!Number.isSafeInteger(ack.revision) || ack.revision < revision)) continue;
+        const status = ack.presenceByUserId[uid];
+        if (VALID_PRESENCE_STATUSES.includes(status)) {
+          if (Number.isSafeInteger(ack.revision)) presenceRevisions.set(uid, ack.revision);
+          if (nextPresence[uid] === status) continue;
+          nextPresence[uid] = status;
+        } else {
+          if (!Object.hasOwn(nextPresence, uid)) continue;
+          delete nextPresence[uid];
+          if (Number.isSafeInteger(ack.revision)) presenceRevisions.set(uid, ack.revision);
         }
+        changed = true;
       }
-      updateState({ presenceByUserId: nextPresence });
+      if (changed) updateState({ presenceByUserId: nextPresence });
     });
   }
 
   function handlePresenceUpdated(payload) {
     if (destroyed || !payload?.userId) return;
     if (!VALID_PRESENCE_STATUSES.includes(payload.status)) return;
+    if (Number.isSafeInteger(payload.revision)) {
+      const uid = String(payload.userId);
+      if (payload.revision <= (presenceRevisions.get(uid) ?? -1)) return;
+      presenceRevisions.set(uid, payload.revision);
+    }
+    if (state.presenceByUserId[payload.userId] === payload.status) return;
     updateState({
       presenceByUserId: {
         ...state.presenceByUserId,
@@ -854,6 +886,7 @@ export function createCallStudioController({
         return { ok: false, code: res.code, error: msg };
       }
       stopIncomingAlerts({ reason: "resolved", callId: normalizedId });
+      recoveryKey = res.recoveryKey || null;
       activeEndpointCallId = res.call.id;
       updateState({
         callState: CALL_STATES.CONNECTING,
@@ -1007,6 +1040,7 @@ export function createCallStudioController({
     if (destroyed) return;
     clearDisconnectGraceTimer();
     registeredSocketDeviceId = null;
+    const epoch = ++reconcileEpoch;
     const wasReconnecting = hasDisconnectedBefore;
     hasDisconnectedBefore = false;
     const visibleNow = resolveCurrentVisibility();
@@ -1037,8 +1071,25 @@ export function createCallStudioController({
     if (visibleNow && Array.isArray(state.searchResults) && state.searchResults.length === 0) {
       // Visibility-only no-op; active search query uses search results above
     }
-    void Promise.resolve(syncDeviceRegistration()).finally(() => {
-      if (destroyed || !socket?.connected) return;
+    const callId = activeEndpointCallId;
+    const recovering = callId && recoveryKey && state.activeCall?.callerType !== "ai" &&
+      [CALL_STATES.OUTGOING, CALL_STATES.CONNECTED, CALL_STATES.CONNECTING].includes(state.callState);
+    const current = () => !destroyed && socket?.connected && epoch === reconcileEpoch && activeEndpointCallId === callId;
+    function failRecovery() {
+      if (!current()) return;
+      if (rtcClient.getState()?.activeCallId === callId) rtcClient.hangup("media_error");
+      else socket.emit("call:hangup", { callId, reason: "media_error" }, () => {});
+      resetToIdle({ callError: "Call recovery failed. Please call again." });
+    }
+    if (recovering) {
+      verifyingMedia = true;
+      if (state.callState !== CALL_STATES.OUTGOING) {
+        updateState({ callState: CALL_STATES.CONNECTING, connectionStatus: "reconnecting" });
+      }
+      disconnectGraceTimer = setTimeoutFn(failRecovery, 8000);
+    }
+    void Promise.resolve(syncDeviceRegistration()).catch(() => null).then(() => {
+      if (destroyed || !socket?.connected || epoch !== reconcileEpoch || (recovering && !current())) return;
       socket.emit(
         "call:reconcile",
         {
@@ -1046,9 +1097,40 @@ export function createCallStudioController({
             state.callState === CALL_STATES.OUTGOING ? state.activeCall?.id || null : null,
           activeCallId: state.activeCall?.id || null,
           tabId: tabSessionId,
+          recoveryKey,
         },
-        (ack) => {
-          if (destroyed || !ack?.ok) return;
+        async (ack) => {
+          if (destroyed || epoch !== reconcileEpoch) return;
+          if (recovering) {
+            if (!current()) return;
+            const active = ack?.activeCallState;
+            if (!ack?.ok || active?.id !== callId) return failRecovery();
+            if (active.status === "accepted") {
+              if (!active.recoveryKey) return failRecovery();
+              recoveryKey = active.recoveryKey;
+              if (state.callState === CALL_STATES.OUTGOING) {
+                updateState({ callState: CALL_STATES.CONNECTING, connectionStatus: "connecting" });
+              }
+              if (!active.mediaRequired && !rtcClient.getState()?.activeCallId) {
+                await startWebRtcSession({ call: state.activeCall, isCaller: state.isCaller });
+              }
+              if (!current()) return;
+              const flowing = await rtcClient.hasInboundAudio?.(callId);
+              if (!current()) return;
+              if (!flowing) return failRecovery();
+              socket.emit("call:media-connected", { callId }, result => {
+                if (!current()) return;
+                if (!result?.ok || !result.connectedAt) return failRecovery();
+                clearDisconnectGraceTimer();
+                verifyingMedia = false;
+                confirmConnectedSession({ callId, connectedAt: result.connectedAt, call: result.call });
+              });
+              return;
+            }
+            verifyingMedia = false;
+            clearDisconnectGraceTimer();
+          }
+          if (!ack?.ok) return;
           const pendingList = Array.isArray(ack.pendingCalls) ? ack.pendingCalls : [];
           if (
             state.callState === CALL_STATES.INCOMING &&
@@ -1095,6 +1177,9 @@ export function createCallStudioController({
   }
 
   function handleSocketDisconnect(reason) {
+    reconcileEpoch++;
+    presenceRequest++;
+    presenceRevisions.clear();
     if (destroyed) return;
     hasDisconnectedBefore = true;
     registeredSocketDeviceId = null;
@@ -1109,7 +1194,10 @@ export function createCallStudioController({
       (socket?.active === true || transientReasons.has(reason));
 
     if (isTransientReconnect) {
-      updateState({ socketConnected: false });
+      verifyingMedia = Boolean(recoveryKey && state.activeCall?.callerType !== "ai" &&
+        [CALL_STATES.CONNECTING, CALL_STATES.CONNECTED].includes(state.callState));
+      updateState({ socketConnected: false, ...(recoveryKey && state.callState === CALL_STATES.CONNECTED &&
+        state.activeCall?.callerType !== "ai" ? { callState: CALL_STATES.CONNECTING, connectionStatus: "reconnecting" } : {}) });
       clearDisconnectGraceTimer();
       disconnectGraceTimer = setTimeoutFn(() => {
         disconnectGraceTimer = null;
@@ -1142,11 +1230,7 @@ export function createCallStudioController({
   function handleSocketConnectError(err) {
     if (destroyed) return;
     hasDisconnectedBefore = true;
-    const msg = String(err?.message || "");
-    if (
-      msg.includes("Device is not registered") ||
-      msg.includes("Invalid device identifier")
-    ) {
+    if (err?.data?.code === "DEVICE_NOT_REGISTERED" && socket?.auth?.deviceId) {
       const uid = getCurrentUser?.()?.id;
       const staleDeviceId =
         (socket?.auth && typeof socket.auth === "object" && socket.auth.deviceId) ||
@@ -1154,8 +1238,9 @@ export function createCallStudioController({
       if (uid && staleDeviceId && storage) {
         clearDeviceRegisteredLocally(uid, staleDeviceId, storage);
       }
-      if (socket?.auth && typeof socket.auth === "object" && "deviceId" in socket.auth) {
+      if (socket?.auth?.deviceId) {
         delete socket.auth.deviceId;
+        if (!socket.connected && !socket.active) socket.connect?.();
       }
     }
     if (state.socketConnected) {
@@ -1309,6 +1394,7 @@ export function createCallStudioController({
             return;
           }
 
+          recoveryKey = ack.recoveryKey || null;
           activeEndpointCallId = ack.call.id;
           if (state.callState === CALL_STATES.OUTGOING) {
             updateState({
@@ -1403,6 +1489,7 @@ export function createCallStudioController({
           return;
         }
 
+        recoveryKey = ack.recoveryKey || null;
         activeEndpointCallId = ack.call.id;
         updateState({ activeCall: ack.call });
         startWebRtcSession({ call: ack.call, isCaller: false });

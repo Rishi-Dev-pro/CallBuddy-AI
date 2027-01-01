@@ -251,42 +251,6 @@ function createActionLifecycleService({
       typeof structuredClone === "function"
         ? structuredClone(rawArgs)
         : JSON.parse(JSON.stringify(rawArgs));
-    const argsDigest = computeActionArgsDigest(argsCopy);
-    const nowMs = nowFn();
-    const now = new Date(nowMs);
-
-    await expireStaleActionsForUser(cleanActorId);
-
-    // Deduplicate identical pending proposal inside this conversation
-    const existingPending = await AiActionModel.findOne({
-      actorUserId: cleanActorId,
-      conversationId: cleanConvId,
-      toolName: toolMeta.name,
-      argsDigest,
-      state: "awaiting_confirmation",
-      expiresAt: { $gt: now },
-    });
-    if (existingPending) {
-      return {
-        ok: true,
-        deduplicated: true,
-        action: getSafeAiAction(existingPending, nowMs),
-      };
-    }
-
-    const activePendingCount = await AiActionModel.countDocuments({
-      actorUserId: cleanActorId,
-      state: "awaiting_confirmation",
-      expiresAt: { $gt: now },
-    });
-    if (activePendingCount >= MAX_PENDING_ACTIONS_PER_USER) {
-      return {
-        ok: false,
-        code: "TOO_MANY_PENDING_ACTIONS",
-        error: "You have too many pending action confirmations. Please confirm or cancel existing requests first.",
-      };
-    }
-
     let preflightRes;
     try {
       preflightRes = await runPreflightWithBounds(
@@ -320,6 +284,48 @@ function createActionLifecycleService({
           preflightRes?.error || "Action cannot be performed with these details.",
           220
         ),
+      };
+    }
+
+    if (toolMeta.name === "schedule_ai_call") {
+      const recipientId = validateObjectId(preflightRes.recipientId);
+      if (!recipientId) return { ok: false, code: "INVALID_TARGET", error: "Recipient unavailable." };
+      argsCopy.confirmedRecipientId = recipientId;
+      argsCopy.confirmedRecipientName = preflightRes.recipientName || "";
+    }
+    const argsDigest = computeActionArgsDigest(argsCopy);
+    const nowMs = nowFn();
+    const now = new Date(nowMs);
+
+    await expireStaleActionsForUser(cleanActorId);
+
+    // Deduplicate identical pending proposal inside this conversation
+    const existingPending = await AiActionModel.findOne({
+      actorUserId: cleanActorId,
+      conversationId: cleanConvId,
+      toolName: toolMeta.name,
+      argsDigest,
+      state: "awaiting_confirmation",
+      expiresAt: { $gt: now },
+    });
+    if (existingPending) {
+      return {
+        ok: true,
+        deduplicated: true,
+        action: getSafeAiAction(existingPending, nowMs),
+      };
+    }
+
+    const activePendingCount = await AiActionModel.countDocuments({
+      actorUserId: cleanActorId,
+      state: "awaiting_confirmation",
+      expiresAt: { $gt: now },
+    });
+    if (activePendingCount >= MAX_PENDING_ACTIONS_PER_USER) {
+      return {
+        ok: false,
+        code: "TOO_MANY_PENDING_ACTIONS",
+        error: "You have too many pending action confirmations. Please confirm or cancel existing requests first.",
       };
     }
 
@@ -847,12 +853,13 @@ function createActionLifecycleService({
         if (typeof executeToolFn !== "function") {
           throw new Error("Confirmed tool executor is not wired.");
         }
+        const { confirmedRecipientId, confirmedRecipientName, ...toolArgs } = existing.executionPayload;
         const shortLivedToken = confirmationService.issueConfirmation({
           actorUserId: cleanActorId,
           conversationId: String(claimed.conversationId),
           channel: "chat",
           toolName: claimed.toolName,
-          args: claimed.executionPayload,
+          args: toolArgs,
           ttlMs: 30_000,
         });
 
@@ -860,7 +867,7 @@ function createActionLifecycleService({
           {
             id: claimed.toolCallId || claimed.actionId,
             name: claimed.toolName,
-            arguments: claimed.executionPayload,
+            arguments: toolArgs,
           },
           {
             requestId: `confirm_${claimed.actionId}`,
@@ -878,6 +885,8 @@ function createActionLifecycleService({
             confirmation: shortLivedToken,
             createConfirmationProposal: false,
             actionId: claimed.actionId,
+            confirmedRecipientId,
+            confirmedRecipientName,
             // Disconnect-immune after atomic claim: HTTP socket close must not falsify committed DB writes
             signal: null,
           }

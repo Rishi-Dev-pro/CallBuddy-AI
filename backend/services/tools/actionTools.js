@@ -534,6 +534,8 @@ function registerActionTools({
       return {
         ok: true,
         actionTitle: "Schedule AI Call",
+        recipientId: String(recipientUser._id),
+        recipientName: recipientUser.name || "",
         description: `Schedule CallBuddy AI to call @${recipientUser.tag} (${recipientUser.name || recipientUser.tag}).`,
         targetSummary: `@${recipientUser.tag} · ${timeCheck.value.localDateTime} (${timeCheck.value.timezone})`,
         parametersPreview: [
@@ -549,7 +551,12 @@ function registerActionTools({
       };
     },
     async handler(args, ctx) {
+      if (!validateObjectId(ctx.confirmedRecipientId) || typeof ctx.confirmedRecipientName !== "string") {
+        throw createSafeToolFailure("INVALID_TARGET", "Request a new preview to confirm the recipient.");
+      }
       const res = await createScheduledAiCall({
+        expectedRecipientId: ctx.confirmedRecipientId,
+        expectedRecipientName: ctx.confirmedRecipientName,
         senderId: ctx.actorUserId,
         recipientTag: args.recipientTag,
         date: args.date,

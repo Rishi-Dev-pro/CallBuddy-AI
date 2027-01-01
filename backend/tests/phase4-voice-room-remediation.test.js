@@ -502,6 +502,14 @@ test("Phase 4 C1, C2 & C3 HTTP integration: Voice Room /message & /api/call-prev
     });
     assert.equal(createRoomBRes.status, 201);
     createdRoomIds.push(createRoomBRes.data.room.id);
+    const otherToken = createRoomBRes.data.room.roomToken;
+    const readRoom = (token) => jsonRequest(baseUrl, `/api/voice-rooms/${roomId}`, { token });
+    assert.equal((await readRoom(roomToken)).data.room.isMember, true);
+    assert.equal((await readRoom(otherToken)).data.room.isMember, false);
+    const crossJoin = await jsonRequest(baseUrl, `/api/voice-rooms/${roomId}/join`, {
+      method: "POST", token: otherToken, body: {},
+    });
+    assert.equal(crossJoin.status, 400); // A room credential cannot supply an account name.
     const crossRoomReplayRes = await jsonRequest(baseUrl, `/api/voice-rooms/${roomId}/message`, {
       method: "POST",
       token: createRoomBRes.data.room.roomToken,

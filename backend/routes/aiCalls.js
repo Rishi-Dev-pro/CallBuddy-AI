@@ -18,6 +18,7 @@ const {
 
 const ALLOWED_CREATE_KEYS = new Set([
   "recipientTag",
+  "expectedRecipientId",
   "date",
   "time",
   "scheduledLocalDateTime",
@@ -157,6 +158,7 @@ function createAiCallsRouter({ authRequired, createOperationRateLimit, onSchedul
       const result = await createScheduledAiCall({
         senderId: req.userId,
         recipientTag: req.body.recipientTag,
+        expectedRecipientId: req.body.expectedRecipientId,
         date: req.body.date,
         time: req.body.time,
         scheduledLocalDateTime: req.body.scheduledLocalDateTime,

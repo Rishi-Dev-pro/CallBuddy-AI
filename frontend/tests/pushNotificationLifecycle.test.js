@@ -2047,9 +2047,15 @@ test("Gravitas fixes: inAppAlertsEnabled enforces suppression, stale call:reconc
     fetchFn: async () => ({ ok: true, json: async () => ({ ok: true, device: { deviceId: "web_stale_dev_1" } }) }),
   });
 
+  let reconnects = 0;
+  socket.connect = () => { reconnects += 1; };
+  socket.trigger("connect_error", new Error("Invalid or expired session token"));
+  assert.equal(reconnects, 0);
   // Unregistered handshake connect_error strips stale socket.auth.deviceId & marker automatically
-  socket.trigger("connect_error", new Error("Device is not registered for this account"));
+  socket.trigger("connect_error", Object.assign(new Error("Device is not registered for this account"), { data: { code: "DEVICE_NOT_REGISTERED" } }));
   assert.equal("deviceId" in socket.auth, false);
+  socket.trigger("connect_error", Object.assign(new Error("Device is not registered for this account"), { data: { code: "DEVICE_NOT_REGISTERED" } }));
+  assert.equal(reconnects, 1);
   assert.equal(hasRegisteredDeviceLocally("u_ctrl_1", "web_stale_dev_1", storage), false);
 
   // Incoming call when inAppAlertsEnabled=false suppresses notification & ringtone while keeping banner state

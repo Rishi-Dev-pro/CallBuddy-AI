@@ -56,16 +56,19 @@ function getSafeAiCallPreferences(prefDoc, fallbackUserId = null, hydratedUsersB
     };
   };
 
+  const confirmed = prefDoc?.optInConfirmedAt;
+  const confirmedMs = confirmed instanceof Date || typeof confirmed === "string"
+    ? new Date(confirmed).getTime()
+    : NaN;
+  const optedIn = prefDoc?.aiCallsEnabled === true && Number.isFinite(confirmedMs) && confirmedMs <= Date.now();
+
   return {
     userId,
-    // Explicit opt-in / seeded policy v3 required: legacy unconfigured docs preserve false; new accounts seed true
-    aiCallsEnabled: Boolean(prefDoc && prefDoc.aiCallsEnabled === true),
+    aiCallsEnabled: optedIn,
     inAppNotificationsEnabled:
       prefDoc && prefDoc.inAppNotificationsEnabled === false ? false : true,
     policyVersion: Number.isInteger(prefDoc?.policyVersion) ? prefDoc.policyVersion : 2,
-    optInConfirmedAt: prefDoc?.optInConfirmedAt
-      ? new Date(prefDoc.optInConfirmedAt).toISOString()
-      : null,
+    optInConfirmedAt: optedIn ? new Date(confirmedMs).toISOString() : null,
     timezone: canonicalTz,
     permissionMode: prefDoc?.permissionMode || "anyone",
     allowedSenderIds: allowedIds,
@@ -121,7 +124,7 @@ async function seedNewUserDefaultPreferences(userId) {
     {
       $setOnInsert: {
         userId: cleanUserId,
-        aiCallsEnabled: true,
+        aiCallsEnabled: false,
         inAppNotificationsEnabled: true,
         policyVersion: 3,
         optInConfirmedAt: null,
@@ -383,7 +386,9 @@ async function updateRecipientAiCallPreferences(userId, rawBody) {
         };
       }
       updateSet.aiCallsEnabled = rawBody.aiCallsEnabled;
-      updateSet.optInConfirmedAt = rawBody.aiCallsEnabled ? new Date() : null;
+      updateSet.optInConfirmedAt = rawBody.aiCallsEnabled
+        ? currentSafe.optInConfirmedAt ?? new Date()
+        : null;
     }
 
     if (rawBody.inAppNotificationsEnabled !== undefined) {

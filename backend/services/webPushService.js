@@ -782,15 +782,13 @@ function createWebPushService({
     };
   }
 
-  async function isIncomingPushEnabledForUser(userId) {
+  async function isIncomingPushEnabledForUser(userId, { strict = false } = {}) {
     const cleanUserId = validateObjectId(userId);
     if (!cleanUserId) {
       return false;
     }
-    if (!AiCallPreferencesModel) {
-      return false;
-    }
-    if (AiCallPreferencesModel === AiCallPreferences && mongoose.connection.readyState !== 1) {
+    if (!AiCallPreferencesModel || (AiCallPreferencesModel === AiCallPreferences && mongoose.connection.readyState !== 1)) {
+      if (strict) throw new Error("Call preferences unavailable");
       return false;
     }
     try {
@@ -798,13 +796,13 @@ function createWebPushService({
         .select("inAppNotificationsEnabled")
         .lean();
       return !(pref && pref.inAppNotificationsEnabled === false);
-    } catch {
-      // Fail closed on transient preference lookup errors so opted-out users do not receive push
+    } catch (error) {
+      if (strict) throw error;
       return false;
     }
   }
 
-  async function hasActivePushSubscription(userId) {
+  async function hasActivePushSubscription(userId, { strict = false } = {}) {
     if (!getVapidDetailsOrNull() || !PushSubscriptionModel) {
       return false;
     }
@@ -828,21 +826,19 @@ function createWebPushService({
         const isPermanentAuthBlocked = getEffectiveAuthFailureCount(sub) >= 3;
         return !isPermanentAuthBlocked && Boolean(validatePushEndpointUrl(sub?.endpoint, { env }));
       });
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return false;
     }
   }
 
-  async function isUserPushReachable(userId) {
+  async function isUserPushReachable(userId, options) {
     const cleanUserId = validateObjectId(userId);
     if (!cleanUserId) {
       return false;
     }
-    const [hasSub, pushAllowed] = await Promise.all([
-      hasActivePushSubscription(cleanUserId),
-      isIncomingPushEnabledForUser(cleanUserId),
-    ]);
-    return Boolean(hasSub && pushAllowed);
+    if (!(await hasActivePushSubscription(cleanUserId, options))) return false;
+    return isIncomingPushEnabledForUser(cleanUserId, options);
   }
 
   async function sendIncomingCallPush({ call }) {

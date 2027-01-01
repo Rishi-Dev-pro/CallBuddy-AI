@@ -486,6 +486,8 @@ function createToolOrchestrator({
       allowPersistentMemoryRead: Boolean(executionContext.auth.allowPersistentMemoryRead),
       sessionDoc: executionContext.sessionDoc || null,
       actionId: typeof executionContext.actionId === "string" ? executionContext.actionId : "",
+      confirmedRecipientId: executionContext.confirmedRecipientId,
+      confirmedRecipientName: executionContext.confirmedRecipientName,
       signal,
     });
 

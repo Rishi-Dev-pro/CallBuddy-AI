@@ -47,3 +47,11 @@
 ## ADR-011: Scheduled AI Calling Identity, MongoDB Lease Scheduler & Headless Server Media Agent
 - **Decision:** Identify AI-initiated calls explicitly as `"CallBuddy AI"` (`agentKey: "callbuddy_ai"`, linked to human sponsor `onBehalfOfUserId` without synthetic `User` rows), persist schedules in MongoDB (`ScheduledAiCall` + `AiCallPreferences`, NO TTL index) using standard JS `Intl.DateTimeFormat` IANA timezone/DST conversion and atomic worker lease claims (`aiCallScheduler.js`), enforce recipient consent at both schedule and claim time, keep human 1-to-1 calling on direct WebRTC P2P untouched, and target a headless server-side WebRTC AI Media Worker + Server TTS (instead of browser `window.speechSynthesis`) for live AI call execution.
 - **Rationale & Details:** Detailed tradeoff analysis, rejected alternatives, and open questions are recorded in [AI_CALLING_DECISIONS.md](AI_CALLING_DECISIONS.md), [AI_CALLING_ARCHITECTURE.md](AI_CALLING_ARCHITECTURE.md), and [AI_CALLING_FLOW.md](AI_CALLING_FLOW.md).
+
+## ADR-012 · Local Phase A endpoint recovery and presence privacy
+
+An accepted human call stays with its original two endpoints. The single server holds per-call endpoint records for the authenticated user, device and winning socket. A private random key rotates when a replacement socket binds. No device takeover is supported. Never put keys in public call objects, logs, broadcasts or persistent browser storage. A lost key or restart leaves the call subject to lease expiry.
+
+Tag discovery grants no presence access. In the absence of a contact ACL, scope presence to self and the peer of an unexpired accepted human call. Other search results retain their public identity and show unknown availability. No new social graph is stored. Direct invitation admission checks signaling and eligible push independently.
+
+Scheduled AI calls require affirmative recipient consent. A privileged preview signs the recipient ID and displayed name with the arguments. A changed target requires a fresh preview. Direct scheduling in the browser requires selecting a search result. Legacy direct REST clients can still submit a tag without an expected ID and cannot confirm a privileged action through that route.

@@ -135,7 +135,16 @@ export function normalizePreferenceTagList(list = []) {
   return clean;
 }
 
-export function buildPreferencesPatchPayload(draft = {}) {
+export function savedAiConsent(prefs) {
+  if (!prefs || typeof prefs.aiCallsEnabled !== "boolean") throw new Error("AI call preferences unavailable.");
+  const confirmed = typeof prefs.optInConfirmedAt === "string" ? Date.parse(prefs.optInConfirmedAt) : NaN;
+  return {
+    aiCallsEnabled: prefs.aiCallsEnabled && Number.isFinite(confirmed) && confirmed <= Date.now(),
+    inAppNotificationsEnabled: prefs.inAppNotificationsEnabled !== false,
+  };
+}
+
+export function buildPreferencesPatchPayload(draft = {}, saved = null) {
   const maxDaily = Number(draft.maxCallsPerDay);
   const clampedMax = Number.isInteger(maxDaily)
     ? Math.max(1, Math.min(maxDaily, 20))
@@ -145,8 +154,8 @@ export function buildPreferencesPatchPayload(draft = {}) {
   const endMinute = timeInputToMinutes(draft.quietHoursEndTime) ?? 7 * 60;
   const cleanTz = String(draft.timezone || "").trim() || detectLocalTimezone();
 
-  return {
-    aiCallsEnabled: Boolean(draft.aiCallsEnabled),
+  const patch = {
+    ...(typeof draft.aiCallsEnabled === "boolean" ? { aiCallsEnabled: draft.aiCallsEnabled } : {}),
     ...(draft.inAppNotificationsEnabled !== undefined
       ? { inAppNotificationsEnabled: Boolean(draft.inAppNotificationsEnabled) }
       : {}),
@@ -168,6 +177,12 @@ export function buildPreferencesPatchPayload(draft = {}) {
       timezone: cleanTz,
     },
   };
+  if (saved) {
+    for (const key of Object.keys(patch)) {
+      if (JSON.stringify(patch[key]) === JSON.stringify(saved[key])) delete patch[key];
+    }
+  }
+  return patch;
 }
 
 export function validateScheduleFormDraft({

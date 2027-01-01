@@ -10,7 +10,20 @@ const User = require("../models/User");
 const CallSession = require("../models/CallSession");
 const ScheduledAiCall = require("../models/ScheduledAiCall");
 const AiCallPreferences = require("../models/AiCallPreferences");
-const { createAiMediaPeer } = require("../services/aiMediaPeer");
+const { createAiMediaPeer: createPeer } = require("../services/aiMediaPeer");
+
+// Empty iceServers alone still enables Werift's public fallback STUN.
+function createAiMediaPeer(options) {
+  if (!options) return createPeer();
+  return createPeer({
+    ...options,
+    peerConnectionOptions: {
+      iceUseDefaultStunServer: false,
+      iceInterfaceAddresses: { udp4: "127.0.0.1" },
+      iceUseIpv6: false,
+    },
+  });
+}
 const { createAiTextToSpeech } = require("../services/aiTextToSpeech");
 const { createAiMediaExecutor } = require("../services/aiMediaExecutor");
 const { processScheduledAiCall } = require("../services/aiCallWorker");
@@ -210,7 +223,7 @@ test(
         String(recipientId),
         {
           userId: recipientId,
-          aiCallsEnabled: true,
+          aiCallsEnabled: true, optInConfirmedAt: new Date(),
           permissionMode: "anyone",
           allowedCategories: ["reminder", "check_in", "custom"],
           maxCallsPerDay: 10,
@@ -454,7 +467,7 @@ test("aiMediaExecutor handles rejection, offline retry exhaustion, ring timeout,
       String(recipientId),
       {
         userId: recipientId,
-        aiCallsEnabled: true,
+        aiCallsEnabled: true, optInConfirmedAt: new Date(),
         permissionMode: "anyone",
         allowedCategories: ["reminder"],
         maxCallsPerDay: 20,
@@ -681,7 +694,7 @@ test(
         String(recipientId),
         {
           userId: recipientId,
-          aiCallsEnabled: true,
+          aiCallsEnabled: true, optInConfirmedAt: new Date(),
           permissionMode: "anyone",
           allowedCategories: ["reminder"],
           maxCallsPerDay: 20,
@@ -1292,7 +1305,7 @@ test(
           String(recipientId),
           {
             userId: recipientId,
-            aiCallsEnabled: true,
+            aiCallsEnabled: true, optInConfirmedAt: new Date(),
             permissionMode: "anyone",
             allowedCategories: ["reminder", "check_in", "custom"],
             maxCallsPerDay: 5,
@@ -1392,7 +1405,7 @@ test(
           String(recipientId),
           {
             userId: recipientId,
-            aiCallsEnabled: true,
+            aiCallsEnabled: true, optInConfirmedAt: new Date(),
             permissionMode: "anyone",
             allowedCategories: ["reminder", "check_in", "custom"],
             maxCallsPerDay: 5,

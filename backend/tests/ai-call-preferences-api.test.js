@@ -236,6 +236,8 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
       },
     });
     assert.equal(strangerUpgrade.status, 200);
+    assert.equal(strangerUpgrade.data.preferences.aiCallsEnabled, false);
+    assert.equal(strangerUpgrade.data.preferences.optInConfirmedAt, null);
     assert.equal(strangerUpgrade.data.preferences.recordSummary, true);
     assert.equal(strangerUpgrade.data.preferences.recordTranscript, true);
     assert.equal(strangerUpgrade.data.preferences.shareTranscriptWithSender, true);
@@ -279,7 +281,7 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
     assert.equal(rishiGet.data.preferences.recordTranscript, false);
     assert.equal(rishiGet.data.preferences.shareTranscriptWithSender, false);
 
-    // Phase 5: seedNewUserDefaultPreferences sets aiCallsEnabled + inAppNotificationsEnabled = true
+    // Registration keeps alerts enabled but requires an affirmative AI opt-in
     // for new accounts without disturbing existing opted-out users or overwriting subsequent choices
     const { seedNewUserDefaultPreferences } = require("../services/aiCallPreferences");
     const newAccount = await User.create({
@@ -292,7 +294,7 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
 
     const seededRes = await seedNewUserDefaultPreferences(String(newAccount._id));
     assert.equal(seededRes.ok, true);
-    assert.equal(seededRes.preferences.aiCallsEnabled, true);
+    assert.equal(seededRes.preferences.aiCallsEnabled, false);
     assert.equal(seededRes.preferences.inAppNotificationsEnabled, true);
     assert.equal(seededRes.preferences.policyVersion, 3);
     assert.equal(seededRes.preferences.optInConfirmedAt, null);
@@ -314,7 +316,7 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
       token: regRes.data.token,
     });
     assert.equal(regPrefsRes.status, 200);
-    assert.equal(regPrefsRes.data.preferences.aiCallsEnabled, true);
+    assert.equal(regPrefsRes.data.preferences.aiCallsEnabled, false);
     assert.equal(regPrefsRes.data.preferences.inAppNotificationsEnabled, true);
     assert.equal(regPrefsRes.data.preferences.policyVersion, 3);
     assert.equal(regPrefsRes.data.preferences.optInConfirmedAt, null);
@@ -404,7 +406,7 @@ test("GET / PATCH /api/ai-calls/preferences enforce explicit opt-in, validation 
     });
     assert.equal(recoveredPrefs.status, 200);
     assert.equal(recoveredPrefs.data.preferences.policyVersion, 3);
-    assert.equal(recoveredPrefs.data.preferences.aiCallsEnabled, true);
+    assert.equal(recoveredPrefs.data.preferences.aiCallsEnabled, false);
     assert.equal(recoveredPrefs.data.preferences.inAppNotificationsEnabled, true);
 
     // Duplicate registration returns 409 without overwriting existing user's opted-out preferences

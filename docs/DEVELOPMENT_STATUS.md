@@ -1,6 +1,10 @@
 # CallBuddy — Development Status
 
-**Last Updated:** 2026-12-31
+**Last Updated:** 2027-01-01
+
+**Local Phase A · IN_PROGRESS** on main at dad6c7a. The older release milestones below are historical. See [Implementation progress](IMPLEMENTATION_PROGRESS.md) for the current test snapshot, remaining browser and physical device checks, and review gates. No release authorized.
+
+## Historical milestones
 **Current Phase:** `PHASE 8 (Interactive AI Action Ecosystem — Implemented in Working Tree; Uncommitted / Unpushed / Not Deployed)`
 **Active Branch / Baseline Commit:** `main` (Phase 7 committed & pushed at `f332124`; Phase 8 implemented in working tree)
 
@@ -123,5 +127,5 @@
 - **TURN Infrastructure & Cross-Network Physical-Device Audio QA Pending:** `GET /api/rtc/ice-servers` and `aiMediaPeer` consume `RTC_STUN_URLS` + optional `RTC_TURN_*`, but default dev env uses Google STUN only (`RTC_TURN_*` unset; paid TURN relay credentials must be documented per `AGENTS.md` Rule 11 before provisioning). Real physical Android hardware microphone testing against `aiMediaPeer` + Groq Orpheus TTS awaits manual device verification (verified to date on desktop headless Chrome WebRTC with WAV mic capture).
 - **Single-Process Constraints (`aiCallLocks`, `toolAuditLogger`, Rate Limits, Presence & Cache):** Phase 8 `AiAction` persistence, HMAC signing, atomic `findOneAndUpdate` confirmation claims, and bounded `recoverStaleInFlightActions()` (`60000ms` stale threshold) are durable in MongoDB, Phase 9.1 H1 adds lease-owned `CallSession` crash recovery (`activeOwnerId`, `activeLeaseExpiresAt`), and Phase 9.1 H2 persists `AiCallTranscript` incrementally with a bounded single-process queue, while `withScheduleLocks` (`aiCallLocks.js`), `PresenceRegistry`, in-memory rate limiters, `chatIntelligenceAdapter` idempotency caches, `toolAuditLogger` (200-entry ring buffer), `aiMediaBridge`, and `aiMediaExecutor` remain single-process; multi-instance horizontal scaling awaits distributed coordination (`Phase 9+`).
 
-## Exact Next Small Implementation Task
+## Historical H3 checkpoint
 **Phase 9.1 H3 Unified Call History, AI Call Details & Transcript UI is implemented in the working tree on `main` (base `aebccd4`); awaiting independent review & verification sign-off before commit/push authorization.**

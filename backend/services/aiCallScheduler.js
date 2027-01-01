@@ -113,6 +113,8 @@ function getSafeScheduledAiCall(doc, { viewerRole = "recipient" } = {}) {
 async function createScheduledAiCall({
   senderId,
   recipientTag,
+  expectedRecipientId,
+  expectedRecipientName,
   date,
   time,
   scheduledLocalDateTime,
@@ -183,8 +185,19 @@ async function createScheduledAiCall({
   if (!recipientUser) {
     return { ok: false, code: "INVALID_TARGET", error: "No CallBuddy user found for that @tag." };
   }
+  if ((expectedRecipientId !== undefined && String(recipientUser._id) !== expectedRecipientId) ||
+      (expectedRecipientName !== undefined && (recipientUser.name || "") !== expectedRecipientName)) {
+    return { ok: false, code: "INVALID_TARGET", error: "The recipient changed. Review a new preview before confirming." };
+  }
   if (String(senderUser._id) === String(recipientUser._id)) {
     return { ok: false, code: "SELF_CALL", error: "You cannot schedule an AI call to yourself." };
+  }
+
+  function replay(existing) {
+    if (String(existing.recipientId) !== String(recipientUser._id)) {
+      return { ok: false, code: "INVALID_TARGET", error: "Request already used for another recipient." };
+    }
+    return { ok: true, deduplicated: true, scheduledCall: existing };
   }
 
   return withScheduleLocks(
@@ -195,13 +208,7 @@ async function createScheduledAiCall({
           senderId: senderUser._id,
           idempotencyKey: cleanIdemKey,
         });
-        if (existingIdem) {
-          return {
-            ok: true,
-            deduplicated: true,
-            scheduledCall: existingIdem,
-          };
-        }
+        if (existingIdem) return replay(existingIdem);
       }
 
       const [senderPendingCount, pairPendingCount, recipientPrefs] = await Promise.all([
@@ -287,9 +294,7 @@ async function createScheduledAiCall({
             senderId: senderUser._id,
             idempotencyKey: cleanIdemKey,
           });
-          if (raced) {
-            return { ok: true, deduplicated: true, scheduledCall: raced };
-          }
+          if (raced) return replay(raced);
         }
         throw error;
       }

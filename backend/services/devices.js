@@ -102,6 +102,14 @@ function getSafeDevice(device) {
   };
 }
 
+function requireActiveDevice(device) {
+  if (device.isActive === false) {
+    throw Object.assign(new Error("Device registration has been revoked."), {
+      statusCode: 409, code: "DEVICE_REVOKED",
+    });
+  }
+}
+
 async function registerUserDevice({ userId, deviceId, platform, deviceName, metadata }) {
   const existing = await Device.findOne({ deviceId });
 
@@ -117,7 +125,7 @@ async function registerUserDevice({ userId, deviceId, platform, deviceName, meta
     if (deviceName) {
       existing.deviceName = deviceName;
     }
-    existing.isActive = true;
+    requireActiveDevice(existing);
     existing.lastSeenAt = new Date();
     existing.metadata = {
       userAgent: metadata?.userAgent || existing.metadata?.userAgent || "",
@@ -160,7 +168,7 @@ async function registerUserDevice({ userId, deviceId, platform, deviceName, meta
       if (deviceName) {
         raced.deviceName = deviceName;
       }
-      raced.isActive = true;
+      requireActiveDevice(raced);
       raced.lastSeenAt = new Date();
       raced.metadata = {
         userAgent: metadata?.userAgent || raced.metadata?.userAgent || "",

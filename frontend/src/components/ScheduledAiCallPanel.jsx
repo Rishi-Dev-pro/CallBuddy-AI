@@ -184,6 +184,10 @@ export function ScheduledAiCallPanel({
     setSubmitError("");
     setSubmitNotice("");
 
+    if (!selectedRecipient?.id) {
+      setSubmitError("Select a recipient from the search results before scheduling.");
+      return;
+    }
     const validation = validateScheduleFormDraft({
       recipientTag: effectiveRecipientTag,
       date,
@@ -206,6 +210,7 @@ export function ScheduledAiCallPanel({
         token,
         payload: {
           recipientTag: effectiveRecipientTag,
+          expectedRecipientId: selectedRecipient?.id,
           date,
           time,
           timezone,

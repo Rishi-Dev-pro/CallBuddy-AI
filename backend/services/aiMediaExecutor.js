@@ -289,40 +289,13 @@ function createAiMediaExecutor({
 
     let sessionDoc;
     try {
-      const presence = presenceRegistry?.getUserPresence?.(recipientId);
-      const isPresenceReachable =
-        presence &&
-        ["online", "away", "in_call", "reconnecting"].includes(presence.status);
-      let isPushReachable = false;
-      if (!isPresenceReachable && typeof isRecipientPushReachable === "function") {
-        try {
-          isPushReachable = Boolean(await isRecipientPushReachable(recipientId));
-        } catch {
-          isPushReachable = false;
-        }
-      }
-      if (!isPresenceReachable && !isPushReachable) {
-        releaseReservation();
-        return await handleRetryOrTerminal({
-          scheduledDoc,
-          workerId,
-          now,
-          retryCode: "RECIPIENT_OFFLINE",
-          retryReason: "Recipient has no connected CallBuddy devices online.",
-          terminalStatus: "missed",
-          terminalOutcomeStatus: "unanswered",
-          terminalSummary: "Recipient was offline when scheduled call attempts ran.",
-        });
-      }
-
       const inviteRes = await createAiCallInvitation({
         scheduledAiCallId: scheduledDoc._id,
         onBehalfOfUserId: scheduledDoc.senderId,
         recipientUserId: scheduledDoc.recipientId,
         aiAgent: scheduledDoc.aiAgent,
         presenceRegistry,
-        // Avoid redundant preference + push subscription DB queries when we already evaluated offline push above
-        isCalleePushReachable: !isPresenceReachable ? () => isPushReachable : isRecipientPushReachable,
+        isCalleePushReachable: isRecipientPushReachable,
         timeoutMs: resolvedInviteTimeoutMs,
         now,
       });
@@ -333,15 +306,15 @@ function createAiMediaExecutor({
 
       if (!inviteRes.ok) {
         releaseReservation();
-        if (inviteRes.code === "USER_OFFLINE" || inviteRes.code === "CALLEE_BUSY") {
+        if (["USER_OFFLINE", "CALLEE_BUSY", "REACHABILITY_UNKNOWN"].includes(inviteRes.code)) {
           return await handleRetryOrTerminal({
             scheduledDoc,
             workerId,
             now,
-            retryCode: inviteRes.code,
+            retryCode: inviteRes.code === "USER_OFFLINE" ? "RECIPIENT_OFFLINE" : inviteRes.code,
             retryReason: inviteRes.error,
-            terminalStatus: "missed",
-            terminalOutcomeStatus: "unanswered",
+            terminalStatus: inviteRes.code === "REACHABILITY_UNKNOWN" ? "failed" : "missed",
+            terminalOutcomeStatus: inviteRes.code === "REACHABILITY_UNKNOWN" ? "failed" : "unanswered",
             terminalSummary: inviteRes.error,
           });
         }

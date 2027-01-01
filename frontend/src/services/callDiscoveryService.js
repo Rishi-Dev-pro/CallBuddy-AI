@@ -302,6 +302,7 @@ export async function postCallNotificationActionRequest({
     }
     return {
       ok: true,
+      recoveryKey: data.recoveryKey || null,
       idempotent: Boolean(data.idempotent),
       call: data.call || null,
     };

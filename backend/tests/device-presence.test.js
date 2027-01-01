@@ -9,12 +9,14 @@ const jwt = require("jsonwebtoken");
 const Device = require("../models/Device");
 const {
   app,
+  server: realtimeServer,
   io,
   createToken,
   createRoomToken,
   JWT_SECRET,
   getSafeDevice,
   presenceRegistry,
+  ownedAcceptedCallSessions,
   socketAuthMiddleware,
   handleSocketConnection,
   sweepStalePresenceSockets,
@@ -552,6 +554,30 @@ test("Socket.IO middleware & presence handlers enforce device ownership and gues
     });
   }
 
+  await t.test("signed host and member room credentials cannot access account events or bind devices", async () => {
+    for (const isHost of [true, false]) {
+      const token = createRoomToken({
+        userId: aliceId, participantId: "alice", roomId: "507f1f77bcf86cd799439055", isHost,
+      });
+      const socket = createFakeSocket({ id: "room_" + isHost, token });
+      await runIoMiddlewares(socket);
+      handleSocketConnection(socket);
+      assert.equal(socket.data.userId, aliceId);
+      assert.equal(socket.data.participantId, "alice");
+      assert.equal(socket.rooms.size, 0);
+      assert.equal(presenceRegistry.getUserPresence(aliceId).status, "offline");
+      for (const event of ["presence:register", "presence:activity", "presence:query",
+        "call:invite", "call:accept", "call:reject", "call:reconcile", "call:hangup", "call:signal:offer"]) {
+        let ack;
+        await socket.trigger(event, {}, (result) => { ack = result; });
+        assert.equal(ack?.ok, false, event);
+        if (event.startsWith("call:")) assert.equal(ack.code, "UNAUTHENTICATED", event);
+      }
+      const bound = createFakeSocket({ id: "bound", roomToken: token, deviceId: "alice_win_1" });
+      await assert.rejects(runIoMiddlewares(bound), /account required/i);
+    }
+  });
+
   await t.test("io.use allows backward-compatible user & guest sockets without deviceId while rejecting cross-user, inactive, or guest deviceId spoofing", async () => {
     const restore = stubMethods(Device, {
       findOne: async ({ deviceId }) => {
@@ -709,19 +735,26 @@ test("Socket.IO middleware & presence handlers enforce device ownership and gues
       assert.equal(guestAck.ok, false);
       assert.match(guestAck.error, /Authentication required/i);
 
+      const roomOnly = createFakeSocket({ id: "voice_only", token: aliceToken });
+      roomOnly.handshake.auth.roomId = "voice";
+      await runIoMiddlewares(roomOnly);
+      handleSocketConnection(roomOnly);
+      assert.equal(presenceRegistry.getOnlineUserCount(), 0);
+      assert.equal(roomOnly.rooms.has(`user:${aliceId}`), false);
+
       // 2. Authenticated socket connects via web_default and rebinds cleanly via presence:register
       const aliceSock1 = createFakeSocket({ id: "handler_alice_1", token: aliceToken });
       await runIoMiddlewares(aliceSock1);
       handleSocketConnection(aliceSock1);
 
       assert.equal(aliceSock1.rooms.has(`user:${aliceId}`), true);
-      assert.equal(aliceSock1.rooms.has("presence:authenticated"), true);
+      assert.equal(aliceSock1.rooms.has("presence:authenticated"), false);
       assert.equal(aliceSock1.emitted[0].event, "presence:state");
       assert.equal(aliceSock1.emitted[0].payload.status, "online");
       assert.equal(roomEmissions.length, 1);
       assert.deepEqual(
         { room: roomEmissions[0].room, event: roomEmissions[0].event, status: roomEmissions[0].payload.status },
-        { room: "presence:authenticated", event: "presence:updated", status: "online" }
+        { room: `user:${aliceId}`, event: "presence:updated", status: "online" }
       );
 
       // Invalid/inactive/cross-user presence:register checks
@@ -808,9 +841,18 @@ test("Socket.IO middleware & presence handlers enforce device ownership and gues
       );
       assert.equal(actAwayAck.ok, true);
       assert.equal(actAwayAck.status, "away");
+      const query = () => new Promise(resolve => querySock.trigger("presence:query", {
+        userIds: [aliceId, aliceId, bobId, "invalid", null],
+      }, resolve));
+      assert.deepEqual(Object.entries((await query()).presenceByUserId), [[aliceId, "away"]]);
+      ownedAcceptedCallSessions.set("test-pair", {
+        callerType: "human", callerId: aliceId, calleeId: bobId, leaseUntil: Date.now() + 30000,
+      });
       const bobQueryAck = await new Promise((resolve) =>
         querySock.trigger("presence:query", { userIds: [bobId, "invalid_id"] }, resolve)
       );
+      ownedAcceptedCallSessions.delete("test-pair");
+      assert.equal((await query()).presenceByUserId[bobId], undefined);
       assert.equal(bobQueryAck.ok, true);
       assert.equal(bobQueryAck.presenceByUserId[bobId], "online");
       assert.equal(bobQueryAck.presenceByUserId.invalid_id, undefined);
@@ -850,6 +892,7 @@ test("Socket.IO middleware & presence handlers enforce device ownership and gues
     const a1 = reg.setSocketActivity("s1", "away");
     assert.equal(a1.status, "online");
     assert.equal(a1.transitioned, false);
+    assert.deepEqual(reg.getUserPresence(u1).devices.map((d) => d.visibility), ["background", "foreground"]);
 
     const a2 = reg.setSocketActivity("s2", "away");
     assert.equal(a2.status, "away");
@@ -966,4 +1009,69 @@ test("Socket.IO middleware & presence handlers enforce device ownership and gues
       restoreDevice();
     }
   });
+});
+
+test("real Socket.IO namespace distinguishes missing, revoked and expired credentials", { timeout: 10000 }, async () => {
+  const uid = "507f1f77bcf86cd799439022";
+  const token = createToken(uid);
+  const devices = new Map([["revoked_device", { userId: uid, isActive: false }]]);
+  const restore = stubMethods(Device, {
+    findOne: async ({ deviceId }) => devices.get(deviceId) || null,
+    create: async doc => { devices.set(doc.deviceId, doc); return doc; },
+  });
+  const pendingId = "507f1f77bcf86cd799439012";
+  const restoreCalls = stubMethods(require("../models/CallSession"), {
+    find: async filter => filter.expiresAt?.$gt ? [{
+      _id: pendingId, calleeId: uid, callerId: "507f1f77bcf86cd799439011",
+      status: "ringing", expiresAt: new Date(Date.now() + 30000),
+    }] : [],
+  });
+  await new Promise(resolve => realtimeServer.listen(0, "127.0.0.1", resolve));
+  async function handshake(auth, exercise = null) {
+    const ws = new WebSocket(`ws://127.0.0.1:${realtimeServer.address().port}/socket.io/?EIO=4&transport=websocket`);
+    try {
+      const result = await new Promise((resolve, reject) => {
+        ws.onerror = () => reject(new Error("socket transport failed"));
+        ws.onmessage = ({ data }) => {
+          if (data.startsWith("0")) ws.send("40" + JSON.stringify(auth));
+          if (data.startsWith("44") || data.startsWith("40")) resolve(JSON.parse(data.slice(2)));
+        };
+      });
+      if (exercise && result.sid) {
+        let seq = 0;
+        await exercise((event, payload) => new Promise((resolve, reject) => {
+          const id = ++seq;
+          ws.onclose = () => reject(new Error("Disconnected before ack"));
+          ws.onmessage = ({ data }) => {
+            const prefix = "43" + id;
+            if (data.startsWith(prefix)) resolve(JSON.parse(data.slice(prefix.length))[0]);
+          };
+          ws.send("42" + id + JSON.stringify([event, payload]));
+        }));
+      }
+      return result;
+    } finally { ws.close(); }
+  }
+  try {
+    assert.equal((await handshake({ token, deviceId: "missing_device" })).data.code, "DEVICE_NOT_REGISTERED");
+    assert.equal((await handshake({ token, deviceId: "revoked_device" })).data.code, "DEVICE_REVOKED");
+    await assert.rejects(registerUserDevice({ userId: uid, deviceId: "revoked_device", platform: "web" }),
+      { code: "DEVICE_REVOKED" });
+    const expired = jwt.sign({ userId: uid }, JWT_SECRET, { expiresIn: -1 });
+    assert.match((await handshake({ token: expired })).message, /expired/);
+    const deviceId = "missing_device";
+    const retry = await handshake({ token }, async send => {
+      assert.equal((await send("presence:register", { deviceId })).ok, false);
+      await registerUserDevice({ userId: uid, deviceId, platform: "web" });
+      assert.equal((await send("presence:register", { deviceId })).deviceId, deviceId);
+      assert.equal((await send("call:reconcile", {})).pendingCalls[0].id, pendingId);
+    });
+    assert.ok(retry.sid);
+    const fresh = await handshake({ token, deviceId });
+    assert.ok(fresh.sid && fresh.sid !== retry.sid);
+  } finally {
+    restoreCalls();
+    restore();
+    await new Promise(resolve => realtimeServer.close(resolve));
+  }
 });

@@ -108,11 +108,16 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
   assert.equal(disabledRes.allowed, false);
   assert.equal(disabledRes.code, "AI_CALLS_DISABLED");
 
+  for (const optInConfirmedAt of [null, undefined, "bad-date", true, new Date(Date.now() + 60000)]) {
+    const preferences = { userId: recipientId, aiCallsEnabled: true, optInConfirmedAt };
+    assert.equal(checkRecipientConsent({ preferences, senderId, recipientId }).code, "AI_CALLS_DISABLED");
+  }
+  const consent = { userId: recipientId, aiCallsEnabled: true, optInConfirmedAt: new Date() };
+
   // Blocked sender takes precedence over allowlist membership
   const blockedRes = checkRecipientConsent({
     preferences: {
-      userId: recipientId,
-      aiCallsEnabled: true,
+      ...consent,
       permissionMode: "allowlist",
       allowedSenderIds: [senderId],
       blockedSenderIds: [senderId],
@@ -125,14 +130,14 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
 
   // Allowlist positive match and non-member rejection
   const allowlistPass = checkRecipientConsent({
-    preferences: { userId: recipientId, aiCallsEnabled: true, permissionMode: "allowlist", allowedSenderIds: [senderId] },
+    preferences: { ...consent, permissionMode: "allowlist", allowedSenderIds: [senderId] },
     senderId,
     recipientId,
   });
   assert.equal(allowlistPass.allowed, true);
 
   const allowlistFail = checkRecipientConsent({
-    preferences: { userId: recipientId, aiCallsEnabled: true, permissionMode: "allowlist", allowedSenderIds: [] },
+    preferences: { ...consent, permissionMode: "allowlist", allowedSenderIds: [] },
     senderId,
     recipientId,
   });
@@ -141,7 +146,7 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
 
   // Category restriction
   const catFail = checkRecipientConsent({
-    preferences: { userId: recipientId, aiCallsEnabled: true, allowedCategories: ["reminder"] },
+    preferences: { ...consent, allowedCategories: ["reminder"] },
     senderId,
     recipientId,
     category: "custom",
@@ -151,7 +156,7 @@ test("Consent engine enforces enable toggle, blocklist, allowlist, categories, q
 
   // Daily frequency limit
   const capFail = checkRecipientConsent({
-    preferences: { userId: recipientId, aiCallsEnabled: true, maxCallsPerDay: 2 },
+    preferences: { ...consent, maxCallsPerDay: 2 },
     senderId,
     recipientId,
     recipientDailyCount: 2,
@@ -269,6 +274,14 @@ test("Durable MongoDB scheduler enforces atomic claims, stale lease recovery, co
     assert.equal(optInRes.preferences.aiCallsEnabled, true);
 
     // 1. Create scheduled AI call + verify idempotency deduplication
+    const changedTarget = await createScheduledAiCall({
+      senderId: String(rishi._id), recipientTag: alex.tag, expectedRecipientId: String(rishi._id),
+      date: "2026-12-27", time: "15:00", timezone: "Asia/Kolkata",
+      instructions: "Recipient changed after the preview.", now: baseNow,
+    });
+    assert.equal(changedTarget.code, "INVALID_TARGET");
+    assert.match(changedTarget.error, /recipient changed/i);
+
     const create1 = await createScheduledAiCall({
       senderId: String(rishi._id),
       recipientTag: `@alex_${runId}`,
@@ -386,7 +399,7 @@ test("Durable MongoDB scheduler enforces atomic claims, stale lease recovery, co
     assert.equal(failTransition.scheduledCall.status, "failed");
 
     // 5. Re-enable AI calls, verify pair/daily limits & mutex serialization + cancel auth
-    await AiCallPreferences.updateOne({ userId: alex._id }, { $set: { aiCallsEnabled: true } });
+    await updateRecipientAiCallPreferences(alex._id, { aiCallsEnabled: true });
 
     const missingActorCancel = await cancelScheduledAiCall({
       callId: String(failTransition.scheduledCall._id),
@@ -469,7 +482,7 @@ test("Durable MongoDB scheduler enforces atomic claims, stale lease recovery, co
     const exhaustTarget = succeededCreates[0].scheduledCall;
     await ScheduledAiCall.updateOne({ _id: exhaustTarget._id }, { $set: { maxAttempts: 1 } });
 
-    const exhaustTime = new Date("2026-12-27T09:35:00.000Z");
+    const exhaustTime = new Date(new Date(exhaustTarget.scheduledAtUtc).getTime() + 5_000);
     const claimedOnce = await claimDueScheduledAiCalls({
       workerId: "worker_crash",
       limit: 5,

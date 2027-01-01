@@ -91,7 +91,7 @@ function isPlainObject(value) {
 
 function validateObjectId(rawId) {
   return typeof rawId === "string" && mongoose.Types.ObjectId.isValid(rawId.trim())
-    ? rawId.trim()
+    ? rawId.trim().toLowerCase()
     : null;
 }
 

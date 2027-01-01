@@ -7,7 +7,20 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const OpusScript = require("opusscript");
 
-const { createAiMediaPeer } = require("../services/aiMediaPeer");
+const { createAiMediaPeer: createPeer } = require("../services/aiMediaPeer");
+
+// Empty iceServers alone still enables Werift's public fallback STUN.
+function createAiMediaPeer(options) {
+  if (!options) return createPeer();
+  return createPeer({
+    ...options,
+    peerConnectionOptions: {
+      iceUseDefaultStunServer: false,
+      iceInterfaceAddresses: { udp4: "127.0.0.1" },
+      iceUseIpv6: false,
+    },
+  });
+}
 
 const SAMPLE_RATE = 48000;
 const CHANNELS = 1;
@@ -391,6 +404,9 @@ test(
           "--no-default-browser-check",
           "--autoplay-policy=no-user-gesture-required",
           "--disable-gpu",
+          "--disable-background-networking",
+          "--allow-loopback-in-peer-connection",
+          ...(process.platform === "win32" ? ["--in-process-gpu"] : []),
           `--user-data-dir=${userDataDir}`,
           `http://127.0.0.1:${port}/`,
         ],

@@ -493,6 +493,30 @@ export function createOneToOneCallRtcClient({
     return isMuted;
   }
 
+  async function hasInboundAudio(callId) {
+    const pc = peerConnection;
+    if (!pc || !isSameActivePc(pc, callId)) return false;
+    async function packets() {
+      let count = 0;
+      for (const stat of (await pc.getStats()).values()) {
+        if (stat.type === "inbound-rtp" && (stat.kind || stat.mediaType) === "audio") {
+          count += stat.packetsReceived || 0;
+        }
+      }
+      return count;
+    }
+    try {
+      const before = await packets();
+      for (let i = 0; i < 8 && isSameActivePc(pc, callId); i++) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        if (await packets() > before && isSameActivePc(pc, callId) && pc.connectionState === "connected") return true;
+      }
+    } catch {
+      // Closing or replacing the peer invalidates this sample.
+    }
+    return false;
+  }
+
   function getState() {
     return {
       activeCallId,
@@ -514,6 +538,7 @@ export function createOneToOneCallRtcClient({
     hangup,
     cleanup,
     setMuted,
+    hasInboundAudio,
     getState,
   };
 }

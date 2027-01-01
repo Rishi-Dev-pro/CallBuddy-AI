@@ -4,6 +4,7 @@ import {
   AI_CALL_CATEGORIES,
   AI_PERMISSION_MODES,
   buildPreferencesPatchPayload,
+  savedAiConsent,
   detectLocalTimezone,
   getAiCallPreferencesRequest,
   getTimezoneOptions,
@@ -55,8 +56,8 @@ export function AiCallPreferencesPanel({ token, onPreferencesSynced = null }) {
   const [blockTagInput, setBlockTagInput] = useState("");
 
   const applyServerPreferences = useCallback((prefs, sourceToken = token) => {
-    if (!prefs) return;
-    setAiCallsEnabled(Boolean(prefs.aiCallsEnabled));
+    prefs = { ...prefs, ...savedAiConsent(prefs) };
+    setAiCallsEnabled(prefs.aiCallsEnabled);
     setInAppNotificationsEnabled(prefs.inAppNotificationsEnabled !== false);
     setPermissionMode(prefs.permissionMode || "anyone");
     setTimezone(prefs.timezone || "UTC");
@@ -67,6 +68,9 @@ export function AiCallPreferencesPanel({ token, onPreferencesSynced = null }) {
     setRecordTranscript(savedRecordTranscript);
     setShareTranscriptWithSender(savedShareTranscript);
     setSavedConsentState({
+      ...prefs,
+      allowedSenderTags: extractTagsFromProfiles(prefs.allowedSenders),
+      blockedSenderTags: extractTagsFromProfiles(prefs.blockedSenders),
       recordTranscript: savedRecordTranscript,
       shareTranscriptWithSender: savedShareTranscript,
     });
@@ -184,12 +188,14 @@ export function AiCallPreferencesPanel({ token, onPreferencesSynced = null }) {
         quietHoursEnabled,
         quietHoursStartTime,
         quietHoursEndTime,
-      });
-      const res = await updateAiCallPreferencesRequest({ token: requestToken, updates });
+      }, visibleSavedConsent);
+      const res = Object.keys(updates).length
+        ? await updateAiCallPreferencesRequest({ token: requestToken, updates })
+        : await getAiCallPreferencesRequest({ token: requestToken });
       if (activeTokenRef.current !== requestToken) return;
       applyServerPreferences(res.preferences, requestToken);
       setNotice(
-        res.preferences?.aiCallsEnabled
+        savedAiConsent(res.preferences).aiCallsEnabled
           ? "Saved. Scheduled CallBuddy AI calls are now opted in with your consent rules."
           : "Saved. Scheduled AI calls remain disabled—pending AI calls will be blocked at execution time."
       );
@@ -221,8 +227,13 @@ export function AiCallPreferencesPanel({ token, onPreferencesSynced = null }) {
       </div>
 
       <p className="ai-preferences-explain">
-        New accounts enable scheduled AI calls and in-app call alerts by default. You can disable
-        them, block callers, set server-enforced quiet hours, or cap daily calls at any time.
+        Scheduled AI calls require your explicit consent. In-app alerts are a separate setting.
+        {visibleSavedConsent && !error && (
+          <span role="status">
+            {" "}Last saved AI consent {visibleSavedConsent.aiCallsEnabled ? "ON" : "OFF"}.
+            {" "}In-app alerts {visibleSavedConsent.inAppNotificationsEnabled === false ? "OFF" : "ON"}.
+          </span>
+        )}
       </p>
 
       {error && (
@@ -261,7 +272,14 @@ export function AiCallPreferencesPanel({ token, onPreferencesSynced = null }) {
       ) : (
         <>
           <label className="ai-pref-toggle-row">
-            <span>ALLOW SCHEDULED CALLBUDDY AI CALLS</span>
+            <div>
+              <span>ALLOW SCHEDULED CALLBUDDY AI CALLS</span>
+              <small className="ai-pref-subnote">
+                Other users can schedule an AI voice call to you. If you answer, your speech
+                is processed to generate replies. Turn this on and save to agree across devices.
+                You can turn it off at any time. Human calls are separate.
+              </small>
+            </div>
             <input
               type="checkbox"
               checked={aiCallsEnabled}

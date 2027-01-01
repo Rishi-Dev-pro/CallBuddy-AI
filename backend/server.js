@@ -234,6 +234,10 @@ const io = new Server(server, {
   },
 });
 
+function hasAccountScope(claims) {
+  return Boolean(claims?.userId && !claims.isGuest && !claims.roomId && !claims.participantId);
+}
+
 async function socketAuthMiddleware(socket, next) {
   try {
     const token =
@@ -262,7 +266,7 @@ async function socketAuthMiddleware(socket, next) {
       rawDeviceId !== null &&
       (typeof rawDeviceId !== "string" || rawDeviceId.trim() !== "")
     ) {
-      if (socket.data.isGuest || !socket.data.userId) {
+      if (!hasAccountScope(socket.data)) {
         return next(new Error("Authenticated user account required for device binding"));
       }
       if (!isValidDeviceId(rawDeviceId)) {
@@ -272,7 +276,9 @@ async function socketAuthMiddleware(socket, next) {
       const trimmedDeviceId = rawDeviceId.trim();
       const device = await Device.findOne({ deviceId: trimmedDeviceId });
       if (!device || !device.isActive) {
-        return next(new Error("Device is not registered for this account"));
+        const error = new Error("Device is not registered for this account");
+        error.data = { code: device ? "DEVICE_REVOKED" : "DEVICE_NOT_REGISTERED" };
+        return next(error);
       }
       if (String(device.userId) !== String(socket.data.userId)) {
         return next(new Error("Device belongs to another account"));
@@ -367,13 +373,40 @@ const callInviteRateLimits = new Map();
 const callSignalRateLimits = new Map();
 const SERVER_INSTANCE_ID = `cb_srv_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
 const ownedAcceptedCallSessions = new Map();
+// Discovery publishes names and tags only. An accepted human call is
+// the only mutual relationship available here. Never persist observers.
+let presenceRevision = 0;
+function presenceAudience(userId) {
+  const uid = String(userId);
+  const audience = new Set([uid]);
+  for (const call of ownedAcceptedCallSessions.values()) {
+    if (call.callerType !== "human" || !(call.leaseUntil > Date.now())) continue;
+    if (call.callerId === uid) audience.add(call.calleeId);
+    if (call.calleeId === uid) audience.add(call.callerId);
+  }
+  return audience;
+}
+
 function emitPresenceUpdated(userId, status) {
   if (!userId || !status) return;
-  io?.to?.("presence:authenticated")?.emit?.("presence:updated", {
-    userId: String(userId),
-    status,
-    updatedAt: new Date().toISOString(),
-  });
+  const revision = ++presenceRevision;
+  for (const observer of presenceAudience(userId)) {
+    const event = { userId: String(userId), status, revision, updatedAt: new Date().toISOString() };
+    const room = `user:${observer}`;
+    const members = io.sockets.adapter.rooms.get(room);
+    if (!members?.size) {
+      io.to(room).emit("presence:updated", event);
+      continue;
+    }
+    for (const id of members) {
+      const socket = io.sockets.sockets.get(id);
+      void checkDeviceBinding(socket).then(valid => {
+        if (valid && !socket.disconnected && presenceAudience(userId).has(observer)) {
+          socket.emit("presence:updated", event);
+        }
+      });
+    }
+  }
 }
 
 function syncCallPresenceForSession(sessionLike, inCall) {
@@ -466,12 +499,17 @@ const callLifecycleRuntime = createCallLifecycleRuntime({
   getSafeCallSession,
   emitTerminalCallEvent: emitTerminalCallLifecycleEvent,
   isSocketConnected: (socketId) => Boolean(io?.sockets?.sockets?.has?.(socketId)),
-  isCalleePushReachable: (uid) => webPushService.isUserPushReachable(uid),
+  isCalleePushReachable: (uid) => webPushService.isUserPushReachable(uid, { strict: true }),
 });
 
-function trackAcceptedCallSession(session) {
+const { bindEndpoints, reconnectEndpoint, ownsEndpoint, endpointsLive } = require("./services/callEndpoints");
+
+function trackAcceptedCallSession(session, socket = null) {
   if (!session?._id || session.status !== "accepted") return;
+  const endpoints = bindEndpoints(session, callLifecycleRuntime.getOutgoingEndpoint(session._id), socket);
   ownedAcceptedCallSessions.set(String(session._id), {
+    endpoints,
+    leaseUntil: new Date(session.activeLeaseExpiresAt).getTime(),
     id: String(session._id),
     callerType: session.callerType === "ai" ? "ai" : "human",
     callerId: session.callerId ? String(session.callerId) : null,
@@ -479,6 +517,7 @@ function trackAcceptedCallSession(session) {
     offlineTicks: 0,
   });
   syncCallPresenceForSession(session, true);
+  return endpoints.callee.key;
 }
 
 function untrackAcceptedCallSession(callId, fallbackCall = null) {
@@ -554,7 +593,7 @@ async function sweepExpiredCallInvitations({ force = false, now = new Date() } =
 async function sweepOrphanedAcceptedCallSessions({
   force = false,
   now = new Date(),
-  excludeOwnerId = SERVER_INSTANCE_ID,
+  excludeOwnerId = "",
 } = {}) {
   if (!force && mongoose.connection.readyState !== 1) {
     return [];
@@ -563,6 +602,7 @@ async function sweepOrphanedAcceptedCallSessions({
     const recoveredSessions = await recoverOrphanedAcceptedCallSessions({
       now,
       excludeOwnerId,
+      localOwnerId: SERVER_INSTANCE_ID,
     });
     emitRecoveredAcceptedCallSessions(recoveredSessions);
     return recoveredSessions;
@@ -584,8 +624,7 @@ async function renewOwnedAcceptedCallLeases({ force = false, now = new Date() } 
     const isLive =
       meta.callerType === "ai"
         ? aiMediaBridge.hasSession(callId)
-        : (meta.callerId && presenceRegistry.isUserConnectedOrReconnecting(meta.callerId)) ||
-          (meta.calleeId && presenceRegistry.isUserConnectedOrReconnecting(meta.calleeId));
+        : endpointsLive(meta, now.getTime());
     if (isLive) {
       meta.offlineTicks = 0;
       liveIds.push(callId);
@@ -593,7 +632,7 @@ async function renewOwnedAcceptedCallLeases({ force = false, now = new Date() } 
       // Allow a bounded grace window (3 missed 15s ticks) for transient socket reconnects
       // without dropping tracking or renewing genuinely abandoned calls indefinitely.
       meta.offlineTicks = (meta.offlineTicks || 0) + 1;
-      if (meta.offlineTicks >= 4) {
+      if (!meta.endpoints && meta.offlineTicks >= 4) {
         ownedAcceptedCallSessions.delete(callId);
       }
     }
@@ -602,12 +641,22 @@ async function renewOwnedAcceptedCallLeases({ force = false, now = new Date() } 
     return { matchedCount: 0, modifiedCount: 0 };
   }
   try {
-    return await renewAcceptedCallLeases({
-      ownerId: SERVER_INSTANCE_ID,
-      callIds: liveIds,
-      leaseDurationMs: DEFAULT_ACCEPTED_CALL_LEASE_MS,
-      now,
-    });
+    const totals = { matchedCount: 0, modifiedCount: 0 };
+    for (const id of liveIds) {
+      const meta = ownedAcceptedCallSessions.get(id);
+      if (!meta) continue;
+      if (meta.callerType === "human") {
+        const valid = await Promise.all(Object.values(meta.endpoints).map(e => checkDeviceBinding(e.socket)));
+        if (!valid.every(Boolean) || !endpointsLive(meta, now.getTime())) continue;
+      }
+      const result = await renewAcceptedCallLeases({
+        ownerId: SERVER_INSTANCE_ID, callIds: [id], leaseDurationMs: DEFAULT_ACCEPTED_CALL_LEASE_MS, now,
+      });
+      if (result.matchedCount) meta.leaseUntil = now.getTime() + DEFAULT_ACCEPTED_CALL_LEASE_MS;
+      totals.matchedCount += result.matchedCount;
+      totals.modifiedCount += result.modifiedCount;
+    }
+    return totals;
   } catch (error) {
     logSafeError("Renew accepted call leases error", error, {
       component: "server",
@@ -669,6 +718,9 @@ function checkCallSignalRate(userId) {
 }
 
 function sweepStalePresenceSockets() {
+  for (const socket of io.sockets.sockets.values()) {
+    if (hasAccountScope(socket.data)) void checkDeviceBinding(socket);
+  }
   const transitions = presenceRegistry.pruneStaleSockets((socketId) =>
     io.sockets.sockets.has(socketId)
   );
@@ -800,6 +852,25 @@ app.use(apiRateLimit);
    SOCKET.IO + WEBRTC SIGNALING
 ========================= */
 
+async function checkDeviceBinding(socket) {
+  if (!socket || socket.disconnected || !hasAccountScope(socket.data)) return false;
+  const { deviceId, userId } = socket.data;
+  if (socket.data.auth?.exp * 1000 <= Date.now()) {
+    socket.disconnect?.(true);
+    return false;
+  }
+  if (!deviceId || deviceId === `web_default:${userId}`) return true;
+  try {
+    const device = await Device.findOne({ deviceId });
+    if (socket.disconnected || deviceId !== socket.data.deviceId) return false;
+    if (device?.isActive && String(device.userId) === String(userId)) return true;
+    socket.disconnect?.(true);
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 function handleSocketConnection(socket) {
   const signalingRateLimits = [];
 
@@ -818,7 +889,7 @@ function handleSocketConnection(socket) {
     resolvedPlatform,
     resolvedActivity = null
   ) {
-    if (!targetSocket.data?.userId || targetSocket.data?.isGuest || targetSocket.disconnected) {
+    if (!hasAccountScope(targetSocket.data) || targetSocket.disconnected) {
       return null;
     }
 
@@ -839,7 +910,7 @@ function handleSocketConnection(socket) {
     targetSocket.data.presenceActivity = registration.activity || "active";
 
     targetSocket.join(`user:${userIdStr}`);
-    targetSocket.join("presence:authenticated");
+
 
     const presenceSnapshot = presenceRegistry.getUserPresence(userIdStr);
     targetSocket.emit("presence:state", {
@@ -863,7 +934,7 @@ function handleSocketConnection(socket) {
     return registration;
   }
 
-  if (socket.data?.userId && !socket.data?.isGuest) {
+  if (hasAccountScope(socket.data) && !socket.handshake?.auth?.roomId) {
     const initialActivity = normalizePresenceActivity(socket.handshake?.auth?.activity) || "active";
     bindAuthenticatedSocketPresence(
       socket,
@@ -888,7 +959,7 @@ function handleSocketConnection(socket) {
   socket.on("presence:register", async (payload, callback) => {
     const respond = typeof callback === "function" ? callback : () => {};
 
-    if (!socket.data?.userId || socket.data?.isGuest) {
+    if (!hasAccountScope(socket.data)) {
       return respond({
         ok: false,
         error: "Authentication required for device presence.",
@@ -978,7 +1049,7 @@ function handleSocketConnection(socket) {
 
   socket.on("presence:activity", (payload = {}, callback) => {
     const respond = typeof callback === "function" ? callback : () => {};
-    if (!socket.data?.userId || socket.data?.isGuest || socket.disconnected) {
+    if (!hasAccountScope(socket.data) || socket.disconnected) {
       return respond({ ok: false, error: "Authentication required." });
     }
     const rawState = normalizePresenceActivity(payload?.state);
@@ -1003,21 +1074,24 @@ function handleSocketConnection(socket) {
     return respond({ ok: true, status: res.status });
   });
 
-  socket.on("presence:query", (payload = {}, callback) => {
+  socket.on("presence:query", async (payload = {}, callback) => {
     const respond = typeof callback === "function" ? callback : () => {};
-    if (!socket.data?.userId || socket.data?.isGuest || socket.disconnected) {
+    if (!hasAccountScope(socket.data) || socket.disconnected) {
       return respond({ ok: false, error: "Authentication required." });
     }
     if (!checkActivityRate()) {
       return respond({ ok: false, code: "RATE_LIMITED", error: "Too many realtime requests." });
     }
+    if (!await checkDeviceBinding(socket)) return respond({ ok: false, error: "Device unavailable." });
     const rawIds = Array.isArray(payload?.userIds) ? payload.userIds.slice(0, 50) : [];
+    const audience = presenceAudience(socket.data.userId);
     const validIds = rawIds
       .filter((id) => typeof id === "string" && /^[a-f0-9]{24}$/i.test(id.trim()))
       .map((id) => id.trim().toLowerCase());
     return respond({
       ok: true,
-      presenceByUserId: presenceRegistry.getUsersPresence(validIds),
+      revision: presenceRevision,
+      presenceByUserId: presenceRegistry.getUsersPresence([...new Set(validIds.filter(id => audience.has(id)))]),
     });
   });
 
@@ -1042,7 +1116,6 @@ function handleSocketConnection(socket) {
       }
 
       if (
-        !socket.data.userId &&
         socket.data.roomId &&
         String(socket.data.roomId) !== String(room._id)
       ) {
@@ -1055,7 +1128,7 @@ function handleSocketConnection(socket) {
       // Determine verified participant identity
       let verifiedParticipant = null;
 
-      if (socket.data.userId) {
+      if (hasAccountScope(socket.data)) {
         verifiedParticipant = room.participants.find(
           (p) => String(p.userId || "") === String(socket.data.userId) && !p.leftAt
         );
@@ -1073,7 +1146,7 @@ function handleSocketConnection(socket) {
           (p) => p.participantId === participant.participantId && !p.leftAt
         );
         if (candidate) {
-          if (socket.data.userId && String(candidate.userId || "") === String(socket.data.userId)) {
+          if (hasAccountScope(socket.data) && String(candidate.userId || "") === String(socket.data.userId)) {
             verifiedParticipant = candidate;
           } else if (socket.data.participantId === candidate.participantId) {
             verifiedParticipant = candidate;
@@ -1274,6 +1347,12 @@ function handleSocketConnection(socket) {
   socket.on("disconnect", () => {
     voiceRoomAudioPipeline?.cleanupSocket(socket.id);
 
+    for (const meta of ownedAcceptedCallSessions.values()) {
+      if (!meta.endpoints) continue;
+      for (const endpoint of Object.values(meta.endpoints)) {
+        if (endpoint?.socketId === socket.id) endpoint.socket = null;
+      }
+    }
     const unregistered = presenceRegistry.unregisterConnection(
       socket.id,
       socket.data?.presenceSeq ?? null
@@ -1328,7 +1407,7 @@ function handleSocketConnection(socket) {
       });
       return false;
     }
-    if (!socketTarget.data?.userId) {
+    if (!hasAccountScope(socketTarget.data)) {
       respondCallError(socketTarget, callback, {
         code: "UNAUTHENTICATED",
         error: "Authentication required for calling.",
@@ -1355,6 +1434,7 @@ function handleSocketConnection(socket) {
   socket.on("call:reconcile", async (payload, callback) => {
     const respond = typeof callback === "function" ? callback : () => {};
     if (!requireAuthenticatedCallSocket(socket, respond)) return;
+    if (!await checkDeviceBinding(socket)) return respond({ ok: false, code: "DEVICE_UNAVAILABLE" });
 
     const activeOutgoingCallId =
       typeof payload?.activeOutgoingCallId === "string" &&
@@ -1375,6 +1455,7 @@ function handleSocketConnection(socket) {
       callerId: socket.data.userId,
       callerDeviceId: socket.data.deviceId || "",
       activeOutgoingCallId,
+      recoveryKey: payload?.recoveryKey, socket,
       tabId,
     });
 
@@ -1389,10 +1470,20 @@ function handleSocketConnection(socket) {
           _id: activeCallId,
           $or: [{ callerId: socket.data.userId }, { calleeId: socket.data.userId }],
         })
-          .select("status endReason connectedAt")
+          .select("status endReason connectedAt activeOwnerId activeLeaseExpiresAt callerType")
           .lean();
         if (activeSession) {
+          let recovery = null;
+          if (activeSession.status === "accepted" && activeSession.callerType !== "ai" && payload?.recoveryKey) {
+            const meta = ownedAcceptedCallSessions.get(activeCallId);
+            if (activeSession.activeOwnerId !== SERVER_INSTANCE_ID ||
+                !(activeSession.activeLeaseExpiresAt > new Date()) ||
+                !(recovery = reconnectEndpoint(meta, socket, payload.recoveryKey, Boolean(activeSession.connectedAt)))) {
+              return respond({ ok: false, code: "NOT_ACTIVE_ENDPOINT" });
+            }
+          }
           activeCallState = {
+            ...(recovery || {}),
             id: activeCallId,
             status: activeSession.status,
             endReason: activeSession.endReason || "",
@@ -1404,7 +1495,7 @@ function handleSocketConnection(socket) {
       }
       respond({ ok: true, pendingCalls: pending.calls || [], activeCallState });
     } catch {
-      respond({ ok: true, pendingCalls: [], activeCallState: null });
+      respond({ ok: false, code: "RECONCILE_FAILED" });
     }
   });
 
@@ -1434,7 +1525,7 @@ function handleSocketConnection(socket) {
         callType: validation.value.callType,
         clientRequestId: validation.value.clientRequestId,
         presenceRegistry,
-        isCalleePushReachable: (uid) => webPushService.isUserPushReachable(uid),
+        isCalleePushReachable: (uid) => webPushService.isUserPushReachable(uid, { strict: true }),
       });
 
       if (result.expiredTransitions?.length) {
@@ -1449,7 +1540,9 @@ function handleSocketConnection(socket) {
       }
 
       const safeCall = getSafeCallSession(result.session);
-      callLifecycleRuntime.registerOutgoingCallerSocket({
+      const recoveryKey = result.deduplicated ? null : crypto.randomUUID();
+      if (recoveryKey) callLifecycleRuntime.registerOutgoingCallerSocket({
+        recoveryKey, socket,
         callId: safeCall.id,
         socketId: socket.id,
         callerId: safeCall.callerId,
@@ -1463,7 +1556,7 @@ function handleSocketConnection(socket) {
       }
 
       if (typeof callback === "function") {
-        callback({ ok: true, deduplicated: Boolean(result.deduplicated), call: safeCall });
+        callback({ ok: true, recoveryKey, deduplicated: Boolean(result.deduplicated), call: safeCall });
       }
     } catch (error) {
       logSafeError("Call invite error", error, { component: "server", operation: "call:invite" });
@@ -1486,6 +1579,9 @@ function handleSocketConnection(socket) {
     }
 
     try {
+      if (!await checkDeviceBinding(socket)) {
+        return respondCallError(socket, callback, { code: "DEVICE_UNAVAILABLE", error: "Device unavailable." });
+      }
       const result = await acceptCallInvitation({
         callId: validation.value.callId,
         userId: socket.data.userId,
@@ -1506,7 +1602,7 @@ function handleSocketConnection(socket) {
         });
       }
 
-      trackAcceptedCallSession(result.session);
+      const recoveryKey = trackAcceptedCallSession(result.session, socket);
       const safeCall = getSafeCallSession(result.session);
       callLifecycleRuntime.clearGraceTimer(safeCall.id, "caller");
       callLifecycleRuntime.clearGraceTimer(safeCall.id, "callee");
@@ -1523,7 +1619,7 @@ function handleSocketConnection(socket) {
 
       // Acknowledge accept before triggering AI offer emission so callee listeners bind first
       if (typeof callback === "function") {
-        callback({ ok: true, call: safeCall });
+        callback({ ok: true, recoveryKey, call: safeCall });
       }
       if (safeCall.callerType === "ai") {
         aiMediaBridge.notifyAccepted(evtPayload);
@@ -1652,6 +1748,20 @@ function handleSocketConnection(socket) {
     }
   });
 
+  function endpointAllowed(callId, callback) {
+    const meta = ownedAcceptedCallSessions.get(callId);
+    if (!meta || meta.callerType === "ai" || ownsEndpoint(meta, socket)) return true;
+    respondCallError(socket, callback, { callId, code: "NOT_ACTIVE_ENDPOINT", error: "Call endpoint changed." });
+    return false;
+  }
+
+  function signalRoom(callId, auth) {
+    const meta = ownedAcceptedCallSessions.get(callId);
+    if (!meta) return auth.session.activeOwnerId ? null : `user:${auth.recipientUserId}`;
+    const peer = meta.callerId === auth.recipientUserId ? meta.endpoints.caller : meta.endpoints.callee;
+    return ownsEndpoint(meta, peer.socket) ? peer.socket.id : null;
+  }
+
   async function relaySdpSignal(signalEvent, expectedType, payload, callback) {
     if (!requireAuthenticatedCallSocket(socket, callback, { applySocketBurstLimit: false })) {
       return;
@@ -1680,6 +1790,11 @@ function handleSocketConnection(socket) {
         socketDeviceId: socket.data.deviceId || "",
       });
 
+      if (!endpointAllowed(validation.value.callId, callback)) return;
+      if (auth.ok && auth.session.activeOwnerId && !auth.targetIsAi &&
+          !ownsEndpoint(ownedAcceptedCallSessions.get(validation.value.callId), socket)) {
+        return respondCallError(socket, callback, { code: "NOT_ACTIVE_ENDPOINT", error: "Endpoint unavailable." });
+      }
       if (!auth.ok) {
         return respondCallError(socket, callback, {
           callId: validation.value.callId,
@@ -1708,7 +1823,11 @@ function handleSocketConnection(socket) {
           });
         }
       } else if (auth.recipientUserId) {
-        io.to(`user:${auth.recipientUserId}`).emit(signalEvent, {
+        const room = signalRoom(validation.value.callId, auth);
+        if (!room) return respondCallError(socket, callback, {
+          callId: validation.value.callId, code: "NOT_ACTIVE_ENDPOINT", error: "Peer is reconnecting.",
+        });
+        io.to(room).emit(signalEvent, {
           callId: validation.value.callId,
           fromUserId: auth.senderUserId,
           description: validation.value.description,
@@ -1764,6 +1883,11 @@ function handleSocketConnection(socket) {
         socketDeviceId: socket.data.deviceId || "",
       });
 
+      if (!endpointAllowed(validation.value.callId, callback)) return;
+      if (auth.ok && auth.session.activeOwnerId && !auth.targetIsAi &&
+          !ownsEndpoint(ownedAcceptedCallSessions.get(validation.value.callId), socket)) {
+        return respondCallError(socket, callback, { code: "NOT_ACTIVE_ENDPOINT", error: "Endpoint unavailable." });
+      }
       if (!auth.ok) {
         return respondCallError(socket, callback, {
           callId: validation.value.callId,
@@ -1786,7 +1910,11 @@ function handleSocketConnection(socket) {
           });
         }
       } else if (auth.recipientUserId) {
-        io.to(`user:${auth.recipientUserId}`).emit("call:signal:ice-candidate", {
+        const room = signalRoom(validation.value.callId, auth);
+        if (!room) return respondCallError(socket, callback, {
+          callId: validation.value.callId, code: "NOT_ACTIVE_ENDPOINT", error: "Peer is reconnecting.",
+        });
+        io.to(room).emit("call:signal:ice-candidate", {
           callId: validation.value.callId,
           fromUserId: auth.senderUserId,
           candidate: validation.value.candidate,
@@ -1828,7 +1956,9 @@ function handleSocketConnection(socket) {
     }
 
     try {
+      if (!endpointAllowed(validation.value.callId, callback)) return;
       const result = await confirmCallMediaConnected({
+        endpointAuthorized: () => ownsEndpoint(ownedAcceptedCallSessions.get(validation.value.callId), socket),
         callId: validation.value.callId,
         userId: socket.data.userId,
         socketDeviceId: socket.data.deviceId || "",
@@ -1844,6 +1974,13 @@ function handleSocketConnection(socket) {
       }
 
       const safeCall = getSafeCallSession(result.session);
+      if (!endpointAllowed(validation.value.callId, callback)) return;
+      const tracked = ownedAcceptedCallSessions.get(validation.value.callId);
+      const owner = Object.values(tracked?.endpoints || {}).find(e => e.socket === socket);
+      if (owner) {
+        tracked.mediaEstablished = true;
+        owner.recovering = false;
+      }
       const connectedPayload = {
         call: safeCall,
         connectedAt: safeCall.connectedAt,
@@ -1886,7 +2023,9 @@ function handleSocketConnection(socket) {
     }
 
     try {
+      if (!endpointAllowed(validation.value.callId, callback)) return;
       const result = await hangupCallSession({
+        endpointAuthorized: () => ownsEndpoint(ownedAcceptedCallSessions.get(validation.value.callId), socket),
         callId: validation.value.callId,
         userId: socket.data.userId,
         socketDeviceId: socket.data.deviceId || "",
@@ -2002,7 +2141,7 @@ function authRequired(req, res, next) {
 
     const decoded = jwt.verify(token, JWT_SECRET);
 
-    if (!decoded.userId || decoded.roomId || decoded.participantId || decoded.isGuest) {
+    if (!hasAccountScope(decoded)) {
       return res.status(401).json({ error: "Invalid user token." });
     }
 
@@ -2574,7 +2713,7 @@ app.post("/api/calls/:id/accept", authRequired, callHttpActionRateLimit, async (
       });
     }
 
-    trackAcceptedCallSession(result.session);
+    const recoveryKey = trackAcceptedCallSession(result.session);
     const safeCall = getSafeCallSession(result.session);
     callLifecycleRuntime.clearGraceTimer(safeCall.id, "caller");
     callLifecycleRuntime.clearGraceTimer(safeCall.id, "callee");
@@ -2592,7 +2731,7 @@ app.post("/api/calls/:id/accept", authRequired, callHttpActionRateLimit, async (
     }
     callNotificationHooks.onTerminalCall(evtPayload);
 
-    return res.json({ ok: true, idempotent: false, call: safeCall });
+    return res.json({ ok: true, recoveryKey, idempotent: false, call: safeCall });
   } catch (error) {
     logSafeError("Call accept route error", error, { component: "server", operation: "httpAcceptCall" });
     return res.status(500).json({ ok: false, error: "Could not accept call." });
@@ -3265,7 +3404,7 @@ app.get("/api/voice-rooms/:roomId", async (req, res) => {
       try {
         const decoded = jwt.verify(token, JWT_SECRET);
 
-        if (decoded.userId) {
+        if (hasAccountScope(decoded)) {
           const isHost = String(room.hostUserId) === String(decoded.userId);
           const isParticipant = room.participants.some(
             (p) => String(p.userId || "") === String(decoded.userId) && !p.leftAt
@@ -3275,7 +3414,7 @@ app.get("/api/voice-rooms/:roomId", async (req, res) => {
             isMember = true;
           }
         } else if (decoded.participantId) {
-          // Check if guest token matches an active participant in this room
+          // Room credentials identify one active participant.
           if (
             String(decoded.roomId || "") === String(room._id) &&
             room.participants.some(
@@ -3346,7 +3485,7 @@ app.post("/api/voice-rooms/:roomId/join", async (req, res) => {
     if (token) {
       try {
         const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded.userId) {
+        if (hasAccountScope(decoded)) {
           loggedInUser = await User.findById(decoded.userId);
         }
       } catch {
@@ -3496,10 +3635,9 @@ app.post("/api/voice-rooms/:roomId/leave", async (req, res) => {
       ) {
         isAuthorized = true;
       } else if (
-        decoded.userId &&
+        hasAccountScope(decoded) &&
         participant.userId &&
-        String(decoded.userId) === String(participant.userId) &&
-        (!decoded.roomId || String(decoded.roomId) === String(room._id))
+        String(decoded.userId) === String(participant.userId)
       ) {
         isAuthorized = true;
       } else if (decoded.participantId === participantId && !decoded.roomId) {
@@ -3703,10 +3841,9 @@ app.post("/api/voice-rooms/:roomId/message", roomMessageRateLimit, async (req, r
       ) {
         isAuthorized = true;
       } else if (
-        decoded.userId &&
+        hasAccountScope(decoded) &&
         participant.userId &&
-        String(decoded.userId) === String(participant.userId) &&
-        (!decoded.roomId || String(decoded.roomId) === String(room._id))
+        String(decoded.userId) === String(participant.userId)
       ) {
         isAuthorized = true;
       } else if (decoded.participantId === participantId && !decoded.roomId) {
@@ -4253,7 +4390,7 @@ if (require.main === module) {
     groqClient: groq,
     intelligenceEngine: centralIntelligence,
     speechProvider,
-    isRecipientPushReachable: (uid) => webPushService.isUserPushReachable(uid),
+    isRecipientPushReachable: (uid) => webPushService.isUserPushReachable(uid, { strict: true }),
     onIncomingCallCreated: ({ call }) => callNotificationHooks.onIncomingCall({ call }),
     onIncomingCallTerminated: (evtPayload) => callNotificationHooks.onTerminalCall(evtPayload),
     onCallSessionEnded: (evtPayload) => {

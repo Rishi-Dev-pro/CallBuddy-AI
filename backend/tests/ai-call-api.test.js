@@ -198,6 +198,14 @@ test("Scheduled AI Call REST APIs enforce auth, opt-in consent, validation, idem
     assert.equal(blockedRes.status, 403);
     assert.equal(blockedRes.data.code, "RECIPIENT_BLOCKED_SENDER");
 
+    for (const expectedRecipientId of [String(stranger._id), null, { invalid: true }]) {
+      const changed = await jsonRequest(baseUrl, "/api/ai-calls", {
+        method: "POST", token: rishiToken, body: { ...validPayload, expectedRecipientId },
+      });
+      assert.equal(changed.status, 400);
+      assert.equal(changed.data.code, "INVALID_TARGET");
+    }
+
     // Category rejection
     const badCat = await jsonRequest(baseUrl, "/api/ai-calls", {
       method: "POST",

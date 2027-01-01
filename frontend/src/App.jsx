@@ -566,6 +566,11 @@ function App({ token, currentUser, initialSession, onLogout }) {
       passive: true,
     });
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    const handlePageShow = (event) => {
+      if (event.persisted) handleVisibilityChange();
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    document.addEventListener("resume", handleVisibilityChange);
     window.addEventListener("pagehide", handlePageHide);
 
     return () => {
@@ -574,6 +579,8 @@ function App({ token, currentUser, initialSession, onLogout }) {
       coldStartAbortController?.abort?.();
       swContainer?.removeEventListener?.("message", handleServiceWorkerMessage);
       unsubscribePush();
+      window.removeEventListener("pageshow", handlePageShow);
+      document.removeEventListener("resume", handleVisibilityChange);
       window.removeEventListener("pagehide", handlePageHide);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       document.removeEventListener("pointerdown", handleGestureUnlock, { capture: true });

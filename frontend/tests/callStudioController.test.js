@@ -837,9 +837,14 @@ test("Phase 3 presence & transient reconnect grace: away/in_call/reconnecting, p
   assert.equal(getAvailabilityStatus(controller.getState().presenceByUserId, bob.id), "away");
 
   // Supports 5-state presence updates (in_call, reconnecting, away, online, offline)
-  socket.trigger("presence:updated", { userId: bob.id, status: "in_call" });
+  socket.trigger("presence:updated", { userId: "user_alice", status: "online", revision: 6 });
+  socket.trigger("presence:updated", { userId: bob.id, status: "in_call", revision: 5 });
+  queryEmit.callback({ ok: true, revision: 4, presenceByUserId: { [bob.id]: "offline" } });
+  socket.trigger("presence:updated", { userId: bob.id, status: "away", revision: 5 });
   assert.equal(getAvailabilityStatus(controller.getState().presenceByUserId, bob.id), "in_call");
-  socket.trigger("presence:updated", { userId: bob.id, status: "reconnecting" });
+  queryEmit.callback({ ok: true, revision: 7, presenceByUserId: { [bob.id]: "in_call" } });
+  assert.equal(controller.getState().presenceByUserId.user_alice, "online");
+  socket.trigger("presence:updated", { userId: bob.id, status: "reconnecting", revision: 8 });
   assert.equal(getAvailabilityStatus(controller.getState().presenceByUserId, bob.id), "reconnecting");
 
   // Visibility activity emits presence:activity away/active
@@ -978,4 +983,58 @@ test("Issue 3 Remediation: reconnect honors hidden/visible visibility state, rap
   ctrl.reportVisibilityActivity(false);
   assert.equal(socket.emitted.length, countBeforeDestroy);
   assert.equal(typeof origEmit, "function");
+});
+
+test("owner recovery requires fresh inbound audio and a server acknowledgement", async () => {
+  for (const outcome of ["ok", "no-media", "error", "ended"]) {
+    const socket = createMockSocket();
+    const call = makeCallSession();
+    let cleanups = 0;
+    let report;
+    const controller = createCallStudioController({
+      socket, getCurrentUser: () => makeTestUser({ id: call.calleeId }),
+      getAuthToken: () => "test", storage: null, socketDisconnectGraceMs: 500,
+      rtcClientFactory: opts => {
+        report = opts.onConnectionStateChange;
+        return {
+          startCall: async () => {}, cleanup: () => cleanups++, hangup: () => cleanups++,
+          getState: () => ({ activeCallId: call.id }),
+          hasInboundAudio: async () => outcome !== "no-media",
+        };
+      },
+    });
+    try {
+      socket.trigger("call:incoming", { call });
+      const accepted = controller.acceptIncomingCall();
+      socket.emitted.find(e => e.event === "call:accept").callback({
+        ok: true, recoveryKey: "first", call: { ...call, status: "accepted" },
+      });
+      await accepted;
+      const connectedAt = new Date().toISOString();
+      socket.trigger("call:connected", { call, connectedAt });
+      assert.equal(controller.getState().callState, CALL_STATES.CONNECTED);
+      socket.connected = false;
+      socket.trigger("disconnect", "transport close");
+      socket.connected = true;
+      socket.trigger("connect");
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const request = socket.emitted.filter(e => e.event === "call:reconcile").at(-1);
+      assert.equal(request.payload.recoveryKey, "first");
+      socket.trigger("call:connected", { call, connectedAt });
+      report({ callId: call.id, state: "connected" });
+      assert.equal(controller.getState().callState, CALL_STATES.CONNECTING);
+      if (outcome === "ended") socket.trigger("call:ended", { call: { ...call, status: "ended" } });
+      await request.callback({ ok: outcome !== "error", activeCallState: {
+        id: call.id, status: "accepted", mediaRequired: true, recoveryKey: "second",
+      } });
+      if (outcome === "ok") {
+        assert.equal(controller.getState().callState, CALL_STATES.CONNECTING);
+        socket.emitted.find(e => e.event === "call:media-connected").callback({ ok: true, connectedAt });
+        assert.equal(controller.getState().callState, CALL_STATES.CONNECTED);
+      } else {
+        assert.equal(controller.getState().activeCall, null);
+        assert.equal(cleanups, 1);
+      }
+    } finally { controller.destroy(); }
+  }
 });

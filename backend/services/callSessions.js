@@ -122,7 +122,7 @@ function validateObjectId(rawId) {
   if (typeof rawId !== "string") return null;
   const trimmed = rawId.trim();
   return /^[a-f0-9]{24}$/i.test(trimmed) && mongoose.Types.ObjectId.isValid(trimmed)
-    ? trimmed
+    ? trimmed.toLowerCase()
     : null;
 }
 
@@ -479,7 +479,7 @@ async function expireTimedOutCallSessions(now = new Date(), batchSize = 100) {
   return expiredSessions;
 }
 
-const REACHABLE_PRESENCE_STATUSES = new Set(["online", "away", "in_call", "reconnecting"]);
+const REACHABLE_PRESENCE_STATUSES = new Set(["online", "away", "in_call"]);
 
 async function isCalleeReachable({ presenceRegistry, targetUserId, isCalleePushReachable = null }) {
   if (presenceRegistry) {
@@ -494,7 +494,7 @@ async function isCalleeReachable({ presenceRegistry, targetUserId, isCalleePushR
         return { reachable: true, pushReachable: true };
       }
     } catch {
-      // Fail safe to offline if push check throws
+      return { reachable: false, unknown: true };
     }
   }
   return { reachable: false, pushReachable: false };
@@ -574,6 +574,9 @@ async function createCallInvitation({
       targetUserId,
       isCalleePushReachable,
     });
+    if (reachability.unknown) {
+      return { ok: false, code: "REACHABILITY_UNKNOWN", error: "Could not verify call availability. Try again.", expiredTransitions };
+    }
     if (!reachability.reachable) {
       return {
         ok: false,
@@ -916,6 +919,9 @@ async function createAiCallInvitation({
       targetUserId: recipientUserId,
       isCalleePushReachable,
     });
+    if (recipientReachability.unknown) {
+      return { ok: false, code: "REACHABILITY_UNKNOWN", error: "Could not verify call availability. Try again.", expiredTransitions };
+    }
     if (!recipientReachability.reachable) {
       return {
         ok: false,
@@ -1104,6 +1110,7 @@ async function hangupCallSession({
   callId,
   userId,
   socketDeviceId = null,
+  endpointAuthorized = null,
   reason = "hangup",
   now = new Date(),
 }) {
@@ -1135,6 +1142,10 @@ async function hangupCallSession({
     };
   }
 
+  if (existingBefore.status === "accepted" && existingBefore.activeOwnerId && existingBefore.callerType !== "ai" &&
+      endpointAuthorized && !endpointAuthorized()) {
+    return { ok: false, code: "NOT_ACTIVE_ENDPOINT", error: "Call endpoint changed." };
+  }
   if (existingBefore.status === "ended") {
     return { ok: true, idempotent: true, session: existingBefore };
   }
@@ -1316,6 +1327,7 @@ async function confirmCallMediaConnected({
   userId,
   socketDeviceId = "",
   signalingVerified = false,
+  endpointAuthorized = null,
   now = new Date(),
 }) {
   if (!signalingVerified) {
@@ -1337,6 +1349,10 @@ async function confirmCallMediaConnected({
     };
   }
 
+  if (auth.session.status === "accepted" && auth.session.activeOwnerId && auth.session.callerType !== "ai" &&
+      endpointAuthorized && !endpointAuthorized()) {
+    return { ok: false, code: "NOT_ACTIVE_ENDPOINT", error: "Call endpoint changed." };
+  }
   const alreadyConnected = Boolean(auth.session?.connectedAt);
   const updated = await markCallSessionConnected({ callId, connectedAt: now });
   const session = updated || (await CallSession.findById(callId));
@@ -1514,6 +1530,7 @@ async function renewAcceptedCallLeases({
       _id: { $in: validCallIds },
       status: "accepted",
       activeOwnerId: cleanOwnerId,
+      activeLeaseExpiresAt: { $gt: now },
     },
     {
       $set: {
@@ -1535,6 +1552,7 @@ async function recoverOrphanedAcceptedCallSessions({
   now = new Date(),
   batchSize = 100,
   excludeOwnerId = "",
+  localOwnerId = null,
 } = {}) {
   const cleanExclude = typeof excludeOwnerId === "string" ? excludeOwnerId.trim().slice(0, 128) : "";
   const ownerFilter = cleanExclude ? { $nin: ["", cleanExclude] } : { $ne: "" };
@@ -1578,7 +1596,7 @@ async function recoverOrphanedAcceptedCallSessions({
           status: "ended",
           endedAt: now,
           endedBy: null,
-          endReason: "server_interrupted",
+          endReason: doc.activeOwnerId === localOwnerId ? "peer_disconnected" : "server_interrupted",
           activeOwnerId: "",
           activeLeaseExpiresAt: null,
         },
