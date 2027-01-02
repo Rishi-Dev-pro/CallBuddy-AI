@@ -1328,6 +1328,7 @@ async function confirmCallMediaConnected({
   socketDeviceId = "",
   signalingVerified = false,
   endpointAuthorized = null,
+  canConfirmMedia = null,
   now = new Date(),
 }) {
   if (!signalingVerified) {
@@ -1349,9 +1350,24 @@ async function confirmCallMediaConnected({
     };
   }
 
+  if (
+    auth.session.status === "accepted" &&
+    auth.session.activeOwnerId &&
+    (!auth.session.activeLeaseExpiresAt ||
+      new Date(auth.session.activeLeaseExpiresAt).getTime() <= now.getTime())
+  ) {
+    return { ok: false, code: "CALL_EXPIRED", error: "Call session lease has expired." };
+  }
   if (auth.session.status === "accepted" && auth.session.activeOwnerId && auth.session.callerType !== "ai" &&
       endpointAuthorized && !endpointAuthorized()) {
     return { ok: false, code: "NOT_ACTIVE_ENDPOINT", error: "Call endpoint changed." };
+  }
+  if (canConfirmMedia && !canConfirmMedia()) {
+    return {
+      ok: false,
+      code: "INVALID_CALL_STATE",
+      error: "ICE restart negotiation must complete before confirming media.",
+    };
   }
   const alreadyConnected = Boolean(auth.session?.connectedAt);
   const updated = await markCallSessionConnected({ callId, connectedAt: now });

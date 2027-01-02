@@ -1118,8 +1118,10 @@ export function createCallStudioController({
       if (state.callState !== CALL_STATES.OUTGOING) {
         updateState({ callState: CALL_STATES.CONNECTING, connectionStatus: "reconnecting" });
       }
+      clearDisconnectGraceTimer();
       disconnectGraceTimer = setTimeoutFn(failRecovery, 8000);
     }
+    const recoveryDeadlineMs = nowFn() + 8000;
     void Promise.resolve(syncDeviceRegistration()).catch(() => null).then(() => {
       if (destroyed || !socket?.connected || epoch !== reconcileEpoch || (recovering && !current())) return;
       socket.emit(
@@ -1154,16 +1156,45 @@ export function createCallStudioController({
                 }
                 return;
               }
-              const flowing = await rtcClient.hasInboundAudio?.(callId);
+              let flowing = await rtcClient.hasInboundAudio?.(callId);
               if (!current()) return;
-              if (!flowing) return failRecovery();
-              socket.emit("call:media-connected", { callId }, result => {
+              if (!flowing && typeof rtcClient.restartIce === "function") {
+                const remainingMs = Math.max(1000, recoveryDeadlineMs - nowFn() - 500);
+                const restartRes = await rtcClient.restartIce(callId, {
+                  postRestartConnectTimeoutMs: remainingMs,
+                });
                 if (!current()) return;
-                if (!result?.ok || !result.connectedAt) return failRecovery();
-                clearDisconnectGraceTimer();
-                verifyingMedia = false;
-                confirmConnectedSession({ callId, connectedAt: result.connectedAt, call: result.call });
-              });
+                flowing = Boolean(restartRes?.ok);
+              }
+              if (!flowing) return failRecovery();
+              const emitRecoveryMediaConnected = (retriesLeft) => {
+                if (!current()) return;
+                socket.emit("call:media-connected", { callId }, (result) => {
+                  if (!current()) return;
+                  if (result?.ok && result.connectedAt) {
+                    clearDisconnectGraceTimer();
+                    verifyingMedia = false;
+                    confirmConnectedSession({ callId, connectedAt: result.connectedAt, call: result.call });
+                    return;
+                  }
+                  if (
+                    retriesLeft > 0 &&
+                    result?.code === "INVALID_CALL_STATE" &&
+                    recoveryDeadlineMs - nowFn() > 250
+                  ) {
+                    if (mediaConnectRetryTimer !== null) {
+                      clearTimeoutFn(mediaConnectRetryTimer);
+                    }
+                    mediaConnectRetryTimer = setTimeoutFn(() => {
+                      mediaConnectRetryTimer = null;
+                      emitRecoveryMediaConnected(retriesLeft - 1);
+                    }, 150);
+                    return;
+                  }
+                  failRecovery();
+                });
+              };
+              emitRecoveryMediaConnected(2);
               return;
             }
             verifyingMedia = false;

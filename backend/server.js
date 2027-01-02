@@ -502,19 +502,33 @@ const callLifecycleRuntime = createCallLifecycleRuntime({
   isCalleePushReachable: (uid) => webPushService.isUserPushReachable(uid, { strict: true }),
 });
 
-const { bindEndpoints, reconnectEndpoint, ownsEndpoint, endpointsLive } = require("./services/callEndpoints");
+const {
+  initIceRestartState,
+  bindEndpoints,
+  reconnectEndpoint,
+  ownsEndpoint,
+  endpointsLive,
+  canConfirmMediaConnected,
+  prepareSdpSignalEpoch,
+  commitSdpSignalState,
+  validateIceCandidateFence,
+} = require("./services/callEndpoints");
 
 function trackAcceptedCallSession(session, socket = null) {
   if (!session?._id || session.status !== "accepted") return;
   const endpoints = bindEndpoints(session, callLifecycleRuntime.getOutgoingEndpoint(session._id), socket);
+  const parsedLease = session.activeLeaseExpiresAt
+    ? new Date(session.activeLeaseExpiresAt).getTime()
+    : NaN;
   ownedAcceptedCallSessions.set(String(session._id), {
     endpoints,
-    leaseUntil: new Date(session.activeLeaseExpiresAt).getTime(),
+    leaseUntil: parsedLease,
     id: String(session._id),
     callerType: session.callerType === "ai" ? "ai" : "human",
     callerId: session.callerId ? String(session.callerId) : null,
     calleeId: session.calleeId ? String(session.calleeId) : null,
     offlineTicks: 0,
+    ...initIceRestartState(),
   });
   syncCallPresenceForSession(session, true);
   return endpoints.callee.key;
@@ -1378,7 +1392,7 @@ function handleSocketConnection(socket) {
     }
   });
 
-  function respondCallError(socketTarget, callback, { callId = null, code, error }) {
+  function respondCallError(socketTarget, callback, { callId = null, code, error, currentSdpEpoch = undefined }) {
     const message = error || "Call action failed.";
     socketTarget.emit("call:error", {
       ...(callId ? { callId } : {}),
@@ -1391,6 +1405,7 @@ function handleSocketConnection(socket) {
         ...(callId ? { callId } : {}),
         code,
         error: message,
+        ...(Number.isInteger(currentSdpEpoch) ? { currentSdpEpoch } : {}),
       });
     }
   }
@@ -1791,9 +1806,9 @@ function handleSocketConnection(socket) {
       });
 
       if (!endpointAllowed(validation.value.callId, callback)) return;
-      if (auth.ok && auth.session.activeOwnerId && !auth.targetIsAi &&
-          !ownsEndpoint(ownedAcceptedCallSessions.get(validation.value.callId), socket)) {
-        return respondCallError(socket, callback, { code: "NOT_ACTIVE_ENDPOINT", error: "Endpoint unavailable." });
+      const trackedMeta = ownedAcceptedCallSessions.get(validation.value.callId) || null;
+      if (auth.ok && auth.session.activeOwnerId && !auth.targetIsAi && !ownsEndpoint(trackedMeta, socket)) {
+        return respondCallError(socket, callback, { callId: validation.value.callId, code: "NOT_ACTIVE_ENDPOINT", error: "Endpoint unavailable." });
       }
       if (!auth.ok) {
         return respondCallError(socket, callback, {
@@ -1802,12 +1817,52 @@ function handleSocketConnection(socket) {
           error: auth.error,
         });
       }
+      if (!(await checkDeviceBinding(socket))) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: "DEVICE_NOT_REGISTERED",
+          error: "Device binding is no longer active.",
+        });
+      }
+      if (!endpointAllowed(validation.value.callId, callback)) return;
+      const latestMeta = ownedAcceptedCallSessions.get(validation.value.callId) || null;
+      if (auth.session.activeOwnerId && !auth.targetIsAi && !ownsEndpoint(latestMeta, socket)) {
+        return respondCallError(socket, callback, { callId: validation.value.callId, code: "NOT_ACTIVE_ENDPOINT", error: "Endpoint unavailable." });
+      }
+      const nowMs = Date.now();
+      const hasActiveLease = auth.session.activeOwnerId
+        ? Boolean(
+            auth.session.activeLeaseExpiresAt &&
+              new Date(auth.session.activeLeaseExpiresAt).getTime() > nowMs
+          )
+        : true;
+      if (auth.session.activeOwnerId && !hasActiveLease) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: "CALL_EXPIRED",
+          error: "Call session lease has expired.",
+        });
+      }
 
-      callLifecycleRuntime.recordSdpSignal(
-        validation.value.callId,
+      const epochCheck = prepareSdpSignalEpoch({
+        meta: latestMeta,
+        senderUserId: auth.senderUserId,
         expectedType,
-        auth.senderUserId
-      );
+        sdpText: validation.value.description.sdp,
+        iceRestart: validation.value.iceRestart,
+        sdpEpoch: validation.value.sdpEpoch,
+        isAiCall: Boolean(auth.targetIsAi),
+        hasActiveLease,
+        now: nowMs,
+      });
+      if (!epochCheck.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: epochCheck.code,
+          error: epochCheck.error,
+          currentSdpEpoch: epochCheck.currentSdpEpoch,
+        });
+      }
 
       if (auth.targetIsAi) {
         const dispatched = aiMediaBridge.dispatchSignal(validation.value.callId, {
@@ -1822,16 +1877,48 @@ function handleSocketConnection(socket) {
             error: "AI media session is not active for signaling.",
           });
         }
+        callLifecycleRuntime.recordSdpSignal(
+          validation.value.callId,
+          expectedType,
+          auth.senderUserId
+        );
       } else if (auth.recipientUserId) {
         const room = signalRoom(validation.value.callId, auth);
         if (!room) return respondCallError(socket, callback, {
           callId: validation.value.callId, code: "NOT_ACTIVE_ENDPOINT", error: "Peer is reconnecting.",
         });
+        commitSdpSignalState({
+          meta: latestMeta,
+          senderUserId: auth.senderUserId,
+          expectedType,
+          sdpText: validation.value.description.sdp,
+          isRestart: epochCheck.isRestart,
+          nextEpoch: epochCheck.nextEpoch,
+          now: nowMs,
+        });
+        callLifecycleRuntime.recordSdpSignal(
+          validation.value.callId,
+          expectedType,
+          auth.senderUserId
+        );
+        const includeEpoch = Boolean(
+          epochCheck.isRestart || epochCheck.nextEpoch > 0 || validation.value.sdpEpoch !== undefined
+        );
         io.to(room).emit(signalEvent, {
           callId: validation.value.callId,
           fromUserId: auth.senderUserId,
           description: validation.value.description,
+          ...(includeEpoch ? { sdpEpoch: epochCheck.nextEpoch } : {}),
+          ...(epochCheck.isRestart ? { iceRestart: true } : {}),
         });
+        if (typeof callback === "function") {
+          callback({
+            ok: true,
+            callId: validation.value.callId,
+            ...(includeEpoch ? { sdpEpoch: epochCheck.nextEpoch } : {}),
+          });
+        }
+        return;
       }
 
       if (typeof callback === "function") {
@@ -1884,15 +1971,55 @@ function handleSocketConnection(socket) {
       });
 
       if (!endpointAllowed(validation.value.callId, callback)) return;
-      if (auth.ok && auth.session.activeOwnerId && !auth.targetIsAi &&
-          !ownsEndpoint(ownedAcceptedCallSessions.get(validation.value.callId), socket)) {
-        return respondCallError(socket, callback, { code: "NOT_ACTIVE_ENDPOINT", error: "Endpoint unavailable." });
+      const trackedMeta = ownedAcceptedCallSessions.get(validation.value.callId) || null;
+      if (auth.ok && auth.session.activeOwnerId && !auth.targetIsAi && !ownsEndpoint(trackedMeta, socket)) {
+        return respondCallError(socket, callback, { callId: validation.value.callId, code: "NOT_ACTIVE_ENDPOINT", error: "Endpoint unavailable." });
       }
       if (!auth.ok) {
         return respondCallError(socket, callback, {
           callId: validation.value.callId,
           code: auth.code,
           error: auth.error,
+        });
+      }
+      if (!(await checkDeviceBinding(socket))) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: "DEVICE_NOT_REGISTERED",
+          error: "Device binding is no longer active.",
+        });
+      }
+      if (!endpointAllowed(validation.value.callId, callback)) return;
+      const latestMeta = ownedAcceptedCallSessions.get(validation.value.callId) || null;
+      if (auth.session.activeOwnerId && !auth.targetIsAi && !ownsEndpoint(latestMeta, socket)) {
+        return respondCallError(socket, callback, { callId: validation.value.callId, code: "NOT_ACTIVE_ENDPOINT", error: "Endpoint unavailable." });
+      }
+      const hasActiveLease = auth.session.activeOwnerId
+        ? Boolean(
+            auth.session.activeLeaseExpiresAt &&
+              new Date(auth.session.activeLeaseExpiresAt).getTime() > Date.now()
+          )
+        : true;
+      if (auth.session.activeOwnerId && !hasActiveLease) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: "CALL_EXPIRED",
+          error: "Call session lease has expired.",
+        });
+      }
+
+      const fence = validateIceCandidateFence({
+        meta: latestMeta,
+        senderUserId: auth.senderUserId,
+        candidate: validation.value.candidate,
+        sdpEpoch: validation.value.sdpEpoch,
+        isAiCall: Boolean(auth.targetIsAi),
+      });
+      if (!fence.ok) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: fence.code,
+          error: fence.error,
         });
       }
 
@@ -1918,6 +2045,9 @@ function handleSocketConnection(socket) {
           callId: validation.value.callId,
           fromUserId: auth.senderUserId,
           candidate: validation.value.candidate,
+          ...(fence.effectiveEpoch > 0 || validation.value.sdpEpoch !== undefined
+            ? { sdpEpoch: fence.effectiveEpoch }
+            : {}),
         });
       }
 
@@ -1956,9 +2086,25 @@ function handleSocketConnection(socket) {
     }
 
     try {
+      if (!(await checkDeviceBinding(socket))) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: "DEVICE_NOT_REGISTERED",
+          error: "Device binding is no longer active.",
+        });
+      }
       if (!endpointAllowed(validation.value.callId, callback)) return;
+      const preCheckTracked = ownedAcceptedCallSessions.get(validation.value.callId);
+      if (!canConfirmMediaConnected(preCheckTracked)) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: "INVALID_CALL_STATE",
+          error: "ICE restart negotiation must complete before confirming media.",
+        });
+      }
       const result = await confirmCallMediaConnected({
         endpointAuthorized: () => ownsEndpoint(ownedAcceptedCallSessions.get(validation.value.callId), socket),
+        canConfirmMedia: () => canConfirmMediaConnected(ownedAcceptedCallSessions.get(validation.value.callId)),
         callId: validation.value.callId,
         userId: socket.data.userId,
         socketDeviceId: socket.data.deviceId || "",
@@ -1976,6 +2122,20 @@ function handleSocketConnection(socket) {
       const safeCall = getSafeCallSession(result.session);
       if (!endpointAllowed(validation.value.callId, callback)) return;
       const tracked = ownedAcceptedCallSessions.get(validation.value.callId);
+      if (!tracked && result.session.activeOwnerId) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: "INVALID_CALL_STATE",
+          error: "Call session is no longer active on this endpoint.",
+        });
+      }
+      if (tracked?.callerType === "human" && (!ownsEndpoint(tracked, socket) || !canConfirmMediaConnected(tracked))) {
+        return respondCallError(socket, callback, {
+          callId: validation.value.callId,
+          code: "INVALID_CALL_STATE",
+          error: "ICE restart negotiation must complete before confirming media.",
+        });
+      }
       const owner = Object.values(tracked?.endpoints || {}).find(e => e.socket === socket);
       if (owner) {
         tracked.mediaEstablished = true;

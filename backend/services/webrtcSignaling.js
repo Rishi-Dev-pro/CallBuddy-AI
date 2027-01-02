@@ -8,9 +8,87 @@ const MAX_SDP_LENGTH = 65536;
 const MIN_SDP_LENGTH = 16;
 const MAX_ICE_CANDIDATE_LENGTH = 4096;
 const MAX_ICE_PAYLOAD_BYTES = 8192;
+const MAX_SDP_EPOCH = 1000;
+const MAX_SDP_MEDIA_SECTIONS = 8;
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_REGEX = /[\u0000-\u001F\u007F]/;
+
+function isValidIceCredentialToken(val) {
+  return Boolean(
+    val &&
+      val.length <= 256 &&
+      !CONTROL_CHARS_REGEX.test(val) &&
+      !/\s/.test(val)
+  );
+}
+
+function extractAllIceCredentials(sdpText) {
+  if (typeof sdpText !== "string") return null;
+  let sessionUfrag = null;
+  let sessionPwd = null;
+  let inMediaSection = false;
+  const sections = [];
+  let currentSection = null;
+
+  for (const rawLine of sdpText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("m=")) {
+      inMediaSection = true;
+      if (sections.length >= MAX_SDP_MEDIA_SECTIONS) return null;
+      currentSection = { ufrag: null, pwd: null };
+      sections.push(currentSection);
+      continue;
+    }
+    if (line.startsWith("a=ice-ufrag:")) {
+      const val = line.slice("a=ice-ufrag:".length).trim();
+      if (!isValidIceCredentialToken(val)) return null;
+      if (inMediaSection && currentSection) {
+        if (currentSection.ufrag !== null) return null;
+        currentSection.ufrag = val;
+      } else {
+        if (sessionUfrag !== null) return null;
+        sessionUfrag = val;
+      }
+    } else if (line.startsWith("a=ice-pwd:")) {
+      const val = line.slice("a=ice-pwd:".length).trim();
+      if (!isValidIceCredentialToken(val)) return null;
+      if (inMediaSection && currentSection) {
+        if (currentSection.pwd !== null) return null;
+        currentSection.pwd = val;
+      } else {
+        if (sessionPwd !== null) return null;
+        sessionPwd = val;
+      }
+    }
+  }
+
+  if (sections.length === 0) {
+    if (!sessionUfrag || !sessionPwd) return null;
+    return { ufrag: sessionUfrag, pwd: sessionPwd, ufrags: [sessionUfrag], pwds: [sessionPwd] };
+  }
+
+  const resolvedUfrags = [];
+  const resolvedPwds = [];
+  for (const sec of sections) {
+    const u = sec.ufrag || sessionUfrag;
+    const p = sec.pwd || sessionPwd;
+    if (!u || !p) return null;
+    resolvedUfrags.push(u);
+    resolvedPwds.push(p);
+  }
+  return {
+    ufrag: resolvedUfrags[0],
+    pwd: resolvedPwds[0],
+    ufrags: Array.from(new Set(resolvedUfrags)),
+    pwds: Array.from(new Set(resolvedPwds)),
+  };
+}
+
+function extractIceCredentials(sdpText) {
+  const all = extractAllIceCredentials(sdpText);
+  return all ? { ufrag: all.ufrag, pwd: all.pwd } : null;
+}
 
 function parseUrlList(rawValue) {
   if (typeof rawValue !== "string" || !rawValue.trim()) {
@@ -152,6 +230,49 @@ function validateSdpSignalPayload(payload, expectedType) {
     };
   }
 
+  let validatedIceRestart;
+  if (payload.iceRestart !== undefined) {
+    if (typeof payload.iceRestart !== "boolean") {
+      return {
+        valid: false,
+        code: "INVALID_SIGNAL_PAYLOAD",
+        error: "Malformed iceRestart flag.",
+      };
+    }
+    if (payload.iceRestart === true && expectedType !== "offer") {
+      return {
+        valid: false,
+        code: "INVALID_SIGNAL_PAYLOAD",
+        error: "ICE restart flag is only valid on SDP offers.",
+      };
+    }
+    if (payload.iceRestart === true && !extractIceCredentials(sdpText)) {
+      return {
+        valid: false,
+        code: "INVALID_SDP",
+        error: "ICE restart offer requires valid ICE credentials.",
+      };
+    }
+    validatedIceRestart = payload.iceRestart;
+  }
+
+  let validatedSdpEpoch;
+  if (payload.sdpEpoch !== undefined) {
+    if (
+      typeof payload.sdpEpoch !== "number" ||
+      !Number.isSafeInteger(payload.sdpEpoch) ||
+      payload.sdpEpoch < 0 ||
+      payload.sdpEpoch > MAX_SDP_EPOCH
+    ) {
+      return {
+        valid: false,
+        code: "INVALID_SIGNAL_PAYLOAD",
+        error: "Invalid sdpEpoch value.",
+      };
+    }
+    validatedSdpEpoch = payload.sdpEpoch;
+  }
+
   return {
     valid: true,
     value: {
@@ -160,6 +281,8 @@ function validateSdpSignalPayload(payload, expectedType) {
         type: expectedType,
         sdp: sdpText,
       },
+      ...(validatedIceRestart !== undefined ? { iceRestart: validatedIceRestart } : {}),
+      ...(validatedSdpEpoch !== undefined ? { sdpEpoch: validatedSdpEpoch } : {}),
     },
   };
 }
@@ -213,7 +336,7 @@ function validateIceCandidatePayload(payload) {
   if (
     typeof rawCandidate.candidate !== "string" ||
     rawCandidate.candidate.length > MAX_ICE_CANDIDATE_LENGTH ||
-    rawCandidate.candidate.includes("\u0000")
+    CONTROL_CHARS_REGEX.test(rawCandidate.candidate)
   ) {
     return {
       valid: false,
@@ -276,11 +399,29 @@ function validateIceCandidatePayload(payload) {
     sanitizedCandidate.usernameFragment = rawCandidate.usernameFragment;
   }
 
+  let validatedSdpEpoch;
+  if (payload.sdpEpoch !== undefined) {
+    if (
+      typeof payload.sdpEpoch !== "number" ||
+      !Number.isSafeInteger(payload.sdpEpoch) ||
+      payload.sdpEpoch < 0 ||
+      payload.sdpEpoch > MAX_SDP_EPOCH
+    ) {
+      return {
+        valid: false,
+        code: "INVALID_SIGNAL_PAYLOAD",
+        error: "Invalid sdpEpoch value.",
+      };
+    }
+    validatedSdpEpoch = payload.sdpEpoch;
+  }
+
   return {
     valid: true,
     value: {
       callId,
       candidate: sanitizedCandidate,
+      ...(validatedSdpEpoch !== undefined ? { sdpEpoch: validatedSdpEpoch } : {}),
     },
   };
 }
@@ -291,6 +432,9 @@ module.exports = {
   MIN_SDP_LENGTH,
   MAX_ICE_CANDIDATE_LENGTH,
   MAX_ICE_PAYLOAD_BYTES,
+  MAX_SDP_EPOCH,
+  extractIceCredentials,
+  extractAllIceCredentials,
   getIceServerConfig,
   validateSdpSignalPayload,
   validateIceCandidatePayload,
